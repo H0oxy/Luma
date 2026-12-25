@@ -212,6 +212,14 @@ recordings keep their natural timing. Uncertain timing falls back to the existin
 smooth crossfade. Dense vocals, irregular rhythms and weak attacks can
 still fool the detector.
 
+## Musical candidate comparison
+
+The existing Smart plan remains the reference while the background
+planner compares a bounded set of other musical windows for the same
+two recordings. See [bounded musical timing comparison](crossfade-dj.md).
+This adds no switch, decoder, file download, or additional queued pair.
+Ordinary automatic fade and the manual fade keep their existing controls.
+
 ## Review fixes
 
 - Fixing both cues to the initial silence trims could miss an earlier

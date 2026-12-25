@@ -150,3 +150,36 @@ fn foreground_transfer_keeps_the_endpoint_gains_and_reduces_shared_midrange() {
     assert_eq!(plan.frames, 8 * RATE);
     assert_eq!(plan.leading + plan.trailing, 0);
 }
+
+#[test]
+fn dj_rejects_bad_render_even_when_its_musical_score_is_better() {
+    let source = [5000i16.to_le_bytes(), (-5000i16).to_le_bytes()]
+        .concat()
+        .repeat(10 * RATE);
+    let base = Plan::plain(5 * RATE).unwrap();
+    let mut broken = base.clone();
+    let n = broken.curve.len();
+    broken.curve[n / 4..3 * n / 4].fill([0.; 4]);
+    assert!(
+        best_dj(
+            &base,
+            10.,
+            [(0., broken)].into_iter(),
+            &source,
+            &source,
+            &(None, None)
+        )
+        .is_none()
+    );
+    assert!(
+        best_dj(
+            &base,
+            0.,
+            [(0., base.clone())].into_iter(),
+            &source,
+            &source,
+            &(None, None)
+        )
+        .is_none()
+    );
+}

@@ -3,6 +3,7 @@ use super::blend::{Blend, Style};
 use super::{FRAME, RATE};
 use serde_json::{Value, json};
 
+pub(super) mod dj;
 pub(super) mod entrance;
 mod lead;
 mod levels;

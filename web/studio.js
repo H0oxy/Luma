@@ -256,10 +256,13 @@ const Studio = (() => {
       ? L(" · вход "," · entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
         {maximumFractionDigits:1,signDisplay:"exceptZero"})+L(" дБ · возврат за "," dB · restored over ")+time(report.recovery_seconds) : "";
     const processing=transitionParts(report,time)||style;
+    const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
+      report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
+      report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
     const heading=kind==="live"?L("Подтверждённый план","Confirmed plan"):
       kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
     const note=legend+" "+heading+" · "+time(report.seconds)+
-      (processing?" · "+processing:"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
+      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
       (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
         :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
       (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)

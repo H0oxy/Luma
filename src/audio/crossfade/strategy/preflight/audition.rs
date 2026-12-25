@@ -198,6 +198,80 @@ fn redistribute(a: f32, b: f32, offsets: [f32; 2]) -> [f32; 2] {
     ]
 }
 
+// Timing alternatives share a single reference. The musical score is a
+// soft preference; the actual stereo render must pass independent guards.
+pub(in crate::audio::crossfade) fn best_dj(
+    base: &Plan,
+    base_music: f32,
+    candidates: impl Iterator<Item = (f32, Plan)>,
+    tail: &[u8],
+    head: &[u8],
+    levels: &Levels,
+) -> Option<Plan> {
+    let original = Trial::measure(base, tail, head, levels);
+    let score = |t: &Trial, music: f32| t.score + music + 0.45 * masking(&t.stems);
+    let valid = |t: &Trial| {
+        t.cost <= original.cost + 0.20
+            && t.steps
+                .iter()
+                .zip(original.steps)
+                .all(|(&a, b)| a <= b + 0.30)
+            && t.jump <= original.jump + 0.08
+            && t.collision <= original.collision + 0.02
+            && t.stems.peak <= original.stems.peak.max(31000.)
+    };
+    let baseline = score(&original, base_music);
+    let mut best = baseline;
+    let mut selected = None;
+    let mut balance_trial_available = true;
+    for (music, mut plan) in candidates {
+        let mut trial = Trial::measure(&plan, tail, head, levels);
+        let mut value = score(&trial, music);
+        // A promising musical match may have a slightly abrupt transfer
+        // of the foreground even with a smooth total. Try the existing
+        // independent, power-preserving ramp once across the shortlist.
+        if balance_trial_available
+            && value + 0.18 < best
+            && !valid(&trial)
+            && trial.jump > original.jump + 0.05
+            && trial.cost <= original.cost + 0.20
+        {
+            balance_trial_available = false;
+            let mut smoother = plan.clone();
+            if trial.balance(&mut smoother, true) {
+                let t = Trial::measure(&smoother, tail, head, levels);
+                let candidate = score(&t, music);
+                if candidate < value && valid(&t) {
+                    plan = smoother;
+                    trial = t;
+                    value = candidate;
+                }
+            }
+        }
+        if value + 0.18 < best && valid(&trial) {
+            best = value;
+            selected = Some((plan, music, trial));
+        }
+    }
+    let (mut plan, music, trial) = selected?;
+    // Only the winner can try an additional foreground adjustment.
+    // Recheck the new curve against the original reference as well.
+    if masking(&trial.stems) > 0.8 {
+        let mut separated = plan.clone();
+        separate(&mut separated, &trial, tail, head, levels);
+        if separated.info["separation_db"] != plan.info["separation_db"] {
+            let t = Trial::measure(&separated, tail, head, levels);
+            let value = score(&t, music);
+            if value < best && valid(&t) {
+                plan = separated;
+                best = value;
+            }
+        }
+    }
+    plan.info["dj_improvement"] = (baseline - best).into();
+    Some(plan)
+}
+
 pub(in crate::audio::crossfade) fn audition(
     plan: &mut Plan,
     tail: &[u8],

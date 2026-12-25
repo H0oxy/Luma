@@ -286,6 +286,37 @@ impl Plan {
             Option<super::normalize::Level>,
         ),
     ) -> Option<Self> {
+        if !smart || hints.preserve_edges {
+            return Self::prepare_base(tail, head, max, length, smart, hints, levels);
+        }
+        let mut plan = Self::prepare_base(tail, head, max, length, smart, hints, levels.clone())?;
+        if let Some(mut other) = analysis::dj::choose(
+            &plan,
+            tail,
+            head,
+            max,
+            length,
+            hints.incoming_seconds,
+            &levels,
+        ) {
+            other.record_envelope();
+            plan = other;
+        }
+        Some(plan)
+    }
+
+    fn prepare_base(
+        tail: &[u8],
+        head: &[u8],
+        max: usize,
+        length: usize,
+        smart: bool,
+        hints: CueHints,
+        levels: (
+            Option<super::normalize::Level>,
+            Option<super::normalize::Level>,
+        ),
+    ) -> Option<Self> {
         let fallback = || {
             Self::plain(
                 max.min(5 * RATE)
@@ -520,7 +551,8 @@ impl Plan {
             || self.processing.active()
             || self.retimed.is_some()
             || self.info.get("balance_db").is_some()
-            || self.info.get("contour_db").is_some();
+            || self.info.get("contour_db").is_some()
+            || self.info.get("dj_strategy").is_some();
         let stalled = late > RATE / 25 && timed;
         let frames = if stalled {
             remaining.min(available).min(self.frames)
@@ -583,6 +615,10 @@ impl Plan {
                 "musical_entry",
                 "entry_section",
                 "section_db",
+                "dj_strategy",
+                "dj_beats",
+                "dj_improvement",
+                "dj_sync_error_ms",
                 "pivot",
                 "bass_width",
             ] {
@@ -596,6 +632,7 @@ impl Plan {
         } else if late > 0
             && self.info["preserve_edges"] != true
             && (self.info["matched"] == true
+                || self.info["dj_strategy"] == "relay"
                 || self.info.get("vocal_after").is_some()
                 || self.processing.effect.is_some()
                 || self.retimed.is_some())
@@ -611,6 +648,16 @@ impl Plan {
                 }
             } else {
                 self.info["matched"] = false.into();
+                if matches!(self.info["dj_strategy"].as_str(), Some("phrase" | "relay")) {
+                    for key in [
+                        "dj_strategy",
+                        "dj_beats",
+                        "dj_sync_error_ms",
+                        "dj_improvement",
+                    ] {
+                        self.info.as_object_mut()?.remove(key);
+                    }
+                }
             }
         }
         if self.info.get("vocal_after").is_some()

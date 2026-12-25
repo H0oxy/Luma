@@ -3631,13 +3631,14 @@ test("volume card switches to the actual next crossfade and ignores stale report
   assert.equal(graph.firstChild.firstChild.textContent,"A");
   assert.equal(graph.lastChild.firstChild.textContent,"B");
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
-  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,
+  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
   state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true};
   data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview}};
   await tick();await wait();
   assert.equal(graph.children[0].firstChild.textContent,"A");
   assert.equal(graph.children[2].firstChild.textContent,"B");
+  assert.match(graph.lastChild.textContent,/\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430/);
   assert.match(graph.lastChild.textContent,/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
   const requests=posts.filter(p=>p.cmd==="active_transition").length;
   state.now.elapsed=10;await tick();await wait();

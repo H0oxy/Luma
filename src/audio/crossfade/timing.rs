@@ -139,3 +139,29 @@ fn incomplete_overlap_leaves_the_playing_buffer_intact() {
         assert!(new.pcm.is_empty() && new.fade.is_none());
     }
 }
+
+#[test]
+fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
+    let mut plan = Plan::plain(RATE).unwrap();
+    plan.info["dj_strategy"] = "phrase".into();
+    plan.info["dj_beats"] = 4.into();
+    plan.info["dj_sync_error_ms"] = 10.into();
+    plan.info["dj_improvement"] = 1.2.into();
+    plan.info["matched"] = true.into();
+    let mut old = Buffers::default();
+    old.pcm.resize((RATE - RATE / 25 - 1) * FRAME, 0);
+    let mut new = Buffers::default();
+    let mut head = vec![0; RATE * FRAME];
+    head[0] = 123;
+    plan.transfer(&mut old, &mut new, head.into()).unwrap();
+    assert_eq!(new.pcm[0], 123);
+    assert_eq!(plan.info["matched"], false);
+    for key in [
+        "dj_strategy",
+        "dj_beats",
+        "dj_sync_error_ms",
+        "dj_improvement",
+    ] {
+        assert!(plan.info.get(key).is_none());
+    }
+}

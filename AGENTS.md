@@ -13,6 +13,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
+- [Musical timing comparison](docs/crossfade-dj.md) covers bounded phrase, rhythm relay and harmonic candidates.
 - [Playlist transition monitor](docs/crossfade-preview.md) covers pair previews, live graphs and the comparison with the Spotify recording.
 - [Spotify](docs/spotify.md) covers public links, native sign-in and recording selection.
 - [Harmonic ordering](docs/harmonic.md) covers playlist measurements, caching and pair selection.
