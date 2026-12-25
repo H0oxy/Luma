@@ -27,6 +27,28 @@ impl PreparedPair {
         Some([fingerprint(&tail[at..]), fingerprint(head.get(..end)?)])
     }
 
+    // A display-only projection of the existing plan. No PCM clone or DSP.
+    pub(crate) fn display_exit(
+        &self,
+        duration: f64,
+        segment: f64,
+        incoming: f64,
+    ) -> Option<(f64, f64, f64)> {
+        let p = &self.plan;
+        let join = p.info["join"].as_f64()?;
+        let (target, cut) = p.exit_window();
+        let end = join + target as f64 / RATE as f64;
+        let length = (segment * RATE as f64) as usize;
+        let max = (segment.min(incoming) / 3. * RATE as f64) as usize;
+        if (end - duration).abs() > 0.5
+            || p.frames.max(p.source_frames()) > max
+            || p.source_frames() > length.saturating_sub(cut) / 3
+        {
+            return None;
+        }
+        Some((join, end, cut as f64 / RATE as f64))
+    }
+
     pub(crate) fn for_click(
         &self,
         tail: &[u8],

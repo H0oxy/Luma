@@ -123,6 +123,37 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         ready.plan.info["waveform"][0].as_array().unwrap().len(),
         640
     );
+    {
+        let mut e = app.inner.lock();
+        // The same recording can follow as a queued item. A panel lookup
+        // must reuse the prepared pair, even while the HTTP server is down.
+        let next = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(next.clone());
+        let job = e.endings.1.jobs[0].task.id();
+        let forecast = e.forecast_exit().unwrap();
+        assert_eq!(forecast.1, "prepared");
+        assert_eq!(forecast.0.0, ready.plan.info["join"].as_f64().unwrap());
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(e.forecast_exit());
+        }
+        println!("1000 cached marker reads: {:?}", started.elapsed());
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        for pos in [0.05, 0.] {
+            e.command(&json!({"cmd":"seek","t":pos}));
+            e.prepare_pairs(std::slice::from_ref(&next));
+            assert_eq!(e.endings.1.jobs[0].task.id(), job);
+            assert!(e.forecast_exit().is_some());
+            assert!(e.snapshot()["now"]["transition"]["exit"].is_array());
+        }
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        e.paused = true;
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        e.paused = false;
+        e.orders.pop_back();
+    }
     let read_side = |r: &Value| cache.file(&url_key(string(r, "url"))).unwrap();
     let (a, t) = read(read_side(&rows[0]), 0., true).await.unwrap();
     let (b, u) = read(read_side(&rows[1]), 0., false).await.unwrap();

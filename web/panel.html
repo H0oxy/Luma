@@ -2084,7 +2084,7 @@ function renderCover(s, changed) {
 let zoneKey="";
 function transitionZones(n) {
   const duration=n?.duration||0,transition=n?.transition;
-  const key=JSON.stringify([PanelI18n.lang,duration,transition?.entry,transition?.exit]);
+  const key=JSON.stringify([PanelI18n.lang,duration,transition?.entry,transition?.exit,transition?.exit_state]);
   if(key===zoneKey)return;
   zoneKey=key;
   const labels=$("np-transition");
@@ -2093,6 +2093,9 @@ function transitionZones(n) {
   let shown=false;
   for(const name of ["entry","exit"]){
     const range=transition?.[name],zone=$("np-"+name+"-zone"),label=$("np-"+name+"-label");
+    const estimate=name==="exit"&&transition?.exit_state==="estimate";
+    zone.classList.toggle("estimate",estimate);
+    label.classList.toggle("estimate",estimate);
     const start=Math.max(0,range?.[0]??0),end=Math.min(duration,range?.[1]??0);
     const valid=duration>0&&Number.isFinite(start)&&Number.isFinite(end)&&end>start;
     zone.classList.toggle("hidden",!valid);
@@ -2102,7 +2105,7 @@ function transitionZones(n) {
       (PanelI18n.lang==="en"?"In ":"\u0412\u0445\u043e\u0434 "):
       (PanelI18n.lang==="en"?"Out ":"\u0412\u044b\u0445\u043e\u0434 ");
     label.textContent=valid?title+
-      [blend>=.05?(name==="exit"?"\u2248":"")+seconds(blend):"",cut>=.05?"\u2212"+seconds(cut):""].filter(Boolean).join(" \u00b7 "):"";
+      [blend>=.05?(estimate?(PanelI18n.lang==="en"?"up to ":"\u0434\u043e "):name==="exit"?"\u2248":"")+seconds(blend):"",cut>=.05?"\u2212"+seconds(cut):""].filter(Boolean).join(" \u00b7 "):"";
     if(!valid)continue;
     shown=true;
     zone.style.left=start/duration*100+"%";

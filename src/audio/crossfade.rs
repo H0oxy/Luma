@@ -155,6 +155,15 @@ impl Playback {
                 cut as f64 / RATE as f64,
             ));
         }
+        self.wait_remaining_frames(target).await;
+    }
+
+    pub(crate) async fn wait_remaining_seconds(&self, seconds: f64) {
+        self.wait_remaining_frames((seconds * RATE as f64) as usize)
+            .await;
+    }
+
+    async fn wait_remaining_frames(&self, target: usize) {
         // Let normal output and error handling continue during this wait.
         // Recompute from the device cursor after each wake, never wall time.
         loop {

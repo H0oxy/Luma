@@ -84,6 +84,9 @@
 #np-bar .transition-zone{position:absolute;top:0;bottom:0;pointer-events:none;border-radius:4px}
 #np-bar .entry{background:linear-gradient(to right,#cbb6ff66 var(--cut,0%),#cbb6ff var(--cut,0%));box-shadow:0 0 7px #cbb6ff66}
 #np-bar .exit{background:linear-gradient(to left,#ffc59b66 var(--cut,0%),#ffc59b var(--cut,0%));box-shadow:0 0 7px #ffc59b66}
+#np-bar .exit.estimate{opacity:.42;box-shadow:none}
+#np-exit-label.estimate{opacity:.74}
+@media (prefers-reduced-motion:no-preference){#np-bar .exit,#np-exit-label{transition:opacity .16s ease}}
 .transition-labels{display:flex;justify-content:space-between;gap:6px;font-size:11px;font-weight:600;line-height:1.2;font-variant-numeric:tabular-nums;white-space:nowrap;pointer-events:none}
 #np-entry-label{color:#dacbff}#np-exit-label{color:#ffd2b2}
 #np-transition{min-height:13px}

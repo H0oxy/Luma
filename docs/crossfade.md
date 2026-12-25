@@ -50,17 +50,26 @@ feature and any valid positive value enables automatic planning.
 Saved `crossfade_curve`, `crossfade_bass` and `crossfade_beat` values
 do not override the decision for a pair of tracks. The ordinary
 duration slider controls the simple automatic transition and fallback
-release/attack, not the Smart blend or the manual duration. A prepared
-overlap clears an unstarted fallback release; after a release is audible,
-the natural blend is rejected instead of layering both curves. A fallback
+release/attack, not the Smart blend or the manual duration. Smart gets
+priority whenever a candidate is available: the fallback release arms on
+an explicit preparation failure or when only 0.4 seconds remain without
+a viable plan. A prepared overlap clears an unstarted fallback release;
+after a release is audible, the natural blend is rejected instead of
+layering both curves. A fallback
 release cannot start during another blend or its recovery.
 
 The main progress bar shades the actual incoming transition violet and
 the planned outgoing source range peach, including any skipped source edges.
-The dimmer part of a zone and its separate negative time label represent
-the skipped edge, not the overlap. It shows a live transition status
-while a blend or edge ramp is audible. The outgoing plan is cleared if
-its standby is cancelled; the incoming range survives pause but not a seek.
+It displays an upper bound on the overlap from the start, then reads the
+existing nearest-pair plan when cached audio and fixed gains are ready.
+The estimate is dimmer; the actual device-cursor plan supersedes it.
+The dimmer part of a confirmed zone and its negative time label represent
+the skipped edge, not the overlap. The incoming range describes the
+original handoff for that playback occurrence, surviving seek and pause
+without applying the sound effect again. A new queue head invalidates the
+outgoing projection. Snapshot reads allocate no media decoders, do not
+request a preview, and do not schedule analysis. A completed plan survives
+pause if still valid; no new preparation starts while paused.
 The compact player keeps the zones on its existing scrubber.
 
 Smart crossfade
@@ -327,3 +336,14 @@ in 100 ms steps. The median of these maxima fell from 3.77 to 3.58 dB.
 The measurement includes natural musical changes and different source
 positions. It cannot establish listener preference or vocal compatibility.
 No recording or per-track timing table is part of the player.
+
+## Stable timeline marks after seek
+
+- **Symptom:** Seeking erased the incoming mark; the outgoing mark appeared
+  only during the final buffer drain.
+- **Cause:** Source-time display data depended on a cancellable device wait.
+- **Fix:** Keep historical incoming data on the same entry, derive a passive
+  outgoing estimate, reuse a completed pair if its source span and cache
+  identity still match, then let the actual live plan take precedence.
+- **Verification:** Focused seek and queue tests, an offline synthetic
+  cached-pair test, a panel test and the existing muted smart-overlap test.

@@ -3590,3 +3590,29 @@ test("manual transition slider is separate from the automatic duration",async()=
   checkbox.checked=false;checkbox.onchange();
   assert.equal(host.children[1].children.length,2);
 });
+
+test("transition forecast stays visible and upgrades without preview requests",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:180,elapsed:1,playing:true,
+    transition:{entry:[0,4.5,1],exit:[168,180,0],exit_state:"estimate",blending:false}}};
+  const {get,tick,posts}=await page("panel",{"/api/state":state});
+  const exit=get("np-exit-zone"),entry=get("np-entry-zone"),label=get("np-exit-label");
+  assert.ok(exit.classList.contains("estimate"));
+  assert.match(label.textContent,/\u0434\u043e 12,0/);
+  const oldWidth=entry.style.width;
+  for(const time of [70,20]){
+    state.now.elapsed=time;
+    await tick();
+    assert.ok(!exit.classList.contains("hidden"));
+    assert.equal(entry.style.width,oldWidth);
+  }
+  state.now.transition.exit=[169,180,3];
+  state.now.transition.exit_state="prepared";
+  await tick();
+  assert.ok(!exit.classList.contains("estimate"));
+  assert.ok(!exit.classList.contains("hidden"));
+  assert.match(label.textContent,/8,0.*\u22123,0/);
+  state.now.transition.exit_state="live";
+  await tick();
+  assert.equal(entry.style.width,oldWidth);
+  assert.ok(!posts.some(p=>["mix_preview","transition_preview","play_transition"].includes(p.cmd)));
+});

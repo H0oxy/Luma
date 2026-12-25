@@ -106,8 +106,7 @@ impl Engine {
     }
 
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
-        if self.paused
-            || self.immediate().is_some()
+        if self.immediate().is_some()
             || self.s["crossfade_gapless"] == false
             || self.s["crossfade_seconds"].as_u64().unwrap_or_default() == 0
         {
@@ -143,9 +142,15 @@ impl Engine {
                 continue;
             }
             if let Some(i) = previous.iter().position(|j| {
-                j.key == key && j.result.get().is_none_or(|r| r.valid(&key, &self.cache))
+                j.key == key
+                    && j.result
+                        .get()
+                        .map_or(!self.paused, |r| r.valid(&key, &self.cache))
             }) {
                 queue.jobs.push(previous.swap_remove(i));
+                continue;
+            }
+            if self.paused {
                 continue;
             }
             let result = Arc::new(OnceLock::new());

@@ -1491,7 +1491,9 @@ impl Engine {
                     } else {
                         t
                     };
+                    let entry_mix = self.entry_mix;
                     self.interrupt(pos);
+                    self.entry_mix = entry_mix;
                 }
             }
             "skip" | "ban" => {
@@ -1748,12 +1750,21 @@ impl Engine {
             if !live && !self.paused {
                 view["cached"] = json!(self.cache.file(&e.audio_key()).is_some());
             }
-            let (exit, blending) = self.playback.transition_status();
+            let (live_exit, blending, planned) = self.playback.transition_status();
+            let exit = if self.target().is_some() {
+                None
+            } else if let Some((a, b, cut)) = live_exit {
+                Some((
+                    (self.position + a, self.position + b, cut),
+                    if planned { "live" } else { "fallback" },
+                ))
+            } else {
+                self.forecast_exit()
+            };
             view["transition"] = json!({
                 "entry": self.entry_mix,
-                "exit": if self.target().is_none() && !self.paused {
-                    exit.map(|(a,b,cut)| (self.position+a,self.position+b,cut))
-                } else { None },
+                "exit": exit.map(|(range, _)| range),
+                "exit_state": exit.map(|(_, state)| state),
                 "blending":blending,
             });
             view["url"] = json!(e.url());

@@ -110,6 +110,126 @@ impl Engine {
         cue(item, &item.meta["mix_outro"]).max(self.cached_edge(item, false))
     }
 
+    // Derive a stable forecast from the real next candidate, the existing
+    // lookahead and the cached plan. This is read-only: snapshots do not
+    // allocate a new queue entry, open audio or schedule analysis.
+    pub(in crate::engine) fn forecast_exit(&self) -> Option<((f64, f64, f64), &'static str)> {
+        let old = self.current.as_ref()?;
+        if self.target().is_some() {
+            return None;
+        }
+        let duration = old.duration();
+        let segment = (duration - self.position).max(0.);
+        if !duration.is_finite() || segment <= 0. {
+            return None;
+        }
+        let (row, next, resume) = if let Some(next) =
+            self.auto_successor().or_else(|| self.orders.front())
+        {
+            (&next.meta, Some(next), next.resume_at)
+        } else {
+            let (p, i) = self.lib.peek()?;
+            let row = p.tracks.get(i)?;
+            let url = string(row, "url");
+            let next = self.upcoming.iter().map(|job| &job.item).find(|item| {
+                matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id) && item.url() == url
+            });
+            let resume = self
+                .resume
+                .as_ref()
+                .filter(|(item, _)| {
+                    item.url() == url
+                        && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                })
+                .map(|(_, at)| *at)
+                .or_else(|| {
+                    self.earlier
+                        .get(url)
+                        .filter(|point| point.pid == p.id)
+                        .map(|point| point.at)
+                })
+                .unwrap_or_default();
+            (row, next, resume)
+        };
+        let smart = smart(&self.s);
+        let limit = seconds(old, &self.s);
+        let fallback = || {
+            // A non-overlapping release may be used for a short request or
+            // a repeat of the same recording. Do not promise a blend.
+            let seconds = (self.switch_fade_ms() as f64 / 2000.).min(segment / 3.);
+            (seconds > 0.).then_some(((duration - seconds, duration, 0.), "estimate"))
+        };
+        if limit <= 0. || (!smart && (next.is_some_and(Entry::is_request) || resume > 0.)) {
+            return fallback();
+        }
+        // Never show a natural overlap into the same actual recording.
+        if next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key) == old.audio_key() {
+            return fallback();
+        }
+        let paid = old.is_request() && !matches!(old.origin, Origin::Test);
+        let paid_budget = if paid {
+            (old.heard + segment - REFUND_BEFORE).max(0.)
+        } else {
+            f64::INFINITY
+        };
+        let known_span = next
+            .and_then(|n| n.track())
+            .and_then(|t| t.meta["duration"].as_f64())
+            .filter(|s| *s > 0. && s.is_finite())
+            .or_else(|| {
+                row["duration"]
+                    .as_f64()
+                    .filter(|s| *s > 0. && s.is_finite())
+            })
+            .map(|s| (s - resume).max(0.));
+        let span = known_span.unwrap_or_default();
+        let budget = segment.min(known_span.unwrap_or(segment)) / 3.;
+        let overlap = limit.min(budget).min(paid_budget);
+        let minimum = if smart { 0.4 } else { 0.05 };
+        if overlap < minimum {
+            return fallback();
+        }
+
+        if let Some(next) = next {
+            if let Some((target, cut)) = self.auto_target(next) {
+                let target = crate::audio::pcm_time(target * 4).0;
+                let cut = crate::audio::pcm_time(cut * 4).0;
+                if target <= segment && target <= paid_budget {
+                    return Some(((duration - target, duration, cut), "prepared"));
+                }
+            }
+            if smart
+                && gapless(&self.s)
+                && resume == 0.
+                && self.position < duration
+                && next.heard == 0.
+                && old.live_gain.is_none()
+                && next.live_gain.is_none()
+                && old.audio_key() == old.key()
+                && next.audio_key() == next.key()
+                && !protect_request_intro(next, next.duration())
+                && span > 0.
+            {
+                let hints = CueHints {
+                    intro: self.mix_intro(next),
+                    outro: self.current_outro(),
+                    reference: self.reference(next),
+                    incoming_seconds: span,
+                    ..Default::default()
+                };
+                if let Some(prepared) = self.prepared_mix(&old.meta, &next.meta, hints)
+                    && let Some(range) = prepared.display_exit(duration, segment, span)
+                    && range.1 - range.0 <= paid_budget
+                {
+                    return Some((range, "prepared"));
+                }
+            }
+        }
+        // Until stereo PCM confirms the cut, only advertise an upper bound
+        // on overlap, not a fictional exact intro/outro cut.
+        Some(((duration - overlap, duration, 0.), "estimate"))
+    }
+
     // An unopened next source must never make the outgoing volume jump.
     pub(super) fn soften_automatic_end(&self) {
         if self.target().is_none() && (!self.orders.is_empty() || self.lib.peek().is_some()) {
@@ -393,8 +513,14 @@ pub(super) async fn drain(
             if e.generation != generation {
                 return Ok(false);
             }
-            e.soften_automatic_end();
             let item = head(&mut e, generation, settings);
+            if smart(settings) && item.is_some() {
+                // A verified smart candidate owns the tail. Disarm a merely
+                // speculative simple release, never one already audible.
+                playback.can_overlap();
+            } else {
+                e.soften_automatic_end();
+            }
             let prepared = item.as_ref().and_then(|next| e.auto_target(next));
             e.pending_mix = item
                 .as_ref()
@@ -417,6 +543,20 @@ pub(super) async fn drain(
             reference,
         );
         tokio::pin!(changed);
+        // An unopened or stalled smart source gets the entire useful mix
+        // window. Only at its minimum viable overlap do we arm a short
+        // simple release, and only if a real plan has not already won.
+        let fallback = async {
+            if smart(settings)
+                && candidate.is_some()
+                && settings["switch_fade_ms"].as_u64().unwrap_or_default() > 0
+            {
+                playback.wait_remaining_seconds(0.4).await;
+                soften();
+            }
+            std::future::pending::<()>().await
+        };
+        tokio::pin!(fallback);
         // When the queue is empty or preparation fails, wait for a different
         // candidate or EOF. Repeated state notifications must not retry a URL.
         let (item, mut start, requested, planned) = tokio::select! {
@@ -424,24 +564,29 @@ pub(super) async fn drain(
             done = out.finish() => return done.map(|()| false),
             _ = &mut changed => continue,
             Some(ready) = async {
-                // Release a manual Next waiting on this channel if opening
-                // the decoder fails, even while we keep watching the queue.
-                let item = candidate.as_ref()?;
-                if let Some(target) = prepared {
-                    // Keep the open incoming source in the engine until the
-                    // handoff. Pausing the lead-in cancels this wait only.
-                    if !playback.can_overlap() {
-                        return None;
+                let attempt = async {
+                    // Release a manual Next waiting on this channel if opening
+                    // the decoder fails, even while we keep watching the queue.
+                    let item = candidate.as_ref()?;
+                    if let Some(target) = prepared {
+                        // Keep the open incoming source in the engine until the
+                        // handoff. Pausing the lead-in cancels this wait only.
+                        if !playback.can_overlap() {
+                            return None;
+                        }
+                        playback.wait_fade(target).await;
+                        let mut e = inner.lock();
+                        if e.generation != generation { return None; }
+                        let (start, plan) = e.take_auto(item)?;
+                        return Some((item, start, requested, Some(plan)));
                     }
-                    playback.wait_fade(target).await;
-                    let mut e = inner.lock();
-                    if e.generation != generation { return None; }
-                    let (start, plan) = e.take_auto(item)?;
-                    return Some((item, start, requested, Some(plan)));
-                }
-                let start = prepare(inner, item, item.resume_at, false).await.ok()?;
-                Some((item, start, requested, None))
+                    let start = prepare(inner, item, item.resume_at, false).await.ok()?;
+                    Some((item, start, requested, None))
+                }.await;
+                if attempt.is_none() { soften(); }
+                attempt
             } => ready,
+            _ = &mut fallback => unreachable!(),
         };
         // Keep an unmodified start available for manual Next and for a
         // normal handoff if silence or a short clip rules out a mix.
@@ -460,68 +605,70 @@ pub(super) async fn drain(
             }
             _ = &mut changed => continue,
             Some(plan) = async {
-                if planned.is_some() {
-                    return planned;
-                }
-                // No costly beat plan when a paid source cannot possibly
-                // meet its existing audible-time threshold before the join.
-                if inner.lock().current.as_ref().is_some_and(|old| old.is_request()
-                    && !matches!(old.origin, Origin::Test) && old.heard + length <= REFUND_BEFORE + 0.4) {
-                    return None;
-                }
-                // Leave an unblended middle on short interludes.
-                let smart = smart(settings);
-                let limit = seconds(item, settings);
-                let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
-                let mark = if preserve_edges || start.key != item.audio_key() { 0. } else { inner.lock().mix_intro(item) };
-                let span = incoming_span(inner, &mut start, mark, smart, limit).await;
-                let budget = length.min(span) / 3.;
-                let duration = limit.min(budget);
-                let minimum = if smart { 0.4 } else { 0.05 };
-                if duration < minimum {
-                    return None;
-                }
-                let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
-                let hints = CueHints {
-                    reference: if preserve_edges { None } else { reference },
-                    intro: mark,
-                    outro: if preserve_edges {0.} else {inner.lock().current_outro()},
-                    incoming_seconds: span,
-                    preserve_edges,
-                };
-                let bytes = if start.expected > 0. {
-                    let head = head_seconds(smart, duration, budget, span, mark)
-                        .max(reference.map_or(0., Reference::head));
-                    start.pcm.head(head, mark).await?
-                } else {
-                    start.pcm.buffered_head()
-                };
-                if !playback.can_overlap() {
-                    return None;
-                }
-                // Downsample the intro before plan_fade waits for the device cursor.
-                // Keep the original capture empty: Next or EOF can still take this
-                // decoder and feed the same bytes through normal playback.
-                let mut capture = start.capture.as_ref().and_then(|_| {
-                    inner.lock().profiles.capture(&start.key, start.expected)
-                });
-                if let Some(tap) = &mut capture {
-                    tap.feed(bytes);
-                }
-                let window = if smart { budget } else { duration };
-                let prepared = if smart && start.live_gain.is_none() {
-                    let e = inner.lock();
-                    e.current.as_ref().and_then(|a| e.prepared_mix(&a.meta, &item.meta, hints))
-                } else {
-                    None
-                };
-                let Some(plan) = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, prepared).await else {
-                    soften();
-                    return None;
-                };
-                start.capture = capture;
-                Some(plan)
+                let attempt = async {
+                    if planned.is_some() {
+                        return planned;
+                    }
+                    // No costly beat plan when a paid source cannot possibly
+                    // meet its existing audible-time threshold before the join.
+                    if inner.lock().current.as_ref().is_some_and(|old| old.is_request()
+                        && !matches!(old.origin, Origin::Test) && old.heard + length <= REFUND_BEFORE + 0.4) {
+                        return None;
+                    }
+                    // Leave an unblended middle on short interludes.
+                    let smart = smart(settings);
+                    let limit = seconds(item, settings);
+                    let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
+                    let mark = if preserve_edges || start.key != item.audio_key() { 0. } else { inner.lock().mix_intro(item) };
+                    let span = incoming_span(inner, &mut start, mark, smart, limit).await;
+                    let budget = length.min(span) / 3.;
+                    let duration = limit.min(budget);
+                    let minimum = if smart { 0.4 } else { 0.05 };
+                    if duration < minimum {
+                        return None;
+                    }
+                    let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
+                    let hints = CueHints {
+                        reference: if preserve_edges { None } else { reference },
+                        intro: mark,
+                        outro: if preserve_edges {0.} else {inner.lock().current_outro()},
+                        incoming_seconds: span,
+                        preserve_edges,
+                    };
+                    let bytes = if start.expected > 0. {
+                        let head = head_seconds(smart, duration, budget, span, mark)
+                            .max(reference.map_or(0., Reference::head));
+                        start.pcm.head(head, mark).await?
+                    } else {
+                        start.pcm.buffered_head()
+                    };
+                    if !playback.can_overlap() {
+                        return None;
+                    }
+                    // Downsample the intro before plan_fade waits for the device cursor.
+                    // Keep the original capture empty: Next or EOF can still take this
+                    // decoder and feed the same bytes through normal playback.
+                    let mut capture = start.capture.as_ref().and_then(|_| {
+                        inner.lock().profiles.capture(&start.key, start.expected)
+                    });
+                    if let Some(tap) = &mut capture {
+                        tap.feed(bytes);
+                    }
+                    let window = if smart { budget } else { duration };
+                    let prepared = if smart && start.live_gain.is_none() {
+                        let e = inner.lock();
+                        e.current.as_ref().and_then(|a| e.prepared_mix(&a.meta, &item.meta, hints))
+                    } else {
+                        None
+                    };
+                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, prepared).await?;
+                    start.capture = capture;
+                    Some(plan)
+                }.await;
+                if attempt.is_none() { soften(); }
+                attempt
             } => Some(plan),
+            _ = &mut fallback => unreachable!(),
         };
         let finished = plan.is_none();
         {
@@ -860,4 +1007,74 @@ fn same_recording_different_redemptions_keep_live_fulfillment() {
         assert_eq!(e.log[1]["status"], "pending");
         assert_eq!(e.log[1]["decision"], "refund");
     }
+}
+
+#[test]
+fn forecast_and_entry_survive_seek_and_only_follow_the_real_next_candidate() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["switch_fade_ms"] = json!(5000);
+    e.s["orders_first"] = json!(false);
+    let old = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/a","duration":180.}),
+        String::new(),
+    );
+    let b = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.}),
+        String::new(),
+    );
+    let c = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/c","duration":15.}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    e.orders.extend([b, c]);
+    e.entry_mix = Some((0., 4.5, 1.));
+    let before = e.snapshot()["now"]["transition"].clone();
+    assert_eq!(before["exit"], json!([168., 180., 0.]));
+    assert_eq!(before["exit_state"], "estimate");
+    let started = std::time::Instant::now();
+    for _ in 0..1000 {
+        std::hint::black_box(e.forecast_exit());
+    }
+    println!("1000 estimated marker reads: {:?}", started.elapsed());
+    for position in [30., 50., 5.] {
+        e.command(&json!({"cmd":"seek","t":position}));
+        let after = &e.snapshot()["now"]["transition"];
+        assert_eq!(after["entry"], before["entry"]);
+        assert_eq!(after["exit"], before["exit"]);
+        assert_eq!(after["blending"], false);
+    }
+    e.orders.swap(0, 1);
+    let after = &e.snapshot()["now"]["transition"];
+    assert_eq!(after["entry"], before["entry"]);
+    assert_eq!(after["exit"], json!([175., 180., 0.]));
+    e.s["crossfade_seconds"] = json!(0);
+    e.s["switch_fade_ms"] = json!(1000);
+    assert_eq!(e.forecast_exit().unwrap().0, (179., 180., 0.));
+    // With both modes enabled Smart uses its own 5-second budget, not 1.
+    e.s["crossfade_seconds"] = json!(5);
+    assert_eq!(e.forecast_exit().unwrap().0, (175., 180., 0.));
+    e.orders.clear();
+    assert!(e.snapshot()["now"]["transition"]["exit"].is_null());
+    let short = e.entry(
+        Origin::Order("short".into()),
+        json!({"url":"https://example.test/short","duration":20.}),
+        String::new(),
+    );
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/next","duration":180.}),
+        String::new(),
+    );
+    e.select_entry(short, 0.);
+    e.orders.push_back(next);
+    assert_eq!(e.forecast_exit().unwrap().0, (19.5, 20., 0.));
+    e.s["switch_fade_ms"] = json!(0);
+    assert!(e.forecast_exit().is_none());
 }

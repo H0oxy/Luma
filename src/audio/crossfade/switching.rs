@@ -175,7 +175,7 @@ impl Playback {
         b.fade.as_ref().map_or(b.edges.attack, |f| f.frames as u64) as f64 / RATE as f64
     }
 
-    pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool) {
+    pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool, bool) {
         let b = self.buffers.lock();
         let exit = b.planned_exit.or_else(|| {
             (b.edges.release > 0).then(|| {
@@ -190,7 +190,7 @@ impl Playback {
         let blending = b.fade.as_ref().is_some_and(|f| f.index < f.frames)
             || b.frames + b.edges.offset < b.edges.attack
             || b.edges.release_started(b.frames) && b.frames + b.edges.offset < b.edges.end;
-        (exit, blending)
+        (exit, blending, b.planned_exit.is_some())
     }
 
     pub(crate) fn has_release(&self) -> bool {
