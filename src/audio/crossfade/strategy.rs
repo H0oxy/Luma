@@ -12,8 +12,8 @@ mod repeat;
 mod tests;
 mod volume;
 pub(super) use preflight::{
-    audition, best_dj, best_pickup, focus_bass, prefer_entry, prefer_exit, prefer_reference,
-    refine, spectral_mix,
+    audition, best_dj, best_pickup, focus_bass, foreground_release, prefer_entry, prefer_exit,
+    prefer_reference, refine, spectral_mix,
 };
 
 #[derive(Clone, Default)]

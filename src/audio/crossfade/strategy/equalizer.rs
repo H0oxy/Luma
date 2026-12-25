@@ -80,6 +80,22 @@ impl Treble {
         }
     }
 
+    // Add a smooth outgoing presence-band cut to the chosen EQ. Combine
+    // attenuation multiplicatively and leave the incoming bands unchanged.
+    pub(in crate::audio::crossfade) fn soften_exit(
+        &mut self,
+        amounts: &[f32],
+        middle: f32,
+        high: f32,
+    ) {
+        self.points.resize(amounts.len(), [0.; 2]);
+        self.mid.resize(amounts.len(), [0.; 2]);
+        for ((top, mid), &amount) in self.points.iter_mut().zip(&mut self.mid).zip(amounts) {
+            mid[0] += (1. - mid[0]) * amount * middle;
+            top[0] += (1. - top[0]) * amount * high;
+        }
+    }
+
     pub(in crate::audio::crossfade) fn band_gains(
         &self,
         at: usize,

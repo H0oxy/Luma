@@ -69,7 +69,7 @@ pub(crate) fn render_preview_with_cues(
         level.prime(&start[..start.len().min(RATE / 100 * FRAME)].to_vec().into());
         advance(level, warmup);
     }
-    let mut plan = Plan::prepare(
+    let mut plan = Plan::prepare_timing(
         tail,
         &head[..head_bytes(lookahead).min(head.len())],
         (budget.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize,
@@ -118,6 +118,7 @@ pub(crate) fn render_preview_with_cues(
             plan = selected;
         }
     }
+    super::strategy::foreground_release(&mut plan, tail, head, &(out.clone(), input.clone()));
     // Drawing consumes a copy of the tempo-corrected tail. Keep the
     // original plan for the main player's exact first mixed frame.
     plan.info = render(plan.clone(), tail, head, length)?;

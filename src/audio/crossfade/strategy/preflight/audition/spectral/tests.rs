@@ -157,6 +157,7 @@ fn late_spectral_plan_drops_filters_and_extended_graph() {
     let b = source(670., 1);
     let mut p = matched();
     shape(&mut p, 0.5, 0.0625, true, Shape::Bands);
+    p.info["foreground_release"] = true.into();
     p.record_envelope();
     assert_eq!(p.info["envelope"][0].as_array().unwrap().len(), 10);
     let late = RATE / 10;
@@ -170,6 +171,7 @@ fn late_spectral_plan_drops_filters_and_extended_graph() {
     };
     p.transfer(&mut old, &mut next, b.into()).unwrap();
     assert!(p.info.get("spectral_mix").is_none());
+    assert!(p.info.get("foreground_release").is_none());
     assert_eq!(p.info["envelope"][0].as_array().unwrap().len(), 6);
     assert!(!next.fade.as_ref().unwrap().processing.active());
 }

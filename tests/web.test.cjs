@@ -1518,11 +1518,12 @@ test("musical cue distinguishes pickup offset from the actual drop",async()=>{
 });
 
 test("the spectral graph shows separate mid and high curves",async()=>{
-  const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",
+  const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",foreground_release:true,
     envelope:[[1,0,1,0,0,0,1,0,1,0],[1,1,0,1,0,0,.7,.7,.5,.5],[0,1,0,1,0,0,0,1,0,1]]};
   const {host}=await transitionPanel(report,"en");
   assert.match(mixReportText(host.lastChild),/Mids.*Highs/);
   assert.match(mixReportText(host.lastChild),/spectral blend/);
+  assert.match(mixReportText(host.lastChild),/Soft foreground release/);
 });
 
 test("mix report groups actual colored curves, status and metrics",async()=>{

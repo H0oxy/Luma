@@ -309,6 +309,7 @@ const Studio = (() => {
       row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
       row(L("Особенности","Highlights"),[
         report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
+        report.foreground_release===true?L("Мягкий уход середины","Soft foreground release"):"",
         report.bass_focus===true?L("чёткая смена баса","defined bass handoff"):"",
         report.matched?L("ритм совпал","beats aligned"):""],"highlights"),
       row(L("Коррекция","Adjustments"),[plan.trim,plan.balance,tempo,level]),

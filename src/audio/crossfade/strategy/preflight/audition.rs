@@ -6,7 +6,9 @@ use super::{FRAME, HOP, Levels, Plan, RATE, Render, smooth};
 use crate::audio::crossfade::blend::{Filter, Sweep};
 
 mod center;
+mod release;
 mod sections;
+pub(in crate::audio::crossfade) use release::foreground_release;
 mod spectral;
 pub(in crate::audio::crossfade) use sections::best_pickup;
 pub(in crate::audio::crossfade) use spectral::spectral_mix;

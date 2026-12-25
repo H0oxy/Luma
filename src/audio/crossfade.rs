@@ -370,6 +370,25 @@ impl Plan {
             Option<super::normalize::Level>,
         ),
     ) -> Option<Self> {
+        let mut plan = Self::prepare_timing(tail, head, max, length, smart, hints, levels.clone())?;
+        if smart {
+            strategy::foreground_release(&mut plan, tail, head, &levels);
+        }
+        Some(plan)
+    }
+
+    fn prepare_timing(
+        tail: &[u8],
+        head: &[u8],
+        max: usize,
+        length: usize,
+        smart: bool,
+        hints: CueHints,
+        levels: (
+            Option<super::normalize::Level>,
+            Option<super::normalize::Level>,
+        ),
+    ) -> Option<Self> {
         if !smart || hints.preserve_edges {
             return Self::prepare_base(
                 tail,
@@ -743,6 +762,7 @@ impl Plan {
                 "dj_sync_error_ms",
                 "bass_focus",
                 "spectral_mix",
+                "foreground_release",
                 "pivot",
                 "bass_width",
             ] {

@@ -9,7 +9,7 @@ use std::collections::VecDeque;
 
 mod audition;
 pub(in crate::audio::crossfade) use audition::{
-    audition, best_dj, best_pickup, focus_bass, spectral_mix,
+    audition, best_dj, best_pickup, focus_bass, foreground_release, spectral_mix,
 };
 mod rise;
 #[cfg(test)]

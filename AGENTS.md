@@ -11,6 +11,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Track transitions](docs/crossfade.md) covers buffering, timing and playback.
 - [Drum alignment](docs/crossfade-drums.md) covers matching active percussion before a quiet ending.
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.
+- [Foreground release](docs/crossfade-foreground.md) covers the outgoing presence-band EQ and reference comparison.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
 - [Musical timing comparison](docs/crossfade-dj.md) covers bounded phrase, rhythm relay and harmonic candidates.
