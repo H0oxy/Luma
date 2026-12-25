@@ -581,7 +581,11 @@ async fn simultaneous_orders_share_one_probe_and_keep_separate_answers() {
     assert_eq!(e.orders.len(), 1);
     assert_eq!(answers.try_recv().unwrap(), ("two".into(), false));
     e.take_next();
-    e.current.as_mut().unwrap().heard = 3.;
+    // Render the complete three-second source through the output callback.
+    // A total alone cannot prove that the short request had no skipped gap.
+    for _ in 0..300 {
+        e.playback.airtime_block(false);
+    }
     e.finish(true);
     assert_eq!(answers.try_recv().unwrap(), ("one".into(), true));
     assert!(answers.try_recv().is_err());

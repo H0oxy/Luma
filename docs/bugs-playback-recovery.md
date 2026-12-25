@@ -16,7 +16,10 @@
 - **Verification** `replaying_part_of_a_short_request_cannot_pay_for_skipped_audio`
   checks a skipped section, overlapping complete playback and a complete
   recording heard out of order. `completed_orders_count_only_audio_sent_to_the_stream`
-  covers dropped stream frames and pause.
+  covers dropped stream frames and pause. The optional FFmpeg test
+  `simultaneous_orders_share_one_probe_and_keep_separate_answers` drives
+  three seconds of output callbacks so both the duration and source
+  coverage reach settlement. Its old fixture set only the duration counter.
 
 ## An offline audio copy could restore a video URL from an old proxy
 
@@ -85,3 +88,13 @@ This is a source comparison. The new cases above extend findings 13 and 15.
 | 30 | Format selection prefers a declared audio codec. |
 | 31–33 | Priority preparation waits for decoded audio, checks queue priority and respects pause. |
 | 34 | Validation and playback recheck the applicable request policy. |
+
+## Optional integration tests
+
+The Windows test process exited with 0xc0000005 during the local preview
+graph check while another suite was also running. The graph check passed
+alone and then with 12 other local tests, using one test thread and
+`RUST_MIN_STACK=16777216`. These runs changed both concurrency and available
+stack space. The cause remains unconfirmed. The successful cases include
+the five cached transitions across Next, Previous and pause, simultaneous
+orders, imports and cache recovery from synthetic loopback recordings.
