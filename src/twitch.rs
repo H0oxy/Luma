@@ -566,7 +566,15 @@ impl Twitch {
                     );
                     credentials::set_secret(&self.path(), &id, secret.trim())?;
                 } else if let Some(cid) = d["client_id"].as_str() {
-                    self.change_id(cid).await?;
+                    // Only the explicit settings save can replace the app ID.
+                    // A stale OBS/browser panel must not log out a newer session.
+                    ensure!(
+                        crate::store::normalize_client_id(cid) == self.client_id(),
+                        crate::i18n::text(
+                            "Обновите вкладку Twitch и сохраните Client ID в настройках",
+                            "Refresh the Twitch tab and save the Client ID in settings"
+                        )
+                    );
                 }
                 ensure!(
                     !self.client_id().is_empty(),

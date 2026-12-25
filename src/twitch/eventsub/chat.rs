@@ -335,7 +335,7 @@ impl Twitch {
             let data = tokio::select! {
                 _=&mut send=>return Ok(()),
                 _=&mut handle=>return Ok(()),
-                data=timeout(conn.wait,frame(&mut conn.socket))=>data??,
+                data=timeout(conn.wait,conn.next_frame())=>data??,
             };
             match data["metadata"]["message_type"].as_str() {
                 Some("notification") => {
@@ -348,7 +348,18 @@ impl Twitch {
                         .as_str()
                         .context("missing chat handoff")?;
                     ensure!(url.starts_with("wss://"));
-                    conn = timeout(Duration::from_secs(15), open(url)).await??;
+                    conn = handoff_socket(&mut conn, url, |data| {
+                        if data["metadata"]["message_type"] == "notification"
+                            && let Some(command) = Command::parse(self, &api.bid, &data)
+                        {
+                            let _ = incoming.try_send(command);
+                        } else if data["metadata"]["message_type"] == "revocation"
+                            && data["payload"]["subscription"]["status"] == "authorization_revoked"
+                        {
+                            api.recheck.notify_one();
+                        }
+                    })
+                    .await?;
                 }
                 Some("revocation") => {
                     if data["payload"]["subscription"]["status"] == "authorization_revoked" {

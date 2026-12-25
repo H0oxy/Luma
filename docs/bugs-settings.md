@@ -199,6 +199,13 @@ allowlisting, local origin checks, export isolation and header filtering.
 - A failed Client ID settings write leaves the previous session intact. Record socket close codes and chat errors; reconnect without waiting for an interrupted reward scan.
 - Verification: local fixtures cover two public refreshes across restart, the delayed startup save, failed Client ID writes, immediate authorization rechecks and subscription revocation. Twitch requires consent again if the refresh grant itself expires or is revoked.
 
+### Keep Twitch connected through OAuth outages and slow subscriptions
+
+- Only explicit settings saves replace Client ID. Login requests from stale OBS/browser panels cannot replace the current ID or discard the current grant.
+- Bound the optional OAuth preflight. A confirmed invalid grant requires login; a temporary validation outage only triggers a background recheck and does not block the EventSub connection.
+- Service Ping and buffer notifications while starting subscriptions. Keep reading the old socket during Twitch-initiated handoffs for rewards and chat. Ordinary socket failures use the existing automatic reconnect loop.
+- Verification: local mocks cover stale Client ID, temporary validation failure, Ping/Pong during a delayed subscription, delivery of an early event and a confirmed invalid grant.
+
 ### Confidential Twitch apps stuck on sign-in
 
 - **Symptom** The first device login worked but a later launch kept

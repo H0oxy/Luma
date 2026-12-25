@@ -1,10 +1,10 @@
 mod chat;
 use super::{Api, MAX_ORDERS, Twitch};
 use anyhow::{Context, Result, bail, ensure};
-use futures_util::{StreamExt, stream};
+use futures_util::{SinkExt, StreamExt, stream};
 use reqwest::Method;
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::VecDeque, time::Duration};
 use time::{OffsetDateTime, format_description::well_known::Rfc3339};
 use tokio::{
     net::TcpStream,
@@ -16,7 +16,8 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 const WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 const SUBSCRIPTION: &str = "channel.channel_points_custom_reward_redemption.add";
 const UPDATE: &str = "channel.channel_points_custom_reward_redemption.update";
-const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
+// Leave a small margin before Twitch's ten-second first-subscription deadline.
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(9);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Order = (String, String, Option<(String, super::access::Audience)>);
 type Queue = mpsc::Sender<Order>;
@@ -86,6 +87,17 @@ pub(super) struct Connection {
     socket: Socket,
     wait: Duration,
     id: String,
+    pending: VecDeque<Value>,
+}
+
+impl Connection {
+    pub(super) async fn next_frame(&mut self) -> Result<Value> {
+        if let Some(data) = self.pending.pop_front() {
+            Ok(data)
+        } else {
+            frame(&mut self.socket).await
+        }
+    }
 }
 
 async fn frame(socket: &mut Socket) -> Result<Value> {
@@ -102,6 +114,8 @@ async fn frame(socket: &mut Socket) -> Result<Value> {
             Message::Close(None) => {
                 bail!(crate::i18n::text("Соединение закрыто", "Connection closed"))
             }
+            // Tungstenite queues the Pong automatically on receipt of Ping.
+            Message::Ping(_) => socket.flush().await?,
             _ => continue,
         }
     }
@@ -130,30 +144,37 @@ async fn open(url: &str) -> Result<Connection> {
         socket,
         wait: Duration::from_secs(seconds + 5),
         id,
+        pending: VecDeque::new(),
     })
 }
 
-// A Welcome message starts Twitch's ten-second subscription window. Finish
-// token verification before opening a socket and never let initial POSTs
-// consume an unbounded retry/refresh cycle while no one reads that socket.
+// Prefer verifying the grant before opening the socket. An OAuth outage
+// does not prove that the current token is invalid; Helix can still work.
+// Read the socket throughout subscription so Ping and early events are handled.
 pub(super) async fn subscribe_socket(
     api: &Api,
     url: &str,
     subscriptions: &[(&str, Value)],
     subscribe_timeout: Duration,
 ) -> Result<Connection> {
-    let valid = api.revalidate().await;
-    if matches!(&valid, Ok(false)) || matches!(&valid, Err(e) if e.is::<super::api::ClientIssue>())
-    {
-        api.recheck.notify_one();
+    match timeout(Duration::from_secs(3), api.revalidate()).await {
+        Ok(Ok(true)) => {}
+        Ok(Ok(false)) => {
+            api.recheck.notify_one();
+            bail!(crate::i18n::text(
+                "Требуется повторная авторизация",
+                "Sign in again"
+            ));
+        }
+        Ok(Err(e)) if e.is::<super::api::ClientIssue>() => {
+            api.recheck.notify_one();
+            return Err(e);
+        }
+        _ => api.recheck.notify_one(),
     }
-    ensure!(
-        valid?,
-        crate::i18n::text("Требуется повторная авторизация", "Sign in again")
-    );
-    let conn = timeout(Duration::from_secs(15), open(url)).await??;
+    let mut conn = timeout(Duration::from_secs(15), open(url)).await??;
     for (kind, condition) in subscriptions {
-        timeout(
+        let subscribe = timeout(
             subscribe_timeout,
             api.request(
                 Method::POST,
@@ -164,11 +185,54 @@ pub(super) async fn subscribe_socket(
                     "transport":{"method":"websocket","session_id":conn.id},
                 }),
             ),
-        )
-        .await
-        .context("EventSub subscription timed out")??;
+        );
+        tokio::pin!(subscribe);
+        loop {
+            tokio::select! {
+                result = &mut subscribe => {
+                    result.context("EventSub subscription timed out")??;
+                    break;
+                }
+                data = frame(&mut conn.socket) => {
+                    let data = data?;
+                    if data["metadata"]["message_type"] == "revocation"
+                        && data["payload"]["subscription"]["status"] == "authorization_revoked"
+                    {
+                        api.recheck.notify_one();
+                    }
+                    if data["metadata"]["message_type"] != "session_keepalive" {
+                        // Do not lose events arriving after the first subscription.
+                        ensure!(conn.pending.len() < 512, "EventSub initial inbox full");
+                        conn.pending.push_back(data);
+                    }
+                }
+            }
+        }
     }
     Ok(conn)
+}
+
+async fn handoff_socket(
+    old: &mut Connection,
+    url: &str,
+    mut receive: impl FnMut(Value),
+) -> Result<Connection> {
+    // Drain early events before starting the new connection. Twitch can
+    // deliver notifications on the old socket throughout the handoff.
+    for data in old.pending.drain(..) {
+        receive(data);
+    }
+    let welcome = timeout(Duration::from_secs(25), open(url));
+    tokio::pin!(welcome);
+    loop {
+        tokio::select! {
+            result = &mut welcome => return result?,
+            msg = frame(&mut old.socket) => match msg {
+                Ok(data) => receive(data),
+                Err(_) => return welcome.await?,
+            }
+        }
+    }
 }
 
 impl Twitch {
@@ -289,7 +353,7 @@ impl Twitch {
                         scan = Box::pin(self.scan(api));
                         inbox.collecting = true;
                     }
-                    data = timeout_at(deadline, frame(&mut conn.socket)) => {
+                    data = timeout_at(deadline, conn.next_frame()) => {
                         let data = data??;
                         let payload = &data["payload"];
                         match data["metadata"]["message_type"].as_str() {
@@ -335,20 +399,17 @@ impl Twitch {
         url: &str,
         inbox: &mut Inbox<'_>,
     ) -> Result<Connection> {
-        // Twitch keeps sending notifications to the old socket until the new
-        // socket receives its welcome. Read both during that overlap.
-        let welcome = timeout(Duration::from_secs(25), open(url));
-        tokio::pin!(welcome);
-        loop {
-            tokio::select! {
-                result=&mut welcome=>return result?,
-                msg=frame(&mut old.socket)=>match msg {
-                    Ok(data) if data["metadata"]["message_type"]=="notification" => self.notification(&data["payload"],inbox),
-                    Ok(_) => (),
-                    Err(_) => return welcome.await?,
-                },
+        handoff_socket(old, url, |data| {
+            if data["metadata"]["message_type"] == "notification" {
+                self.notification(&data["payload"], inbox);
+            } else if data["metadata"]["message_type"] == "revocation"
+                && data["payload"]["subscription"]["status"] == "authorization_revoked"
+                && let Some(api) = self.state.lock().api.clone()
+            {
+                api.recheck.notify_one();
             }
-        }
+        })
+        .await
     }
 
     pub(super) fn notification(&self, payload: &Value, inbox: &mut Inbox<'_>) {

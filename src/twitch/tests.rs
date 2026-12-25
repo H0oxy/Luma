@@ -76,6 +76,138 @@ async fn eventsub_checks_grant_before_opening_and_bounds_subscription_wait() -> 
 }
 
 #[tokio::test]
+async fn stale_panel_login_cannot_replace_the_saved_client_or_grant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (tw, api) = mock_twitch(dir.path(), Router::new()).await?;
+    tw.engine.lock().s["client_id"] = json!("client");
+    credentials::save(
+        &tw.path(),
+        &json!({"access_token":"fake","refresh_token":"current-grant"}),
+    )?;
+    let instance = tw.engine.lock().instance;
+    assert!(
+        tw.command(&json!({"cmd":"tw_login","instance":instance,"client_id":"stale"}))
+            .await
+            .is_err()
+    );
+    assert_eq!(tw.client_id(), "client");
+    assert!(Arc::ptr_eq(tw.state.lock().api.as_ref().unwrap(), &api));
+    assert_eq!(
+        credentials::read(&tw.path())?.unwrap()["refresh_token"],
+        "current-grant"
+    );
+    tw.command(&json!({"cmd":"tw_login","instance":instance,"client_id":"client"}))
+        .await?;
+    assert!(Arc::ptr_eq(tw.state.lock().api.as_ref().unwrap(), &api));
+    Ok(())
+}
+
+#[tokio::test]
+async fn oauth_outage_does_not_block_eventsub_and_ping_is_answered_during_subscription()
+-> Result<()> {
+    use futures_util::StreamExt;
+    let dir = tempfile::tempdir()?;
+    let release = Arc::new(Notify::new());
+    let post_release = release.clone();
+    let routes = Router::new()
+        .route(
+            "/validate",
+            get(|| async { StatusCode::SERVICE_UNAVAILABLE }),
+        )
+        .route(
+            "/eventsub/subscriptions",
+            post(move || {
+                let release = post_release.clone();
+                async move {
+                    release.notified().await;
+                    (StatusCode::ACCEPTED, Json(json!({})))
+                }
+            }),
+        );
+    let (_, api) = mock_twitch(dir.path(), routes).await?;
+    let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", ws.local_addr()?);
+    let (done, keep_open) = tokio::sync::oneshot::channel::<()>();
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+        for message in [
+            json!({"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"session"}}}),
+            json!({"metadata":{"message_type":"notification","message_id":"early"},"payload":{"event":{"id":"early"}}}),
+        ] {
+            socket
+                .send(Message::Text(message.to_string().into()))
+                .await
+                .unwrap();
+        }
+        let ping = b"keepalive".to_vec();
+        socket
+            .send(Message::Ping(ping.clone().into()))
+            .await
+            .unwrap();
+        // Helix delays its response until the server actually receives Pong.
+        let response = timeout(Duration::from_secs(2), socket.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        assert_eq!(response, Message::Pong(ping.into()));
+        release.notify_one();
+        keep_open.await.unwrap();
+    });
+    let mut conn = timeout(
+        Duration::from_secs(3),
+        eventsub::subscribe_socket(
+            &api,
+            &url,
+            &[(
+                "channel.chat.message",
+                json!({"broadcaster_user_id":"account","user_id":"account"}),
+            )],
+            Duration::from_secs(2),
+        ),
+    )
+    .await??;
+    assert_eq!(
+        timeout(Duration::from_secs(1), conn.next_frame()).await??["metadata"]["message_id"],
+        "early"
+    );
+    timeout(Duration::from_secs(1), api.recheck.notified()).await?;
+    done.send(()).unwrap();
+    server.await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn eventsub_does_not_open_a_socket_after_confirmed_invalid_grant() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (_, api) = mock_twitch(
+        dir.path(),
+        Router::new().route("/validate", get(|| async { StatusCode::UNAUTHORIZED })),
+    )
+    .await?;
+    let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", ws.local_addr()?);
+    let result = timeout(
+        Duration::from_secs(1),
+        eventsub::subscribe_socket(
+            &api,
+            &url,
+            &[("channel.chat.message", json!({}))],
+            Duration::from_secs(1),
+        ),
+    )
+    .await?;
+    assert!(result.is_err());
+    assert!(
+        timeout(Duration::from_millis(50), ws.accept())
+            .await
+            .is_err()
+    );
+    timeout(Duration::from_secs(1), api.recheck.notified()).await?;
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_login_and_eventsub_welcome() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tw = crate::App::new(dir.path()).0.twitch;
