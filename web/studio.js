@@ -289,7 +289,7 @@ const Studio = (() => {
       bass?swatch(L("Бас","Bass"),"bass"):null,
       bands?swatch(L("Середина","Mids"),"mids"):null,
       bands?swatch(L("Верхи","Highs"),"highs"):null,
-      filter?swatch(L("Сила фильтра","Filter strength"),"filter"):null,
+      filter?swatch(report.filter_curve==="cutoff"?L("\u0427\u0430\u0441\u0442\u043e\u0442\u0430 \u0441\u0440\u0435\u0437\u0430","Cutoff position"):L("Сила фильтра","Filter strength"),"filter"):null,
       cue!==null?swatch(L("\u041c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430","Musical cue"),"cue"):null);
     const row=(name,values,tone="")=>{
       const items=values.filter(Boolean);
@@ -311,6 +311,7 @@ const Studio = (() => {
         report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
         report.foreground_release===true?L("Мягкий уход середины","Soft foreground release"):"",
         report.bass_focus===true?L("чёткая смена баса","defined bass handoff"):"",
+        report.filter_curve==="cutoff"?L("\u041f\u0440\u043e\u0445\u043e\u0434 \u0447\u0430\u0441\u0442\u043e\u0442\u044b \u0441\u0440\u0435\u0437\u0430","Cutoff sweep"):"",
         report.matched?L("ритм совпал","beats aligned"):""],"highlights"),
       row(L("Коррекция","Adjustments"),[plan.trim,plan.balance,tempo,level]),
       row(L("Границы","Track edges"),[

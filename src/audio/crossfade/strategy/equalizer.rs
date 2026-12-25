@@ -80,6 +80,27 @@ impl Treble {
         }
     }
 
+    #[cfg(test)]
+    pub(super) fn relay(n: usize, hit: f32, bass_first: bool) -> Self {
+        let points: Vec<_> = (0..=n)
+            .map(|i| {
+                let t = i as f32 / n as f32;
+                let old = 1. - smooth((t - hit) / (1. - hit));
+                let new = if bass_first {
+                    smooth((t - hit) / (1. - hit))
+                } else {
+                    smooth(t / (0.65 * hit))
+                };
+                [1. - old, 1. - new]
+            })
+            .collect();
+        Self {
+            mid: points.clone(),
+            points,
+            ..Default::default()
+        }
+    }
+
     // Add a smooth outgoing presence-band cut to the chosen EQ. Combine
     // attenuation multiplicatively and leave the incoming bands unchanged.
     pub(in crate::audio::crossfade) fn soften_exit(

@@ -220,6 +220,7 @@ impl CueIndex {
             .rhythm()
             .filter(Rhythm::steady)
             .or_else(|| local_rhythm(&old, n.saturating_sub(1600), n))
+            .or_else(|| dj::boundary_grid(&old, false))
         else {
             return self.energy_candidates(base, &old, &new, max, duration, incoming);
         };
@@ -238,24 +239,44 @@ impl CueIndex {
             );
         }
         let mut ranked = vec![];
-        for &(y, kind, strength, grid) in &self.points {
+        let bar_a = dj::bar_phase(&a);
+        let ends = outgoing_ends(&old, &a, bar_a);
+        for (&(y, kind, strength, grid), &end) in self
+            .points
+            .iter()
+            .flat_map(|point| ends.iter().map(move |end| (point, end)))
+        {
             let b = &self.grids[grid];
-            if !(300..=3400).contains(&y) || !can_retime(a.beat, b.beat) {
+            if !(100..=3400).contains(&y) || !can_retime(a.beat, b.beat) {
                 continue;
             }
             // Give the new section its pickup; start the decoder before
             // the musical landmark instead of cutting on the drop itself.
+            let bar_b = dj::bar_phase(b);
+            let cut = n - end;
+            if cut > 0 && kind == Kind::Lead {
+                continue;
+            }
             for beats in [4., 8., 16., 32.] {
                 let half = (beats * a.beat / 2.).round() as usize;
-                if half >= n || half < 75 {
+                if half >= end || half < 75 {
                     continue;
                 }
-                let near = n - half;
-                for &x in &a.hits {
-                    if x.abs_diff(near) as f64 > a.beat * 0.50 || x >= n {
+                let near = end - half;
+                for (&x, metered) in a.hits.iter().flat_map(|x| [false, true].map(|m| (x, m))) {
+                    if x >= end
+                        || x.abs_diff(near) as f64 > a.beat * if metered { 1.25 } else { 0.50 }
+                        || metered && kind == Kind::Lead
+                    {
                         continue;
                     }
-                    let source = 2 * (n - x) * HOP;
+                    // Compare the centred handoff against a whole measured
+                    // bar span. The latter can pass the bass off-centre.
+                    let source = if metered {
+                        (beats * a.beat).round() as usize * HOP
+                    } else {
+                        2 * (end - x) * HOP
+                    };
                     let frames =
                         (source as f64 * b.beat / a.beat / HOP as f64).round() as usize * HOP;
                     let source = if source.abs_diff(frames) < RATE / 40 {
@@ -265,9 +286,9 @@ impl CueIndex {
                     };
                     if source.max(frames) > max
                         || frames < 2 * RATE
-                        || source > duration.saturating_sub(base.trailing) / 3
-                        || source > n * HOP
-                        || source + RATE / 2 > n * HOP
+                        || source > duration.saturating_sub(base.trailing + cut * HOP) / 3
+                        || source > end * HOP
+                        || source + RATE / 2 > end * HOP
                     {
                         continue;
                     }
@@ -277,14 +298,24 @@ impl CueIndex {
                     if source.max(frames) > crate::audio::crossfade::MAX_SECONDS as usize * RATE
                         && (beats != 32.
                             || kind == Kind::Lead
-                            || dj::phase(&a, x as f64, dj::bar_phase(&a)) != Some(0)
-                            || dj::phase(b, y as f64, dj::bar_phase(b)) != Some(0))
+                            || dj::phase(&a, x as f64, bar_a) != Some(0)
+                            || dj::phase(b, y as f64, bar_b) != Some(0))
                     {
                         continue;
                     }
                     let span = frames / HOP;
                     let before = if kind == Kind::Lead {
                         span.saturating_sub(65)
+                    } else if metered {
+                        let start = end - source / HOP;
+                        let Some(pickup) = x.checked_sub(start) else {
+                            continue;
+                        };
+                        let center = pickup as f64 * HOP as f64 / source as f64;
+                        if !(0.32..=0.68).contains(&center) {
+                            continue;
+                        }
+                        (center * span as f64).round() as usize
                     } else {
                         span / 2
                     };
@@ -320,7 +351,7 @@ impl CueIndex {
                         (None, Some(cue), 0.45)
                     } else {
                         let Some(err) =
-                            accent_error(&a, b, x, y, n - source / HOP..n, skip..skip + span)
+                            accent_error(&a, b, x, y, end - source / HOP..end, skip..skip + span)
                         else {
                             continue;
                         };
@@ -331,7 +362,7 @@ impl CueIndex {
                         }
                         (
                             Some(Join {
-                                cut: 0,
+                                cut,
                                 skip,
                                 source,
                                 frames,
@@ -346,25 +377,59 @@ impl CueIndex {
                             fit - err,
                         )
                     };
-                    let outgoing_change =
-                        rms(&old.levels[x..]) / rms(&old.levels[n - source / HOP..x]).max(100.);
-                    let score = strength + fit
+                    let outgoing_change = rms(&old.levels[x..end])
+                        / rms(&old.levels[end - source / HOP..x]).max(100.);
+                    // A supported common bar start is stronger evidence than
+                    // two matching kicks. Unknown metre is neutral.
+                    let phase = match (
+                        dj::phase(&a, x as f64, bar_a),
+                        dj::phase(b, y as f64, bar_b),
+                    ) {
+                        (Some(0), Some(0)) => 0.24,
+                        (Some(l), Some(r)) if l == r => 0.05,
+                        (Some(_), Some(_)) => -0.18,
+                        _ => 0.,
+                    };
+                    let score = strength + fit + phase
                         - 0.22 * outgoing_change
-                        - leading as f32 / RATE as f32 * 0.026;
-                    ranked.push((score, y, kind, frames, skip, join, cue, grid));
+                        - leading as f32 / RATE as f32 * 0.026
+                        - 0.0015 * cut as f32
+                        + if metered {
+                            0.10 - 0.3 * (before as f32 / span as f32 - 0.5).abs()
+                        } else {
+                            0.
+                        };
+                    ranked.push((score, y, kind, frames, skip, join, cue, grid, cut, metered));
                 }
             }
         }
-        ranked.sort_by(|a, b| b.0.total_cmp(&a.0));
+        // Rehearse the existing centred search first. One additional
+        // whole-bar candidate may compete with its winners, but cannot
+        // consume their attempts or change their source clocks.
+        ranked.sort_by(|a, b| a.9.cmp(&b.9).then_with(|| b.0.total_cmp(&a.0)));
         let mut selected = vec![];
-        let mut last_point = None;
-        for (_, y, kind, frames, skip, join, cue, grid) in ranked.into_iter().take(4) {
+        let mut tried: Vec<(usize, usize, usize, usize, bool)> = vec![];
+        let mut metered_attempts = 0;
+        for (_, y, kind, frames, skip, join, cue, grid, cut, metered) in ranked {
             let b = &self.grids[grid];
-            if selected.len() >= 2 {
-                break;
-            }
-            if last_point.is_some_and(|p: usize| p.abs_diff(y) < 75) {
+            if metered {
+                if metered_attempts >= 2 || selected.len() >= 3 {
+                    break;
+                }
+            } else if selected.len() >= 2 || tried.len() >= 4 {
                 continue;
+            }
+            if tried.iter().any(|&(at, length, end, pickup, was_metered)| {
+                at.abs_diff(y) < 75
+                    && length.abs_diff(frames) < RATE / 2
+                    && end.abs_diff(cut) < 20
+                    && (!metered && !was_metered || pickup.abs_diff(skip) < 12)
+            }) {
+                continue;
+            }
+            tried.push((y, frames, cut, skip, metered));
+            if metered {
+                metered_attempts += 1;
             }
             let vocal = cue.is_some();
             let frames = cue.as_ref().map_or(frames, |c| c.frames);
@@ -391,20 +456,31 @@ impl CueIndex {
                         .collect(),
                 };
                 // A claimed lock must survive the actual stretched PCM.
-                if dj::verified_sync(&mut plan, &old, &shifted).is_none() {
+                if dj::verified_sync(&mut plan, &old, &shifted, cut * HOP).is_none() {
                     continue;
+                }
+                // The selected attack, not the nearest beat to 50%, owns
+                // the later bass and spectral comparison.
+                if metered {
+                    let at = (y - skip) as f32 * HOP as f32 / plan.frames as f32;
+                    plan.center_beat = Some((at, b.beat as f32 * HOP as f32 / plan.frames as f32));
                 }
             }
             plan.trailing += base.trailing;
             plan.info["outro"] = (plan.trailing as f64 / RATE as f64).into();
             plan.info["musical_entry"] = true.into();
+            if cut > 0 {
+                plan.info["rhythmic_exit"] = true.into();
+            }
             if skip > self.protected && plan.leading > base.leading + RATE / 10 {
                 plan.info["cue_quiet_entry"] = true.into();
             }
             plan.info["entry_section"] = kind.name().into();
             plan.info["cue_at"] = ((self.quiet + y * HOP) as f64 / RATE as f64).into();
-            last_point = Some(y);
             selected.push(plan);
+            if metered {
+                break;
+            }
         }
         if selected.is_empty() {
             self.energy_candidates(base, &old, &new, max, duration, incoming)
@@ -425,17 +501,26 @@ impl CueIndex {
         duration: usize,
         incoming: f64,
     ) -> Vec<Plan> {
-        let span = base
-            .frames
-            .min(13 * RATE / 2)
-            .min(max)
-            .min(duration.saturating_sub(base.trailing) / 3);
-        if span < 2 * RATE || span + RATE / 2 > old.pcm.len() {
+        // An unmetered alternative cannot undo a verified rhythm lock.
+        if base.info["matched"] == true {
             return vec![];
         }
-        let frames = span / HOP * HOP;
+        let budget = (13 * RATE / 2)
+            .min(max)
+            .min(duration.saturating_sub(base.trailing) / 3)
+            .min(old.pcm.len().saturating_sub(RATE / 2));
+        if budget < 2 * RATE {
+            return vec![];
+        }
+        let default_frames = base.frames.min(budget) / HOP * HOP;
         let incoming_frames = (incoming * RATE as f64) as usize;
-        let before = (frames / 2 / HOP).min(if frames >= 6 * RATE { 300 } else { 150 });
+        let before =
+            (default_frames / 2 / HOP).min(if default_frames >= 6 * RATE { 300 } else { 150 });
+        let base_skip = base
+            .leading
+            .checked_sub(self.quiet)
+            .filter(|&f| f.is_multiple_of(HOP))
+            .map(|f| f / HOP);
         let mut result = vec![];
         let mut points: Vec<_> = self
             .points
@@ -456,16 +541,31 @@ impl CueIndex {
             if kind == Kind::Lead || strength < 0.8 || self.first_lead.is_some_and(|p| p <= at) {
                 continue;
             }
-            let Some(skip) = at.checked_sub(before) else {
-                continue;
+            // Try reaching a nearby landmark by changing the overlap
+            // length, without throwing away even one more source frame.
+            let keep_start = base_skip.and_then(|skip| {
+                let frames = 2 * at.checked_sub(skip)? * HOP;
+                (frames >= 2 * RATE && frames <= budget).then_some((skip, frames))
+            });
+            let (skip, frames) = if let Some(window) = keep_start {
+                window
+            } else {
+                let Some(skip) = at.checked_sub(before) else {
+                    continue;
+                };
+                if default_frames < 2 * RATE
+                    || self.quiet + skip * HOP <= base.leading + RATE
+                    || !self.can_skip_prefix(skip, at, grid.map_or(0., |g| self.grids[g].beat))
+                {
+                    continue;
+                }
+                (skip, default_frames)
             };
             let leading = self.quiet + skip * HOP;
-            if leading <= base.leading + RATE
-                || leading > 30 * RATE
+            if leading > 30 * RATE
                 || leading > incoming_frames / 6
                 || leading + 3 * frames > incoming_frames
                 || skip + frames / HOP + 100 > self.levels.len()
-                || !self.can_skip_prefix(skip, at, grid.map_or(0., |g| self.grids[g].beat))
             {
                 continue;
             }
@@ -505,10 +605,52 @@ impl CueIndex {
     }
 }
 
+// Only consider ending a phrase a little earlier when the remaining
+// material is demonstrably a weak decay. Never remove a final full bar,
+// a quiet sustained phrase or a return of the music.
+fn outgoing_ends(e: &Edge<'_>, grid: &Rhythm, bar: Option<usize>) -> Vec<usize> {
+    let n = e.levels.len();
+    let mut ends = vec![n];
+    let span = (4. * grid.beat).round() as usize;
+    let limit = (2. * grid.beat).round().min(100.) as usize;
+    if bar.is_none() || span == 0 {
+        return ends;
+    }
+    for &at in grid.hits.iter().rev() {
+        let cut = n.saturating_sub(at);
+        if cut > limit {
+            break;
+        }
+        if cut < 20 || at < 2 * span || at >= n || dj::phase(grid, at as f64, bar) != Some(0) {
+            continue;
+        }
+        let support = grid.hits.partition_point(|&h| h < at)
+            - grid.hits.partition_point(|&h| h < at - 2 * span);
+        if support < 5 {
+            continue;
+        }
+        let body = rms(&e.levels[at - span..at]);
+        let rest = &e.levels[at..];
+        if body < 300.
+            || rms(&e.levels[at - span / 2..at]) < 0.8 * body
+            || rms(rest) > 0.35 * body
+            || rest.chunks(20).any(|p| rms(p) > 0.55 * body)
+            || [&e.bass, &e.treble]
+                .into_iter()
+                .any(|band| rms(&band[at..]) > 0.45 * rms(&band[at - span..at]).max(80.))
+        {
+            continue;
+        }
+        ends.push(at);
+        break;
+    }
+    ends
+}
+
 fn energy_landmarks(e: &Edge<'_>) -> Vec<(usize, Kind, f32)> {
     let n = e.levels.len();
     let mut ranked = vec![];
-    for at in (300..n.saturating_sub(180).min(3400)).step_by(2) {
+    for at in (100..n.saturating_sub(180).min(3400)).step_by(2) {
         let level = rms(&e.levels[at..at + 45]) / rms(&e.levels[at - 45..at]).max(100.);
         if level < 0.95 {
             continue;
@@ -581,7 +723,7 @@ fn landmarks(e: &Edge<'_>, grid: &Rhythm) -> Vec<(usize, Kind, f32)> {
     let bar = dj::bar_phase(grid);
     let mut result = vec![];
     for &at in &grid.hits {
-        if !(300..=3400).contains(&at) || at < span || at + 2 * span >= n {
+        if !(100..=3400).contains(&at) || at < span || at + 2 * span >= n {
             continue;
         }
         let before = rms(&e.bass[at - span..at]);
@@ -648,6 +790,59 @@ mod tests {
                     .repeat(HOP)
             })
             .collect()
+    }
+
+    #[test]
+    fn earlier_exit_requires_a_measured_bar_and_a_weak_runout() {
+        let grid = Rhythm {
+            beat: 50.,
+            hits: (0..=1200).step_by(50).collect(),
+            accents: (0..=24)
+                .map(|i| if i % 4 == 0 { 1. } else { 0.4 })
+                .collect(),
+        };
+        let mut levels = vec![2000.; 1250];
+        levels[1200..].fill(400.);
+        let mut edge = Edge {
+            pcm: &[],
+            quiet: 0,
+            levels: levels.clone(),
+            bass: levels.clone(),
+            treble: levels,
+        };
+        let bar = dj::bar_phase(&grid);
+        assert_eq!(outgoing_ends(&edge, &grid, bar), vec![1250, 1200]);
+        assert_eq!(outgoing_ends(&edge, &grid, None), vec![1250]);
+        edge.levels[1240..].fill(2000.);
+        assert_eq!(outgoing_ends(&edge, &grid, bar), vec![1250]);
+        edge.levels[1100..].fill(400.);
+        assert_eq!(outgoing_ends(&edge, &grid, bar), vec![1250]);
+    }
+
+    #[test]
+    fn unmetered_early_landmark_can_change_the_window_without_skipping_music() {
+        let tail = pulses(28, 0);
+        let head = pulses(41, 2);
+        let old = Edge::new(&tail, false, 0).unwrap();
+        let new = Edge::new(&head, true, 0).unwrap();
+        let mut index = CueIndex::new(&head).unwrap();
+        index.points.clear();
+        index.energy_points = vec![(200, Kind::Drop, 1.5)];
+        index.first_lead = None;
+        let mut base = Plan::plain(6 * RATE).unwrap();
+        let choices = index.energy_candidates(&base, &old, &new, 12 * RATE, 180 * RATE, 180.);
+        let selected = choices.first().expect("a cue at the original entrance");
+        assert_eq!(selected.leading, base.leading);
+        assert_eq!(selected.trailing, base.trailing);
+        assert_eq!(selected.frames, 4 * RATE);
+        assert_eq!(selected.info["cue_at"], 2.);
+        assert_eq!(selected.info["matched"], false);
+        base.info["matched"] = true.into();
+        assert!(
+            index
+                .energy_candidates(&base, &old, &new, 12 * RATE, 180 * RATE, 180.)
+                .is_empty()
+        );
     }
 
     #[test]

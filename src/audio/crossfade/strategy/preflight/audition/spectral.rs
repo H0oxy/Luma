@@ -77,6 +77,7 @@ fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
     plan.sweep = None;
     for key in [
         "filter_mode",
+        "filter_curve",
         "tone_match",
         "center_swap",
         "contour_db",
@@ -365,6 +366,19 @@ pub(in crate::audio::crossfade) fn spectral_mix(
             && (!matches!(mode, Shape::BassOnly | Shape::CueBass) || bass_improved)
         {
             best = value;
+            picked = Some(candidate);
+        }
+    }
+    // The existing spectral winner determines which filter, if any, fits.
+    // Compare one stronger cutoff sweep without moving either source,
+    // changing the faders or forcing a filter onto an unmetered passage.
+    let reference = picked.as_ref().unwrap_or(plan);
+    if rhythmic && let Some(sweep) = reference.sweep.as_ref().and_then(Sweep::progressive) {
+        let mut candidate = reference.clone();
+        candidate.sweep = Some(sweep);
+        let check = Trial::measure(&candidate, tail, head, levels);
+        if valid(&check) && score(&check) + 0.12 < best {
+            candidate.info["filter_curve"] = "cutoff".into();
             picked = Some(candidate);
         }
     }

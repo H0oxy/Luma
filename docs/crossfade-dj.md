@@ -172,13 +172,16 @@ sustained spectral entrance may reach comparison, and it must improve
 the measured dry-shoulder level difference by more than 1.5 dB. This
 personal-track DJ operation can omit quiet sung introductions. Viewer
 requests do not acquire this extra cut policy.
-Keep the outgoing end of the incumbent, protect the one-third overlap
-budget, and reject insufficient context or a worse mixed result. When both tonal
+Normally keep the outgoing end of the incumbent; a bounded weak runout
+may be compared as described in [cue and filter trials](crossfade-cues.md).
+Protect the one-third overlap budget and reject insufficient context or a
+worse mixed result. When both tonal
 windows contain reliable pitch evidence, reject a substantially more
 dissonant candidate as well.
-Rank cheaply and attempt at most four timing candidates, rendering at
-most two. When the evidence is weak or the rendered comparison does not
-improve, keep the already prepared automatic transition. No new setting.
+Rank the centred search cheaply and attempt at most four timing
+candidates, rendering at most two. One additional whole-bar candidate may
+be rendered after those attempts. When evidence is weak or the rendered
+comparison does not improve, keep the already prepared transition.
 
 The prepared result carries the original source entry and musical cue
 timestamps on the same timeline; the active graph draws the cue and

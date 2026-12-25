@@ -743,6 +743,7 @@ impl Plan {
                 "volume_mode",
                 "eq_mode",
                 "filter_mode",
+                "filter_curve",
                 "tone_match",
                 "center_swap",
                 "effect",

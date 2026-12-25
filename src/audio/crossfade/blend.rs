@@ -181,10 +181,17 @@ impl Filter {
     }
 
     // One active side at a time. Both are dry at the crossover.
-    fn amounts(self, t: f32, center: f32) -> (f32, f32) {
+    fn amounts(self, t: f32, center: f32, linear: bool) -> (f32, f32) {
         use Filter::*;
-        let out = smooth((t - center) / (1. - center));
-        let input = smooth(1. - t / center);
+        let ramp = |value: f32| {
+            if linear {
+                value.clamp(0., 1.)
+            } else {
+                smooth(value)
+            }
+        };
+        let out = ramp((t - center) / (1. - center));
+        let input = ramp(1. - t / center);
         match self {
             LowIn | HighIn => (0., input),
             LowOut | HighOut | AirOut => (out, 0.),
@@ -199,6 +206,8 @@ pub(super) struct Sweep {
     points: Vec<[f32; 2]>,
     highpass: [bool; 2],
     state: [[f32; 2]; 2],
+    settings: Option<(Filter, f32, f32)>,
+    direct_cutoff: Option<f32>,
 }
 
 impl Sweep {
@@ -220,6 +229,8 @@ impl Sweep {
             points,
             highpass: [false; 2],
             state: [[0.; 2]; 2],
+            settings: None,
+            direct_cutoff: None,
         }
     }
 
@@ -228,6 +239,21 @@ impl Sweep {
     }
 
     pub(super) fn with_strength(mode: Filter, center: f32, count: usize, strength: f32) -> Self {
+        Self::build(mode, center, count, strength, false)
+    }
+
+    // An alternative to the wet-strength sweep: open the filter quickly,
+    // then move its logarithmic cutoff over the musical half-phrase.
+    // Specialized tone shading and airy exit effects keep their own shape.
+    pub(super) fn progressive(&self) -> Option<Self> {
+        let (mode, center, strength) = self.settings?;
+        (self.direct_cutoff.is_none()
+            && strength > 0.
+            && !matches!(mode, Filter::AirOut | Filter::SoftHighOut))
+        .then(|| Self::build(mode, center, self.points.len(), strength, true))
+    }
+
+    fn build(mode: Filter, center: f32, count: usize, strength: f32, direct: bool) -> Self {
         use Filter::*;
         let strength = strength.clamp(0., 1.);
         let highpass = [
@@ -239,16 +265,16 @@ impl Sweep {
         ];
         let points = (0..count)
             .map(|i| {
-                let (out, input) = mode.amounts(i as f32 / (count - 1) as f32, center);
+                let (out, input) = mode.amounts(i as f32 / (count - 1) as f32, center, direct);
                 let (out, input) = (out * strength, input * strength);
                 let wet = input + out;
                 let hz = if mode == AirOut {
                     // Use the recording's own cymbals and room sound.
                     180. * 28_f32.powf(wet)
                 } else if highpass[usize::from(input > 0.)] {
-                    65. * 16_f32.powf(wet)
+                    65. * (if direct { 2400_f32 / 65. } else { 16. }).powf(wet)
                 } else {
-                    16_000. * 0.025_f32.powf(wet)
+                    16_000. * (if direct { 250_f32 / 16000. } else { 0.025 }).powf(wet)
                 };
                 let alpha = 1. - (-std::f32::consts::TAU * hz / RATE as f32).exp();
                 [alpha, out - input]
@@ -258,6 +284,8 @@ impl Sweep {
             points,
             highpass,
             state: [[0.; 2]; 2],
+            settings: Some((mode, center, strength)),
+            direct_cutoff: direct.then_some(strength),
         }
     }
 
@@ -280,7 +308,10 @@ impl Sweep {
         } else {
             input - *low
         };
-        pair[side] -= amount.abs() * remove;
+        let wet = self.direct_cutoff.map_or(amount.abs(), |strength| {
+            strength * smooth(amount.abs() / (0.18 * strength))
+        });
+        pair[side] -= wet * remove;
         pair
     }
 
@@ -314,6 +345,22 @@ fn dipping_backing_sustains_the_old_part_before_but_never_over_the_voice() {
         }
         assert_eq!(last, 0.);
     }
+}
+
+#[test]
+fn progressive_filter_moves_cutoff_linearly_and_is_dry_at_handoff() {
+    let ordinary = Sweep::new(Filter::LowBoth, 0.5, 101);
+    let mut sweep = ordinary.progressive().unwrap();
+    assert_eq!(sweep.points[0][1], -1.);
+    assert_eq!(sweep.points[50][1], 0.);
+    assert_eq!(sweep.points[100][1], 1.);
+    assert!((sweep.points[12][1] + 0.76).abs() < 1e-5);
+    assert!(sweep.points[75][0] < ordinary.points[75][0]);
+    assert_eq!(sweep.process([0.3, 0.8], 0, 50, 0.), [0.3, 0.8]);
+    assert_eq!(sweep.process([0.3, 0.8], 1, 25, 0.)[0], 0.3);
+    assert_eq!(sweep.process([0.3, 0.8], 1, 75, 0.)[1], 0.8);
+    assert!(Sweep::shade(101, true, 0.5).progressive().is_none());
+    assert!(Sweep::new(Filter::AirOut, 0.5, 101).progressive().is_none());
 }
 
 #[test]

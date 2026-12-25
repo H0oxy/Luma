@@ -34,6 +34,80 @@ fn smooth(t: f32) -> f32 {
     x * x * (3. - 2. * x)
 }
 
+// Only the offline audition can force either relay. Live playback
+// continues to use the normal measured comparison and cannot select it.
+#[cfg(test)]
+pub(super) fn experiment_band_relay(plan: &mut Plan, bass_first: bool) -> bool {
+    if plan.frames < 2 * RATE
+        || plan.info.get("vocal_after").is_some()
+        || plan.info.get("loop_beats").is_some()
+        || plan.processing.effect.is_some()
+        || plan.info.get("mix_reference").is_some()
+    {
+        return false;
+    }
+    let seconds = plan.frames as f32 / RATE as f32;
+    let (hit, period) = plan.center_beat.unwrap_or_else(|| {
+        let cue = plan.info["cue_at"]
+            .as_f64()
+            .map(|at| ((at - plan.offset()) / f64::from(seconds)) as f32);
+        (
+            cue.unwrap_or_else(|| plan.info["pivot"].as_f64().unwrap_or(0.5) as f32),
+            0.18 / seconds,
+        )
+    });
+    let hit = hit.clamp(0.30, 0.70);
+    let width = if plan.info["matched"] == true {
+        (0.36 * period * seconds).clamp(0.075, 0.22)
+    } else {
+        0.18
+    } / seconds;
+    let pivot = hit - width / 2.;
+    let n = plan.curve.len() - 1;
+    let start = plan.curve[0][0];
+    let end = plan.curve[n][1];
+    let edge = (0.15 / seconds).min(0.10);
+    for (i, row) in plan.curve.iter_mut().enumerate().take(n).skip(1) {
+        let t = i as f32 / n as f32;
+        let old = smooth((1. - t) / edge);
+        let new = smooth(t / edge);
+        let room = (1. + 0.6 * (old * new).powi(2)).sqrt().recip();
+        let (a, b) = (start * old * room, end * new * room);
+        let transfer = smooth(0.5 + (t - pivot) / width);
+        let (low_in, low_out) = (transfer * std::f32::consts::FRAC_PI_2).sin_cos();
+        *row = [a, b, a * (1. - low_out.max(0.)), b * (1. - low_in)];
+    }
+    plan.processing.bass = Some(equalizer::BassSplit::default());
+    plan.processing.treble = Some(equalizer::Treble::relay(n, hit, bass_first));
+    plan.sweep = None;
+    for key in [
+        "filter_mode",
+        "filter_curve",
+        "tone_match",
+        "foreground_release",
+        "center_swap",
+        "balance_db",
+        "separation_db",
+        "contour_db",
+    ] {
+        plan.info.as_object_mut().unwrap().remove(key);
+    }
+    plan.info["bass"] = true.into();
+    plan.info["bass_focus"] = true.into();
+    plan.info["pivot"] = pivot.into();
+    plan.info["bass_width"] = width.into();
+    plan.info["volume_mode"] = "spectral".into();
+    plan.info["eq_mode"] = "three_band".into();
+    plan.info["spectral_mix"] = if bass_first {
+        "bass_first"
+    } else {
+        "instruments_first"
+    }
+    .into();
+    plan.record_envelope();
+    true
+}
+
 pub(super) fn arrange(plan: &mut Plan, tail: &[u8], head: &[u8]) {
     if plan.info["style"] == "lead" {
         // The lead curve already has a measured attack, low-end

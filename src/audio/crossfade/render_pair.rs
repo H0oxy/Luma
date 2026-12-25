@@ -75,6 +75,13 @@ fn render_local_pair() {
         Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
     }
     .expect("no automatic transition");
+    if let Ok(relay) = std::env::var("LUMA_BASS_RELAY") {
+        assert!(matches!(relay.as_str(), "instruments_first" | "bass_first"));
+        assert!(
+            strategy::experiment_band_relay(&mut plan, relay == "bass_first"),
+            "protected or unsupported transition"
+        );
+    }
     let join = length - plan.target();
     let mut old = Buffers {
         pcm: first[join * FRAME..].to_vec().into(),

@@ -128,6 +128,9 @@ fn rate(
     levels: &Levels,
 ) -> Option<f32> {
     if later.info.get("cue_at").is_some() {
+        if matched && later.info["matched"] != true {
+            return None;
+        }
         // These candidates already have their final DSP, including protected
         // lead/low-band handoff. Require a real improvement, not a longer cut.
         let new = Trial::measure(later, tail, head, levels);
@@ -180,9 +183,14 @@ fn rate(
             && new.jump <= old.jump + 0.12
             && new.continuity <= old.continuity + 0.35
             && (later.info["cue_quiet_entry"] != true || new.continuity + 1.5 < old.continuity)
-            && (score + 0.12 < incumbent
-                || lock && score <= incumbent + 0.10 && new.jump <= old.jump + 0.08))
-            .then_some(score);
+            && (if later.info["rhythmic_exit"] == true {
+                // Skipping even a weak runout needs a clear audible benefit.
+                score + 0.25 < incumbent
+            } else {
+                score + 0.12 < incumbent
+                    || lock && score <= incumbent + 0.10 && new.jump <= old.jump + 0.08
+            }))
+        .then_some(score);
     }
     let original = (later.info["entry_section"] != "rise").then(|| later.clone());
     Render::new(later, tail, head, levels).contour(later);

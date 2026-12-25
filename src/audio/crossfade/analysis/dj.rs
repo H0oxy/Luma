@@ -384,13 +384,19 @@ pub(in crate::audio::crossfade) fn cue_harmony(
 
 // Confirm that the actual stretched PCM still shares attacks with
 // the incoming recording. Tempo metadata alone cannot mark a match.
-pub(super) fn verified_sync(plan: &mut Plan, old: &Edge<'_>, incoming: &Rhythm) -> Option<f32> {
+pub(super) fn verified_sync(
+    plan: &mut Plan,
+    old: &Edge<'_>,
+    incoming: &Rhythm,
+    cut: usize,
+) -> Option<f32> {
     let source = plan.source_frames();
     let bytes: &[u8] = if let Some((_, pcm)) = &mut plan.retimed {
         pcm.make_contiguous()
     } else {
         // The dry source is already stereo and frame aligned.
-        let raw = old.pcm.get(old.pcm.len().checked_sub(source)?..)?;
+        let end = old.pcm.len().checked_sub(cut)?;
+        let raw = old.pcm.get(end.checked_sub(source)?..end)?;
         raw.as_flattened()
     };
     let measured = Edge::new(bytes, true, 0)?;
@@ -426,7 +432,7 @@ pub(super) fn verified_sync(plan: &mut Plan, old: &Edge<'_>, incoming: &Rhythm) 
 // A fade, change of instruments or a quiet pickup can hide a pulse
 // across the full window. Retry only near the real boundary. Keep measured
 // hits in source coordinates; the later stereo trial still verifies sync.
-fn boundary_grid(edge: &Edge<'_>, head: bool) -> Option<Rhythm> {
+pub(super) fn boundary_grid(edge: &Edge<'_>, head: bool) -> Option<Rhythm> {
     edge.rhythm().filter(Rhythm::steady).or_else(|| {
         for hops in [1200, 800, 1600] {
             let n = edge.levels.len();
@@ -732,7 +738,7 @@ pub(in crate::audio::crossfade) fn choose(
             }
             if w.synced {
                 let incoming_grid = b.as_ref()?;
-                let error = verified_sync(&mut p, &old, incoming_grid)?;
+                let error = verified_sync(&mut p, &old, incoming_grid, 0)?;
                 p.center_beat = Some((
                     w.center,
                     incoming_grid.beat as f32 * HOP as f32 / w.frames as f32,
@@ -956,11 +962,12 @@ mod tests {
         let incoming = Edge::new(&b, true, 0).unwrap();
         let mut pulse = incoming.rhythm().unwrap();
         let mut plan = Plan::plain(6 * RATE).unwrap();
-        assert!(verified_sync(&mut plan, &old, &pulse).is_some_and(|e| e <= 20.));
+        assert!(verified_sync(&mut plan, &old, &pulse, 0).is_some_and(|e| e <= 20.));
         for hit in &mut pulse.hits {
             *hit += 13;
         }
-        assert!(verified_sync(&mut plan, &old, &pulse).is_none());
+        assert!(verified_sync(&mut plan, &old, &pulse, 0).is_none());
+        assert!(verified_sync(&mut plan, &old, &pulse, 13 * HOP).is_some());
     }
     fn tonal_wave(hz: f64, channel: usize) -> Vec<u8> {
         (0..16 * RATE)
