@@ -76,14 +76,25 @@ fn render_local_pair() {
     }
     .expect("no automatic transition");
     if let Ok(relay) = std::env::var("LUMA_BASS_RELAY") {
-        assert!(matches!(
-            relay.as_str(),
-            "instruments_first" | "bass_first" | "mirrored"
-        ));
-        assert!(
-            strategy::experiment_band_relay(&mut plan, &relay),
-            "protected or unsupported transition"
-        );
+        if matches!(relay.as_str(), "adaptive_relay" | "adaptive_hybrid") {
+            strategy::experimental_relay(&mut plan, &first, head, relay == "adaptive_hybrid");
+        } else {
+            assert!(matches!(
+                relay.as_str(),
+                "instruments_first"
+                    | "bass_first"
+                    | "mirrored"
+                    | "mirrored_early"
+                    | "mirrored_sharp"
+                    | "mirrored_balanced"
+                    | "hybrid_bass"
+                    | "hybrid_mirror"
+            ));
+            assert!(
+                strategy::experiment_band_relay(&mut plan, &relay),
+                "protected or unsupported transition"
+            );
+        }
     }
     let join = length - plan.target();
     let mut old = Buffers {

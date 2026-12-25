@@ -22,6 +22,22 @@ impl Kind {
     }
 }
 
+// A second pass must compare another musical event, not another length
+// around the first event. Times are on the incoming source clock.
+struct Followup<'a> {
+    after: f64,
+    tested: &'a [f64],
+}
+
+impl Followup<'_> {
+    fn accepts(&self, at: f64, kind: Kind, strength: f32) -> bool {
+        kind != Kind::Lead
+            && strength >= 0.8
+            && at >= self.after + 1.25
+            && self.tested.iter().all(|&p| (p - at).abs() >= 1.25)
+    }
+}
+
 pub(crate) struct CueIndex {
     quiet: usize,
     levels: Vec<f32>,
@@ -89,7 +105,7 @@ impl CueIndex {
         }
         points.sort_by(|a, b| b.2.total_cmp(&a.2));
         let mut unique: Vec<(usize, Kind, f32, usize)> = vec![];
-        for point in points {
+        for point in points.iter().copied() {
             if unique
                 .iter()
                 .any(|p| p.1 == point.1 && p.0.abs_diff(point.0) <= 120)
@@ -100,6 +116,18 @@ impl CueIndex {
             if unique.len() == 8 {
                 break;
             }
+        }
+        // Preserve one additional, well-supported later drop if the
+        // main ranking filled its budget with neighbouring bar variants.
+        if unique.len() == 8
+            && let Some(first) = unique.iter().map(|p| p.0).min()
+            && let Some(extra) = points.into_iter().find(|p| {
+                p.1 == Kind::Drop
+                    && p.0 >= first + 200
+                    && unique.iter().all(|q| q.0.abs_diff(p.0) >= 125)
+            })
+        {
+            unique.push(extra);
         }
         if unique.is_empty() && energy_points.is_empty() {
             return None;
@@ -201,6 +229,119 @@ impl CueIndex {
         duration: usize,
         incoming: f64,
     ) -> Vec<Plan> {
+        self.candidates_from(base, tail, head, (max, duration, incoming), None)
+    }
+
+    // A real drop can be inside the incumbent overlap without requiring
+    // a different source start. Keep a verified beat lock on its grid.
+    pub(in crate::audio::crossfade) fn drop_anchor(&self, plan: &Plan) -> Option<f64> {
+        if plan.info["bass"] != true
+            || plan.info.get("vocal_after").is_some()
+            || plan.info.get("loop_beats").is_some()
+            || plan.processing.effect.is_some()
+        {
+            return None;
+        }
+        let seconds = plan.frames as f64 / RATE as f64;
+        let pivot = plan.info["pivot"].as_f64().unwrap_or(0.5);
+        let matched = plan.info["matched"] == true;
+        self.points
+            .iter()
+            .map(|&(at, kind, strength, _)| (at, kind, strength, true))
+            .chain(
+                self.energy_points
+                    .iter()
+                    .map(|&(at, kind, strength)| (at, kind, strength, false)),
+            )
+            .filter_map(|(at, kind, strength, grid)| {
+                if kind != Kind::Drop || strength < 0.8 {
+                    return None;
+                }
+                let cue = (self.quiet + at * HOP) as f64 / RATE as f64;
+                let relative = (cue - plan.offset()) / seconds;
+                if !(0.25..=0.75).contains(&relative) {
+                    return None;
+                }
+                if matched {
+                    let (beat, period) = plan.center_beat?;
+                    if !grid || period <= 0. {
+                        return None;
+                    }
+                    let phase = (relative - f64::from(beat)) / f64::from(period);
+                    if (phase - phase.round()).abs() > 0.18 {
+                        return None;
+                    }
+                }
+                Some((strength - 0.65 * (relative - pivot).abs() as f32, cue))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, cue)| cue)
+    }
+
+    pub(in crate::audio::crossfade) fn later_candidate(
+        &self,
+        base: &Plan,
+        tail: &[u8],
+        head: &[u8],
+        limits: (usize, usize, f64),
+        tested: &[f64],
+    ) -> Option<Plan> {
+        if base.info.get("vocal_after").is_some() || base.info.get("loop_beats").is_some() {
+            return None;
+        }
+        let after = base.info["cue_at"].as_f64().unwrap_or_else(|| {
+            let at = base
+                .center_beat
+                .map(|v| f64::from(v.0))
+                .or_else(|| base.info["pivot"].as_f64())
+                .unwrap_or(0.5)
+                .clamp(0.15, 0.85);
+            base.offset() + at * base.frames as f64 / RATE as f64
+        });
+        let search = Followup { after, tested };
+        let accepts = |at, kind, score| {
+            search.accepts((self.quiet + at * HOP) as f64 / RATE as f64, kind, score)
+        };
+        if !self
+            .points
+            .iter()
+            .any(|&(at, kind, score, _)| accepts(at, kind, score))
+            && !self
+                .energy_points
+                .iter()
+                .any(|&(at, kind, score)| accepts(at, kind, score))
+        {
+            return None;
+        }
+        let mut candidate = self
+            .candidates_from(base, tail, head, limits, Some(&search))
+            .into_iter()
+            .next()?;
+        candidate.info["cue_followup"] = true.into();
+        #[cfg(test)]
+        if std::env::var_os("LUMA_CUE_TRACE").is_some() {
+            eprintln!(
+                "  distinct follow-up after {:.2}: {}",
+                after, candidate.info["cue_at"]
+            );
+        }
+        Some(candidate)
+    }
+
+    fn candidates_from(
+        &self,
+        base: &Plan,
+        tail: &[u8],
+        head: &[u8],
+        limits: (usize, usize, f64),
+        followup: Option<&Followup<'_>>,
+    ) -> Vec<Plan> {
+        let (max, duration, incoming) = limits;
+        let accepts = |at, kind, score| {
+            followup.is_none_or(|f| {
+                f.accepts((self.quiet + at * HOP) as f64 / RATE as f64, kind, score)
+            })
+        };
         let end = tail.len().saturating_sub(base.trailing * FRAME);
         let Some(old) = Edge::new(
             &tail[end.saturating_sub(head_bytes(TAIL_SECONDS))..end],
@@ -222,7 +363,7 @@ impl CueIndex {
             .or_else(|| local_rhythm(&old, n.saturating_sub(1600), n))
             .or_else(|| dj::boundary_grid(&old, false))
         else {
-            return self.energy_candidates(base, &old, &new, max, duration, incoming);
+            return self.energy_candidates(base, &old, &new, limits, followup);
         };
         let incoming_frames = (incoming * RATE as f64) as usize;
         #[cfg(test)]
@@ -240,14 +381,22 @@ impl CueIndex {
         }
         let mut ranked = vec![];
         let bar_a = dj::bar_phase(&a);
-        let ends = outgoing_ends(&old, &a, bar_a);
+        // The second pass is an entry search: do not accumulate another exit trim.
+        let ends = if followup.is_some() {
+            vec![n]
+        } else {
+            outgoing_ends(&old, &a, bar_a)
+        };
         for (&(y, kind, strength, grid), &end) in self
             .points
             .iter()
             .flat_map(|point| ends.iter().map(move |end| (point, end)))
         {
             let b = &self.grids[grid];
-            if !(100..=3400).contains(&y) || !can_retime(a.beat, b.beat) {
+            if !accepts(y, kind, strength)
+                || !(100..=3400).contains(&y)
+                || !can_retime(a.beat, b.beat)
+            {
                 continue;
             }
             // Give the new section its pickup; start the decoder before
@@ -411,6 +560,9 @@ impl CueIndex {
         let mut tried: Vec<(usize, usize, usize, usize, bool)> = vec![];
         let mut metered_attempts = 0;
         for (_, y, kind, frames, skip, join, cue, grid, cut, metered) in ranked {
+            if followup.is_some() && tried.len() >= 2 {
+                break;
+            }
             let b = &self.grids[grid];
             if metered {
                 if metered_attempts >= 2 || selected.len() >= 3 {
@@ -478,12 +630,12 @@ impl CueIndex {
             plan.info["entry_section"] = kind.name().into();
             plan.info["cue_at"] = ((self.quiet + y * HOP) as f64 / RATE as f64).into();
             selected.push(plan);
-            if metered {
+            if metered || followup.is_some() {
                 break;
             }
         }
         if selected.is_empty() {
-            self.energy_candidates(base, &old, &new, max, duration, incoming)
+            self.energy_candidates(base, &old, &new, limits, followup)
         } else {
             selected
         }
@@ -497,15 +649,22 @@ impl CueIndex {
         base: &Plan,
         old: &Edge<'_>,
         new: &Edge<'_>,
-        max: usize,
-        duration: usize,
-        incoming: f64,
+        limits: (usize, usize, f64),
+        followup: Option<&Followup<'_>>,
     ) -> Vec<Plan> {
+        let (max, duration, incoming) = limits;
         // An unmetered alternative cannot undo a verified rhythm lock.
         if base.info["matched"] == true {
             return vec![];
         }
-        let budget = (13 * RATE / 2)
+        let limit = if followup.is_some() {
+            base.frames
+                .max(13 * RATE / 2)
+                .min(crate::audio::crossfade::MAX_SECONDS as usize * RATE)
+        } else {
+            13 * RATE / 2
+        };
+        let budget = limit
             .min(max)
             .min(duration.saturating_sub(base.trailing) / 3)
             .min(old.pcm.len().saturating_sub(RATE / 2));
@@ -519,7 +678,7 @@ impl CueIndex {
         let base_skip = base
             .leading
             .checked_sub(self.quiet)
-            .filter(|&f| f.is_multiple_of(HOP))
+            .filter(|&f| followup.is_some() || f.is_multiple_of(HOP))
             .map(|f| f / HOP);
         let mut result = vec![];
         let mut points: Vec<_> = self
@@ -535,6 +694,11 @@ impl CueIndex {
         points.sort_by(|a, b| b.2.total_cmp(&a.2));
         let mut previous = None;
         for (at, kind, strength, grid) in points {
+            if followup.is_some_and(|f| {
+                !f.accepts((self.quiet + at * HOP) as f64 / RATE as f64, kind, strength)
+            }) {
+                continue;
+            }
             if previous.is_some_and(|p: usize| p.abs_diff(at) < 80) {
                 continue;
             }
@@ -544,7 +708,17 @@ impl CueIndex {
             // Try reaching a nearby landmark by changing the overlap
             // length, without throwing away even one more source frame.
             let keep_start = base_skip.and_then(|skip| {
-                let frames = 2 * at.checked_sub(skip)? * HOP;
+                let distance = at.checked_sub(skip)? * HOP;
+                // A later anchor can fit in the already available overlap
+                // without trimming music to force it to the midpoint.
+                if followup.is_some() {
+                    let same = (base.frames / HOP * HOP).min(budget / HOP * HOP);
+                    let relative = distance as f32 / same.max(1) as f32;
+                    if same >= 2 * RATE && (0.32..=0.72).contains(&relative) {
+                        return Some((skip, same));
+                    }
+                }
+                let frames = 2 * distance;
                 (frames >= 2 * RATE && frames <= budget).then_some((skip, frames))
             });
             let (skip, frames) = if let Some(window) = keep_start {
@@ -597,7 +771,7 @@ impl CueIndex {
             plan.info["cue_at"] = ((self.quiet + at * HOP) as f64 / RATE as f64).into();
             previous = Some(at);
             result.push(plan);
-            if result.len() == 2 {
+            if result.len() == 2 || followup.is_some() {
                 break;
             }
         }
@@ -652,27 +826,55 @@ fn energy_landmarks(e: &Edge<'_>) -> Vec<(usize, Kind, f32)> {
     let mut ranked = vec![];
     for at in (100..n.saturating_sub(180).min(3400)).step_by(2) {
         let level = rms(&e.levels[at..at + 45]) / rms(&e.levels[at - 45..at]).max(100.);
-        if level < 0.95 {
+        if level < 0.80 {
             continue;
         }
         for (band, kind) in [(&e.bass, Kind::Drop), (&e.treble, Kind::Phrase)] {
+            let before = rms(&band[at - 45..at]);
             let after = rms(&band[at..at + 45]);
-            let ratio = after / rms(&band[at - 45..at]).max(80.);
+            let ratio = after / before.max(80.);
             let attack = rms(&band[at..at + 12]) / rms(&band[at - 12..at]).max(80.);
-            if ratio > 1.8
+            let sustain = rms(&band[at + 45..at + 130]);
+            if level >= 0.95
+                && ratio > 1.8
                 && attack > 1.35
                 && after > 150.
-                && rms(&band[at + 45..at + 130]) > 0.7 * after
+                && sustain > 0.7 * after
                 && (level > 1.1 || ratio > 2.8)
             {
                 ranked.push((at, kind, 0.65 + 0.23 * ratio.min(4.) + 0.12 * level.min(2.)));
+            } else if kind == Kind::Drop
+                && after > 300.
+                && ratio > 1.6
+                && attack > 1.25
+                && sustain > 0.75 * after
+                && rms(&band[at + 130..at + 180]) > 0.65 * after
+            {
+                let previous_share = before / rms(&e.levels[at - 45..at]).max(100.);
+                let next_share = after / rms(&e.levels[at..at + 45]).max(100.);
+                if next_share - previous_share > 0.12 {
+                    ranked.push((at, kind, 0.8 + 0.15 * ratio.min(3.)));
+                }
             }
         }
     }
     ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
     let mut result: Vec<(usize, Kind, f32)> = vec![];
     for mut p in ranked {
-        if result.iter().any(|q| q.0.abs_diff(p.0) < 100) {
+        if result.len() >= 4
+            && (p.1 != Kind::Drop
+                || result
+                    .iter()
+                    .map(|q| q.0)
+                    .min()
+                    .is_none_or(|first| p.0 < first + 200))
+        {
+            continue;
+        }
+        if result
+            .iter()
+            .any(|q| q.0.abs_diff(p.0) < if result.len() >= 4 { 125 } else { 100 })
+        {
             continue;
         }
         // The broad energy envelope can lead a strong attack by half
@@ -690,11 +892,14 @@ fn energy_landmarks(e: &Edge<'_>) -> Vec<(usize, Kind, f32)> {
         {
             p.0 = at;
         }
-        if result.iter().any(|q| q.0.abs_diff(p.0) < 100) {
+        if result
+            .iter()
+            .any(|q| q.0.abs_diff(p.0) < if result.len() >= 4 { 125 } else { 100 })
+        {
             continue;
         }
         result.push(p);
-        if result.len() == 4 {
+        if result.len() == 5 {
             break;
         }
     }
@@ -830,7 +1035,8 @@ mod tests {
         index.energy_points = vec![(200, Kind::Drop, 1.5)];
         index.first_lead = None;
         let mut base = Plan::plain(6 * RATE).unwrap();
-        let choices = index.energy_candidates(&base, &old, &new, 12 * RATE, 180 * RATE, 180.);
+        let choices =
+            index.energy_candidates(&base, &old, &new, (12 * RATE, 180 * RATE, 180.), None);
         let selected = choices.first().expect("a cue at the original entrance");
         assert_eq!(selected.leading, base.leading);
         assert_eq!(selected.trailing, base.trailing);
@@ -840,7 +1046,7 @@ mod tests {
         base.info["matched"] = true.into();
         assert!(
             index
-                .energy_candidates(&base, &old, &new, 12 * RATE, 180 * RATE, 180.)
+                .energy_candidates(&base, &old, &new, (12 * RATE, 180 * RATE, 180.), None)
                 .is_empty()
         );
     }
@@ -1039,5 +1245,94 @@ mod tests {
                 .iter()
                 .any(|p| p.0 == 1800 && p.1 == Kind::Drop)
         );
+    }
+    #[test]
+    fn later_drop_is_a_distinct_candidate_and_does_not_skip_the_intro() {
+        let tail = pulses(28, 0);
+        let head = pulses(41, 3);
+        let mut index = CueIndex::new(&head).unwrap();
+        index.points.clear();
+        index.energy_points = vec![(100, Kind::Drop, 1.5), (300, Kind::Drop, 1.4)];
+        index.first_lead = None;
+        let mut base = Plan::plain(2 * RATE).unwrap();
+        base.info["cue_at"] = 1.0.into();
+        let found = index
+            .later_candidate(&base, &tail, &head, (12 * RATE, 180 * RATE, 180.), &[1.0])
+            .expect("a second entrance after the first cue");
+        assert_eq!(found.leading, base.leading);
+        assert_eq!(found.info["cue_at"], 3.0);
+        assert_eq!(found.info["cue_followup"], true);
+        assert_eq!(found.info["matched"], false);
+        assert!(
+            index
+                .later_candidate(
+                    &base,
+                    &tail,
+                    &head,
+                    (12 * RATE, 180 * RATE, 180.),
+                    &[1.0, 3.0]
+                )
+                .is_none()
+        );
+        base.info["matched"] = true.into();
+        assert!(
+            index
+                .later_candidate(&base, &tail, &head, (12 * RATE, 180 * RATE, 180.), &[1.0])
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn compressed_drop_changes_bass_share_without_a_loudness_jump() {
+        let mut bass = vec![500.; 4000];
+        bass[1800..].fill(875.);
+        let mut edge = Edge {
+            pcm: &[],
+            quiet: 0,
+            levels: vec![1800.; 4000],
+            bass,
+            treble: vec![400.; 4000],
+        };
+        assert!(
+            energy_landmarks(&edge)
+                .iter()
+                .any(|(at, k, _)| *k == Kind::Drop && at.abs_diff(1800) < 20)
+        );
+        edge.bass[1840..].fill(500.);
+        assert!(
+            !energy_landmarks(&edge)
+                .iter()
+                .any(|(at, k, _)| *k == Kind::Drop && at.abs_diff(1800) < 20)
+        );
+    }
+    #[test]
+    fn later_drop_can_use_the_last_half_of_existing_overlap_without_new_trim() {
+        let tail = pulses(28, 0);
+        let head = pulses(41, 5);
+        let mut index = CueIndex::new(&head).unwrap();
+        index.points.clear();
+        index.energy_points = vec![(550, Kind::Drop, 1.5)];
+        index.first_lead = None;
+        let mut base = Plan::plain(8 * RATE).unwrap();
+        base.info["cue_at"] = 3.0.into();
+        let found = index
+            .later_candidate(&base, &tail, &head, (12 * RATE, 180 * RATE, 180.), &[3.0])
+            .expect("a 5.5 second drop fits within the existing overlap");
+        assert_eq!(found.leading, base.leading);
+        assert_eq!(found.frames, base.frames);
+        assert_eq!(found.info["cue_at"], 5.5);
+        assert_eq!(found.info["matched"], false);
+    }
+    #[test]
+    fn bass_anchor_uses_a_drop_inside_the_existing_source_window() {
+        let head = pulses(41, 4);
+        let mut index = CueIndex::new(&head).unwrap();
+        index.points.clear();
+        index.energy_points = vec![(400, Kind::Drop, 1.8), (1800, Kind::Drop, 2.0)];
+        let mut base = Plan::plain(8 * RATE).unwrap();
+        base.info["bass"] = true.into();
+        assert_eq!(index.drop_anchor(&base), Some(4.0));
+        base.info["matched"] = true.into();
+        assert_eq!(index.drop_anchor(&base), None);
     }
 }

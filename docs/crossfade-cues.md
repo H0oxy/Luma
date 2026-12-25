@@ -41,7 +41,9 @@ do not inherit this experimental curve.
 ## Offline band relay
 
 The ignored local renderer accepts the test-only environment variable
-LUMA_BASS_RELAY with values instruments_first, bass_first or mirrored.
+LUMA_BASS_RELAY with values instruments_first, bass_first, mirrored,
+mirrored_early, mirrored_sharp, mirrored_balanced, adaptive_relay,
+hybrid_bass, hybrid_mirror or adaptive_hybrid.
 The first opens the incoming mid/high bands ahead of a short complementary
 bass exchange; the second introduces bass before opening those bands.
 The mirrored test brings incoming mids/highs up to 30% of their native
@@ -78,3 +80,63 @@ examples and worsens it on the first; listener preference remains open.
 Four near-tempo end-to-end offline renders took about 288-770 ms with
 the revised build (326-799 ms before); the timings include process,
 analysis, PCM render and disk I/O, not isolated planning latency.
+
+
+### Early and sharper offline relay trials
+
+The early mirror preserves the original 30% instrumental shoulders but
+completes the complementary bass transfer ahead of the selected cue:
+a quarter beat, bounded to 70-160 ms, or 100 ms without confirmed rhythm.
+The bass transfer itself is 60% of a beat, bounded to 140-360 ms, or 270 ms
+without confirmed rhythm. The earlier audition sampled five unconfirmed
+pairs; listening feedback preferred the current automatic plan on three
+(one uncertain) and the early mirror on two. The user also noted a poor
+cue on one pair. This motivates an adaptive comparison rather than a
+mandatory EQ shape.
+
+The sharp variant uses short, continuous piecewise-linear instrumental
+shoulders with a 30% pickup and tail around the main transfer (220-400 ms
+on a verified beat, 320 ms otherwise). The balanced variant keeps 55%
+of the incumbent main-fader envelope, retaining the same time and band
+controls. The experimental adaptive audition compares these two variants
+and the early mirror against the incumbent stereo render, measuring
+listening-band level steps, foreground movement, masking, bass overlap,
+bass dip and peak. It retains the incumbent if no alternative passes the
+guards and improves the score. It uses no artist or track-identity rules.
+
+A new five-pair audition used one previously measured but unauditioned
+rhythm-confirmed pair and four seeded new pairs. Two had confirmed rhythm.
+All 25 output renders retain their source clocks, overlap length and dry
+suffix. In all five cases the adaptive trial retained the incumbent:
+there is no demonstrated general improvement yet. The sharp and balanced
+variants can produce severe short-term level holes on weak or misaligned
+sections (up to 32.65 dB adjacent 400 ms RMS difference in the fourth
+example), so forcing them is unsuitable. Preserve these as listening
+experiments only; no live strategy, portable or user-facing mode has
+changed. The next comparison needs to account for actual musical
+landmarks as well as the curve shape.
+
+
+### Incumbent-preserving hybrid
+
+Listening on the next five pairs again favored A, sometimes tied with a
+mirror variant. Rather than force a new master envelope, retain A's
+main faders, filter sweeps, bass splitter and source clocks. Hybrid I
+blends 70% of the early complementary bass exchange into A's bass cuts.
+Unmetered pairs inherit A's measured pivot rather than inventing a beat.
+Hybrid J adds up to 30% of the mirrored mid/high attenuation locally
+around the handoff; outside that window the existing controls are
+unchanged. K auditions these two with the same guarded stereo comparison
+and retains A unless the candidate improves the score.
+
+Seven pairs were checked: the five last listened to, plus two previous
+pairs on which the listener preferred the early mirror. I reduced the
+400 ms maximum full-band RMS step versus forced E on all seven; its
+worst step was 8.28 dB versus E's 15.99 dB. K selected I on one pair and
+A on the other six. This supports retaining the incumbent faders, not
+unconditionally preferring the hybrid. All 21 additional callback renders
+passed the dry suffix assertion; A's fader and sweep envelope samples
+are identical for I and J, with the same source clocks and overlap.
+The two original recording files no longer existed at their supplied
+paths during this run; the earlier recorded visual analysis was reused.
+No live or portable change was made.

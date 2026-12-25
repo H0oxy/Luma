@@ -389,3 +389,70 @@ pub(in crate::audio::crossfade) fn spectral_mix(
 
 #[cfg(test)]
 mod tests;
+
+// Offline only: audition the sharp and mirrored forms on the actual
+// pair. Never prefer a large level hole merely to make the swap obvious.
+#[cfg(test)]
+pub(in crate::audio::crossfade) fn experimental_relay(
+    plan: &mut Plan,
+    tail: &[u8],
+    head: &[u8],
+    hybrid: bool,
+) {
+    let levels = (None, None);
+    let base = Trial::measure(plan, tail, head, &levels);
+    let hit = plan
+        .center_beat
+        .map_or_else(
+            || plan.info["pivot"].as_f64().unwrap_or(0.5) as f32,
+            |v| v.0,
+        )
+        .clamp(0.3, 0.7);
+    let score = |trial: &Trial| {
+        let (jump, reverse) = foreground(&trial.stems);
+        trial.cost
+            + 1.5 * jump
+            + 1.5 * reverse
+            + 4. * trial.collision
+            + 0.9 * masking(&trial.stems)
+            + 1.2 * bass_overlap(&trial.stems)
+            + 0.15 * bass_dip(&trial.stems, hit)
+    };
+    let mut best = score(&base);
+    let mut winner = None;
+    let modes: &[&str] = if hybrid {
+        &["hybrid_bass", "hybrid_mirror"]
+    } else {
+        &["mirrored_early", "mirrored_sharp", "mirrored_balanced"]
+    };
+    for &mode in modes {
+        let mut candidate = plan.clone();
+        if !crate::audio::crossfade::strategy::experiment_band_relay(&mut candidate, mode) {
+            break;
+        }
+        let trial = Trial::measure(&candidate, tail, head, &levels);
+        let value = score(&trial);
+        let safe = trial.cost <= base.cost + 0.55
+            && trial
+                .steps
+                .iter()
+                .zip(base.steps)
+                .all(|(&x, y)| x <= y + 0.75)
+            && foreground(&trial.stems).0 <= (foreground(&base.stems).0 + 0.16).max(0.35)
+            && trial.collision <= base.collision + 0.018
+            && masking(&trial.stems) <= masking(&base.stems) + 0.10
+            && bass_overlap(&trial.stems) <= bass_overlap(&base.stems) + 0.05
+            && bass_dip(&trial.stems, hit) <= bass_dip(&base.stems, hit) + 0.6
+            && trial.stems.peak <= base.stems.peak.max(31000.);
+        if safe && value + 0.15 < best {
+            best = value;
+            winner = Some((candidate, mode));
+        }
+    }
+    if let Some((candidate, mode)) = winner {
+        *plan = candidate;
+        plan.info["relay_selected"] = mode.into();
+    } else {
+        plan.info["relay_selected"] = "original".into();
+    }
+}

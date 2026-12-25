@@ -85,7 +85,22 @@ impl Treble {
         let points: Vec<_> = (0..=n)
             .map(|i| {
                 let t = i as f32 / n as f32;
-                if mode == "mirrored" {
+                if matches!(mode, "mirrored_sharp" | "mirrored_balanced") {
+                    let left = (hit - upper_width / 2.).max(0.05);
+                    let right = (hit + upper_width / 2.).min(0.95);
+                    let linear = |x: f32| x.clamp(0., 1.);
+                    let pickup =
+                        |distance: f32| linear((2. * upper_width - distance) / upper_width);
+                    let exchange = linear((t - left) / (right - left));
+                    let new = 0.30 * pickup(left - t) + 0.70 * exchange;
+                    let old = 0.30 * pickup(t - right) + 0.70 * (1. - exchange);
+                    // Bound the shoulders to zero at the outer edges.
+                    return [
+                        1. - old * linear((1. - t) / upper_width),
+                        1. - new * linear(t / upper_width),
+                    ];
+                }
+                if matches!(mode, "mirrored" | "mirrored_early") {
                     // A small audible pickup and matching runout frame
                     // the main transfer, without leaving both mids silent.
                     let left = (hit - upper_width / 2.).max(0.05);
@@ -107,6 +122,35 @@ impl Treble {
         Self {
             mid: points.clone(),
             points,
+            ..Default::default()
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn hybrid(base: Option<&Self>, n: usize, hit: f32, width: f32, radius: f32) -> Self {
+        let target = Self::relay(n, hit, width, "mirrored");
+        let mut points = Vec::with_capacity(n + 1);
+        let mut mid = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            let amount = 0.30 * smooth(1. - (t - hit).abs() / radius);
+            let mix = |original: [f32; 2], mirror: [f32; 2]| {
+                std::array::from_fn(|s| original[s] + amount * (mirror[s] - original[s]))
+            };
+            points.push(mix(
+                base.and_then(|v| v.points.get(i))
+                    .copied()
+                    .unwrap_or_default(),
+                target.points[i],
+            ));
+            mid.push(mix(
+                base.and_then(|v| v.mid.get(i)).copied().unwrap_or_default(),
+                target.mid[i],
+            ));
+        }
+        Self {
+            points,
+            mid,
             ..Default::default()
         }
     }
@@ -180,6 +224,41 @@ fn mirrored_relay_gives_the_incoming_instruments_a_pickup_and_the_old_a_tail() {
     }
 }
 
+#[test]
+fn mirrored_sharp_has_short_linear_shoulders_and_no_hard_sample_step() {
+    let curve = Treble::relay(1000, 0.5, 0.04, "mirrored_sharp");
+    let gain = |i| curve.band_gains(i, [1., 1.]).unwrap();
+    assert_eq!(gain(0), [1., 0., 1., 0.]);
+    assert_eq!(gain(1000), [0., 1., 0., 1.]);
+    assert!(gain(300)[1] < 1e-5);
+    assert!((gain(460)[1] - 0.30).abs() < 1e-5);
+    assert!((gain(500)[1] - 0.65).abs() < 1e-5);
+    for i in 1..=1000 {
+        assert!((gain(i)[0] - gain(1000 - i)[1]).abs() < 1e-5);
+        assert!(gain(i)[1] + 1e-5 >= gain(i - 1)[1]);
+        assert!((gain(i)[1] - gain(i - 1)[1]).abs() < 0.03);
+    }
+}
+
+#[test]
+fn mirrored_hybrid_preserves_incumbent_upper_bands_outside_the_cue() {
+    let base = Treble::spectral(100, 0.5, 0.05, 0.5);
+    let mix = Treble::hybrid(Some(&base), 100, 0.5, 0.08, 0.20);
+    assert_eq!(base.band_gains(0, [0.8, 0.]), mix.band_gains(0, [0.8, 0.]));
+    assert_eq!(
+        base.band_gains(20, [0.8, 0.4]),
+        mix.band_gains(20, [0.8, 0.4])
+    );
+    assert_eq!(
+        base.band_gains(90, [0.3, 0.8]),
+        mix.band_gains(90, [0.3, 0.8])
+    );
+    assert_ne!(
+        base.band_gains(50, [0.8, 0.8]),
+        mix.band_gains(50, [0.8, 0.8])
+    );
+}
+
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Eq {
     None,
@@ -251,6 +330,16 @@ pub(super) fn choose(plan: &mut Plan, a: &Passage, b: &Passage) {
     } else {
         Eq::Swap
     };
+    if !sync
+        && plan.info["cue_followup"] == true
+        && matches!(eq, Eq::Swap | Eq::ThreeBand | Eq::Fast | Eq::Gentle)
+        && let Some(at) = plan.info["cue_at"]
+            .as_f64()
+            .map(|at| ((at - plan.offset()) * RATE as f64 / plan.frames as f64) as f32)
+            .filter(|at| (0.25..=0.75).contains(at))
+    {
+        pivot = at;
+    }
     if eq == Eq::ThreeBand {
         plan.processing.treble = Some(Treble::new(n, pivot));
     }

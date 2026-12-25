@@ -156,7 +156,10 @@ a possible lead entrance. Independently check up to three overlapping
 local pulse windows, and up to four local windows around independently
 measured spectral changes, so a change of metre in an opening cannot
 become a fictitious global rhythm. Keep the strongest eight rhythmic
-landmarks and four independent energy landmarks. Use four-, eight- or
+landmarks and four independent energy landmarks, with at most one
+additional distinct later bass entrance in each index. A bass share
+increase with sustained low-band energy can identify a compressed drop
+even when the overall RMS barely rises. Use four-, eight- or
 sixteen-beat pickup windows (32 beats only with supported bar starts and
 the existing 18-second ceiling), compare incoming and outgoing
 accent patterns and verify alignment against the actual stretched PCM.
@@ -287,3 +290,71 @@ entries (0.00 and 4.00 s), and the prepared pair survived decoder seek
 revalidation in 18 and 12 ms respectively in a debug run. Their one-time
 landmark indexes took about 221 and 244 ms. These checks are finite
 examples, not a proof of identical subjective audio on every song.
+
+
+### Compare a subsequent musical event
+
+The normal candidate search can spend multiple attempts on different
+lengths at one event. Preserve its confirmed result, then compare at most
+one additional valid entrance at least 1.25 seconds after its musical
+handoff and distinct from all already composed candidates. The follow-up
+uses a maximum of two rhythmic composition attempts, then the existing
+unmetered fallback if appropriate. It uses the same cached incoming
+features and already decoded prefix. No additional ending trim is
+permitted in this second pass. Earlier lead protection, prefix safety,
+duration limits, actual PCM timing, verified rhythm and harmony guards
+still apply. An unmetered follow-up may keep the existing overlap and
+source entrance when the later musical event is between 32 and 72 percent
+of that window. The bass pivot may coincide with the measured event
+without inventing a verified beat lock. The already selected plan remains
+the comparison baseline.
+
+The final 15 local-pair comparisons (three batches of five) retained
+identical callback PCM, source clocks and rhythm decisions. One additional
+valid landmark at 16.46 seconds was composed and auditioned; the measured
+level step and required later entrance made it worse, so it was rejected.
+The new synthetic tests verify a distinct later candidate, a bass-share
+drop at constant full-band RMS, and a later handoff inside an existing
+eight-second overlap without further opening trim. There is no demonstrated
+audible improvement on the real sample yet. Median end-to-end render time was 549 ms before and 556 ms after (not isolated planner time).
+
+
+### Compare natural dynamics and phrase context
+
+The dry incoming source and the actual rendered stereo contribution now
+provide evidence for a sustained bass event. Check short before/after
+windows and the next 0.8 seconds. Credit only a simultaneous positive
+level change that the dry recording supports, not an artificial dip,
+overshoot, isolated kick or competing low end. The measured foreground
+transfer may receive bounded credit when the dry musical change alone,
+at the preceding effective channel gains, explains it. Peak, foreground
+collision, rhythm, safe source ranges and continuity remain independent
+guards. Unknown evidence receives no credit.
+
+Compare confident pitch-class distributions from the measured bar (or a
+bounded 3-second passage) immediately before and after the overlap. This
+is a small soft preference for tonal continuity in the ordinary DJ and
+deep cue comparisons, not a key guess or a forced match. If either body
+has insufficient tonal evidence the preference is neutral.
+
+For a verified cached personal pair, one additional candidate can align
+the incumbent bass exchange to a sustained incoming drop already inside
+25-75% of the overlap, keeping the original source clocks, main faders,
+filters and bass splitter. The cut curves blend 70% of the early
+complementary exchange into the incumbent. A verified rhythm must retain
+its measured grid. The candidate must demonstrate actual source drop
+support and improve the measured stereo mix without an excessive level
+step, foreground jump, bass overlap, dip or peak.
+
+Across three iterations on the same 20 local pairs (four batches of five,
+including five distinct held-out previously prepared pairs), the final
+version kept identical callback PCM and all source clocks and six
+confirmed locks. The comparator found 11 supported natural-drop assessments
+in eight pairs; one additional bass-cue candidate was auditioned on nine
+pairs and none passed the guards and improved the score. Median complete
+offline render wall time on the final comparison was 532 ms before and
+556 ms after, not isolated callback or planner timing. Synthetic tests
+also exercise the actual callback, a sustained source rise, an artificial
+gap, double bass, and a manufactured foreground swap. No audible
+improvement on these recordings has yet been established and the
+build was installed in the portable distribution after passing both packaged smoke tests.

@@ -91,11 +91,15 @@ pub(crate) fn render_preview_with_cues(
         let levels = (None, None);
         let max = (budget.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize;
         let candidates = cues.candidates(&plan, tail, head, max, length, hints.incoming_seconds);
+        let tested: Vec<_> = candidates
+            .iter()
+            .filter_map(|p| p.info["cue_at"].as_f64())
+            .collect();
         let has_candidates = !candidates.is_empty();
         let base_harmony = has_candidates
             .then(|| super::analysis::dj::cue_harmony(&plan, tail, head))
             .flatten();
-        let candidates = candidates.into_iter().filter_map(|mut p| {
+        let prepare = |mut p: Plan, base_harmony: Option<f32>| {
             super::strategy::arrange(&mut p, tail, head);
             super::dynamics::adapt(&mut p, tail, head, None, None);
             if p.info.get("vocal_after").is_none() {
@@ -110,12 +114,36 @@ pub(crate) fn render_preview_with_cues(
                 return None;
             }
             Some(p)
-        });
+        };
+        let candidates = candidates
+            .into_iter()
+            .filter_map(|p| prepare(p, base_harmony));
         if has_candidates
             && let Some(selected) =
                 super::strategy::best_pickup(&plan, candidates, tail, head, &levels)
         {
             plan = selected;
+        }
+        // Keep the incumbent search and its confirmed rhythm first. Compare
+        // one distinct later event against that actual winner, not against
+        // an already discarded plan. No additional decode or playlist scan.
+        if let Some(extra) = cues.later_candidate(
+            &plan,
+            tail,
+            head,
+            (max, length, hints.incoming_seconds),
+            &tested,
+        ) {
+            let harmony = super::analysis::dj::cue_harmony(&plan, tail, head);
+            if let Some(extra) = prepare(extra, harmony)
+                && let Some(selected) =
+                    super::strategy::best_pickup(&plan, std::iter::once(extra), tail, head, &levels)
+            {
+                plan = selected;
+            }
+        }
+        if let Some(at) = cues.drop_anchor(&plan) {
+            super::strategy::phrase_bass(&mut plan, tail, head, &levels, at);
         }
     }
     super::strategy::foreground_release(&mut plan, tail, head, &(out.clone(), input.clone()));

@@ -10,7 +10,7 @@ mod release;
 mod sections;
 pub(in crate::audio::crossfade) use release::foreground_release;
 mod spectral;
-pub(in crate::audio::crossfade) use sections::best_pickup;
+pub(in crate::audio::crossfade) use sections::{best_pickup, phrase_bass};
 pub(in crate::audio::crossfade) use spectral::spectral_mix;
 #[cfg(test)]
 mod tests;
@@ -63,6 +63,15 @@ pub(super) struct Trial {
 
 impl Trial {
     fn measure(plan: &Plan, tail: &[u8], head: &[u8], levels: &Levels) -> Self {
+        Self::measure_with_render(plan, tail, head, levels).0
+    }
+
+    fn measure_with_render(
+        plan: &Plan,
+        tail: &[u8],
+        head: &[u8],
+        levels: &Levels,
+    ) -> (Self, Render) {
         let mut stems = Stems::default();
         let mix = Render::inspect(plan, tail, head, levels, plan.frames, |a, b| {
             stems.push(a, b)
@@ -94,15 +103,18 @@ impl Trial {
         }
         collision /= n as f32;
         let score = cost + 3. * jump + 1.5 * reversal + 4. * collision;
-        Self {
-            stems,
-            cost,
-            continuity: mix.continuity(),
-            steps,
-            jump,
-            collision,
-            score,
-        }
+        (
+            Self {
+                stems,
+                cost,
+                continuity: mix.continuity(),
+                steps,
+                jump,
+                collision,
+                score,
+            },
+            mix,
+        )
     }
 
     fn preserves_levels(&self, base: &Self) -> bool {
@@ -232,10 +244,17 @@ pub(in crate::audio::crossfade) fn best_dj(
             && t.stems.peak <= original.stems.peak.max(31000.)
     };
     let baseline = score(&original, base_music);
+    let context = crate::audio::crossfade::analysis::dj::phrase_context(base, tail, head);
     let mut best = baseline;
     let mut selected = None;
     let mut balance_trial_available = true;
-    for (music, mut plan) in candidates {
+    for (mut music, mut plan) in candidates {
+        if let Some(before) = context
+            && let Some(after) =
+                crate::audio::crossfade::analysis::dj::phrase_context(&plan, tail, head)
+        {
+            music += (after - before).clamp(-0.18, 0.18);
+        }
         let mut trial = Trial::measure(&plan, tail, head, levels);
         let mut value = score(&trial, music);
         // A promising musical match may have a slightly abrupt transfer
@@ -701,3 +720,6 @@ impl Trial {
             && next.jump <= self.jump + 0.15
     }
 }
+
+#[cfg(test)]
+pub(in crate::audio::crossfade) use spectral::experimental_relay;

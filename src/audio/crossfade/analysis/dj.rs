@@ -382,6 +382,42 @@ pub(in crate::audio::crossfade) fn cue_harmony(
         .map(|cost| cost / (plan.frames / BLOCK).max(1) as f32)
 }
 
+// Compare tonal bodies on either side of the actual overlap, not just
+// the simultaneous fragments. Use a short measured bar when available;
+// unknown or percussion-only pitch is neutral, never evidence of a match.
+pub(in crate::audio::crossfade) fn phrase_context(
+    plan: &Plan,
+    tail: &[u8],
+    head: &[u8],
+) -> Option<f32> {
+    let span = |key| {
+        let seconds = plan.info[key]
+            .as_f64()
+            .filter(|v| (55. ..=240.).contains(v))
+            .map_or(3., |bpm| (240. / bpm).clamp(1.5, 3.5));
+        (seconds * RATE as f64) as usize / BLOCK * BLOCK
+    };
+    let old_end = (tail.len() / FRAME).checked_sub(plan.target())?;
+    let new_start = plan.leading + plan.frames;
+    let old_begin = old_end.saturating_sub(span("bpm_out"));
+    let new_end = (new_start + span("bpm_in")).min(head.len() / FRAME);
+    let body = |pcm: &[u8]| {
+        let notes = pitches(pcm.as_chunks::<FRAME>().0);
+        let mut sum = [0f32; 12];
+        let mut count = 0;
+        for pitch in notes.iter().flatten() {
+            for (a, &b) in sum.iter_mut().zip(pitch) {
+                *a += b;
+            }
+            count += 1;
+        }
+        (count >= 3 && count * 2 >= notes.len()).then(|| sum.map(|v| v / count as f32))
+    };
+    let a = body(tail.get(old_begin * FRAME..old_end * FRAME)?)?;
+    let b = body(head.get(new_start * FRAME..new_end * FRAME)?)?;
+    Some(tension(&a, &b))
+}
+
 // Confirm that the actual stretched PCM still shares attacks with
 // the incoming recording. Tempo metadata alone cannot mark a match.
 pub(super) fn verified_sync(
