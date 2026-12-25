@@ -477,6 +477,11 @@ impl Prepared {
         std::mem::replace(&mut self.bytes, Vec::with_capacity(16384))
     }
 
+    pub(crate) fn restore_head(&mut self, head: Vec<u8>) {
+        debug_assert!(self.bytes.is_empty());
+        self.bytes = head;
+    }
+
     pub(crate) fn buffered_head(&self) -> &[u8] {
         &self.bytes
     }

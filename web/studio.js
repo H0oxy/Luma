@@ -142,13 +142,16 @@ const Studio = (() => {
     });
     host.replaceChildren(
       section(simple,ms?slider(L("Длительность","Duration"),"switch_fade_ms",100,5000,DEFAULT_SWITCH_MS,L(" с"," s"),null,100):null),
-      hint(L("Заказы зрителей звучат целиком. Кнопка «Далее» и команда скипа переключают сразу.",
-        "Viewer requests play in full. Next and the chat skip command switch immediately.")),
+      section(
+        box(prefs.switch_fade_manual!==false,L("Плавно при ручной смене трека","Smooth manual track changes"),
+          (v,el)=>change("switch_fade_manual",v,el)),
+        box(prefs.crossfade_gapless!==false,L("Без пауз — обрезать тихие края","Gapless — trim quiet track edges"),
+          (v,el)=>change("crossfade_gapless",v,el))),
       section(toggle,hint(smart
-        ? L("Для личных треков Luma сама выбирает момент и длину перехода, громкость и обработку звука. Если ритмы подходят, совмещает доли. Длительность выше действует на остальные автосмены.",
-            "For personal tracks Luma chooses timing, levels and processing, aligning beats when possible. The duration above applies to other automatic transitions.")
-        : L("Включите, чтобы Luma подбирала переход для каждой пары личных треков.",
-            "Enable to let Luma choose a transition for each pair of personal tracks."))),...fadeNodes);
+        ? L("В любых очередях Luma выбирает длительность, выравнивает громкость и ритм. Быстрая смена использует готовый звук, если полное сведение недоступно.",
+            "Luma chooses timing, levels and beat alignment across queues. Immediate changes use buffered audio if a full mix is unavailable.")
+        : L("Включите, чтобы Luma подбирала переход между треками в любой очереди.",
+            "Enable automatic mixing for tracks from any queue."))),...fadeNodes);
   }
   function processing(report,time){
     const pick=(key,values)=>Object.hasOwn(values,key)?values[key]:null;
@@ -536,17 +539,52 @@ const Studio = (() => {
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0;
+    let scope="100",planSeq=0,scopePending=false;
+    const limited=!on&&p.tracks.length>50;
+    const scopeHelp=hint("");
+    const scopeSelect=pick([
+      ["50",L("50 треков","50 tracks")],["100",L("100 треков","100 tracks")],
+      ["6h",L("До 6 часов музыки","Up to 6 hours of music")],
+      ["8h",L("До 8 часов музыки","Up to 8 hours of music")],
+      ["all",L("Без ограничений","Unlimited")]
+    ],scope,value=>{scope=value;previewScope();});
+    const scopeField=h("div",{class:"tool-group"},
+      field(L("Объём анализа","Analysis scope"),scopeSelect),scopeHelp);
+    async function previewScope(){
+      if(!limited||!ready())return;
+      const seq=++planSeq;
+      scopePending=true;toggle.disabled=true;
+      scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
+      const res=await api("harmonic_plan",{instance,pid,scope}).catch(()=>null);
+      if(!ready()||seq!==planSeq)return;
+      scopePending=false;toggle.disabled=false;
+      if(!res?.ok||!Number.isFinite(res.total)){
+        scopeHelp.textContent=L("Оценка пока недоступна","Estimate unavailable");
+        return;
+      }
+      const minutes=v=>Math.max(1,Math.ceil(v/60));
+      const eta=res.new_scans===0?L("Без новых замеров","No new scans"):
+        L("примерно ","about ")+minutes(res.eta_low)+"–"+minutes(res.eta_high)+L(" мин"," min");
+      scopeHelp.textContent=res.total+" / "+p.tracks.length+L(" треков · "," tracks · ")+
+        L("до ","up to ")+res.new_scans+L(" новых замеров · "," new scans · ")+eta+
+        (res.estimated_duration&&scope.endsWith("h")?L(" (длительности оценочные)"," (estimated durations)"):"");
+    }
     const toggle=h("button",{type:"button",class:"mix-toggle",role:"switch","aria-checked":String(on),
       "aria-describedby":"mix-help",onclick:()=>{
         if(!ready()||toggle.disabled)return;
         toggle.disabled=true;
+        scopeSelect.disabled=true;
         status.textContent=on?L("Возвращаем исходный порядок…","Restoring original order…"):L("Готовим микс…","Preparing mix…");
         return run(on?"harmonic_off":"harmonic_start");
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
     function showSwitch(message){
       const focused=controls.contains?.(document.activeElement);
-      if(controls.firstChild!==toggle)controls.replaceChildren(toggle);
-      toggle.disabled=false;
+      if(controls.firstChild!==toggle||limited&&!controls.contains(scopeField)){
+        controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
+        if(limited)previewScope();
+      }
+      toggle.disabled=scopePending;
+      scopeSelect.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
       status.textContent=message||(on
@@ -580,7 +618,8 @@ const Studio = (() => {
     async function run(action,job){
       clearTimeout(jobTimer);
       const current=++request;
-      const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):await api(action,{instance,pid,job});
+      const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
+        await api(action,{instance,pid,job,...(limited&&action==="harmonic_start"?{scope}:{})});
       if(!ready()||current!==request)return;
       if(!res || (action==="harmonic_cancel"&&!res.state)){
         cancel.disabled=false;

@@ -47,11 +47,22 @@ impl Playback {
         duration: f64,
         incoming: Option<&LiveGain>,
     ) -> Option<Fade> {
+        self.priority_fade_checked(ms, duration, incoming, false, None)
+    }
+
+    pub(crate) fn priority_fade_checked(
+        &self,
+        ms: u64,
+        duration: f64,
+        incoming: Option<&LiveGain>,
+        allow_stream_overlap: bool,
+        smart_head: Option<&[u8]>,
+    ) -> Option<Fade> {
         if ms == 0 || !self.live() {
             return None;
         }
         let mut b = self.buffers.lock();
-        if b.stream_required
+        if b.stream_required && !allow_stream_overlap
             || b.failure.is_some()
             || b.warning.is_some()
             || b.live_gain
@@ -69,7 +80,34 @@ impl Playback {
         if mixing {
             count = count.min(RATE * 15 / 100);
         }
-        let plan = Plan::plain(count)?;
+        let mut plan = Plan::plain(count)?;
+        // For an immediate smart switch, use a small bounded level sample
+        // from the already decoded buffers instead of a second full DSP pass.
+        if !mixing
+            && b.live_gain.is_none()
+            && incoming.is_none()
+            && let Some(head) = smart_head
+        {
+            let available = count.min(head.len() / FRAME);
+            if available >= RATE / 2 {
+                let step = (available / 1024).max(1);
+                let mut power = [0f32; 2];
+                let mut n = 0;
+                for i in (0..available).step_by(step) {
+                    for channel in [0, 2] {
+                        let j = i * FRAME + channel;
+                        power[0] += f32::from(i16::from_le_bytes([b.pcm[j], b.pcm[j + 1]])).powi(2);
+                        power[1] += f32::from(i16::from_le_bytes([head[j], head[j + 1]])).powi(2);
+                        n += 1;
+                    }
+                }
+                ending::balance_levels(
+                    &mut plan,
+                    (power[0] / n as f32).sqrt(),
+                    (power[1] / n as f32).sqrt(),
+                );
+            }
+        }
         let mut pcm = std::mem::take(&mut b.pcm);
         pcm.truncate(count * FRAME);
         let mut gain = b.live_gain.take();

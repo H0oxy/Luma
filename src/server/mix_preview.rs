@@ -39,6 +39,7 @@ impl Pair {
         }
         let mut settings = Server::route(e);
         settings["normalize"] = e.s["normalize"].clone();
+        settings["crossfade_gapless"] = e.s["crossfade_gapless"].clone();
         settings["blacklist"] = e.s["blacklist"].clone();
         Some(Self {
             rows: [from.clone(), to.clone()],
@@ -187,6 +188,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
             a,
             b,
             CueHints {
+                preserve_edges: pair.settings["crossfade_gapless"] == false,
                 reference: Reference::pair(a, b),
                 intro: b["mix_intro"].as_f64().unwrap_or_default(),
                 outro: a["mix_outro"].as_f64().unwrap_or_default(),
@@ -276,6 +278,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         .ok()?;
         let mut left = left;
         let hints = CueHints {
+            preserve_edges: pair.settings["crossfade_gapless"] == false,
             reference: Reference::pair(a, b),
             intro: b["mix_intro"].as_f64().unwrap_or_default(),
             outro: a["mix_outro"].as_f64().unwrap_or_default(),

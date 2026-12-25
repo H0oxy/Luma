@@ -407,3 +407,40 @@ fn crossfade_mirror_keeps_queued_audio_without_advancing_the_new_clock() {
         assert_eq!(buf.stream_position, buf.stream_frames);
     }
 }
+
+#[test]
+fn stream_overlap_requires_verified_permission_and_a_live_route() {
+    fn buffers() -> (Buffers, Buffers) {
+        let mut old = Buffers::default();
+        old.stream_required = true;
+        old.broadcast_stream = true;
+        old.mirror = Some(VecDeque::new());
+        old.pcm.extend(7000i16.to_le_bytes().repeat(RATE * 4));
+        let mut new = Buffers::default();
+        new.stream_required = true;
+        (old, new)
+    }
+    let head: VecDeque<_> = 4000i16.to_le_bytes().repeat(RATE * 6).into();
+    let (mut old, mut new) = buffers();
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), false)
+            .is_none()
+    );
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), true)
+            .is_some()
+    );
+    assert!(new.stream_required && new.mirror.is_some());
+    let (mut old, mut new) = buffers();
+    old.mirror = None;
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), true)
+            .is_none()
+    );
+}

@@ -149,9 +149,11 @@ pub fn try_settings(dir: &Path) -> Result<Value> {
     Ok(settings)
 }
 
-pub const MIX_KEYS: [&str; 12] = [
+pub const MIX_KEYS: [&str; 14] = [
     "switch_fade_ms",
     "crossfade_seconds",
+    "crossfade_gapless",
+    "switch_fade_manual",
     "crossfade_curve",
     "crossfade_bass",
     "crossfade_beat",
@@ -170,7 +172,8 @@ pub fn valid_mix_option(key: &str, value: &Value) -> bool {
         "switch_fade_ms" => within(100, 5000) || value == 0,
         "crossfade_seconds" => within(0, i64::from(crate::audio::crossfade::MAX_SECONDS)),
         "crossfade_curve" => matches!(value.as_str(), Some("auto" | "fade" | "rise" | "linear")),
-        "crossfade_bass" | "crossfade_beat" | "ducking" | "ducking_monitor" => value.is_boolean(),
+        "crossfade_bass" | "crossfade_beat" | "crossfade_gapless" | "switch_fade_manual"
+        | "ducking" | "ducking_monitor" => value.is_boolean(),
         "ducking_threshold" => within(-60, -10),
         "ducking_reduction" => within(3, 30),
         "ducking_hold_ms" => within(200, 4000),
@@ -190,7 +193,7 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
         "music_max_minutes": 10, "music_proxy": "",
         "music_sites": MUSIC_SITES, "donation_rules": crate::donations::Rules::default(),
         "device_self": "", "device_stream": "", "volume_self": 0.5, "volume_stream": 0.7,
-        "switch_fade_ms": 5000,
+        "switch_fade_ms": 5000, "switch_fade_manual": true, "crossfade_gapless": true,
         "crossfade_seconds": 5, "crossfade_curve": "auto", "crossfade_bass": true, "crossfade_beat": true,
         "ducking": false, "ducking_device": "",
         "ducking_threshold": -36, "ducking_reduction": 12, "ducking_monitor": false,

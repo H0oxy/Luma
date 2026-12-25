@@ -3514,3 +3514,26 @@ test("Orbit, Ticket and Cassette animate only visible elements during compact or
     }
   }
 });
+
+test("large playlist estimates the chosen scope before starting",async()=>{
+  const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:240}));
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",tracks}]},
+    "/api/harmonic":{state:"idle"},
+    "/api/cmd":{ok:true,total:100,cached:40,new_scans:60,eta_low:120,eta_high:720}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const controls=get("mix-order").firstChild;
+  const scope=controls.lastChild.firstChild.lastChild;
+  assert.equal(scope.value,"100");
+  assert.equal(posts.at(-1).cmd,"harmonic_plan");
+  assert.match(controls.lastChild.lastChild.textContent,/100 \/ 500/);
+  data["/api/cmd"]={ok:true,total:120,cached:40,new_scans:80,eta_low:160,eta_high:960};
+  scope.value="8h";scope.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"8h");
+  assert.match(controls.lastChild.lastChild.textContent,/120 \/ 500/);
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:120,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"8h"});
+});

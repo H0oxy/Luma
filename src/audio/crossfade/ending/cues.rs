@@ -8,6 +8,8 @@ pub(crate) struct CueHints {
     pub outro: f64,
     pub incoming_seconds: f64,
     pub reference: Option<super::super::Reference>,
+    // Set for a resume or when quiet-edge trimming is disabled.
+    pub preserve_edges: bool,
 }
 
 impl CueHints {
@@ -29,6 +31,9 @@ impl CueHints {
     // At EOF the outgoing buffer can be gone before a blend is ready.
     // Remove only verified lead-in from the standby, in whole PCM frames.
     pub(crate) fn fallback_bytes(self, head: &[u8], smart: bool) -> usize {
+        if self.preserve_edges {
+            return 0;
+        }
         let quiet = silence(
             head.as_chunks::<{ HOP * FRAME }>().0.iter().map(|b| rms(b)),
             if smart { 15 } else { 75 },
@@ -170,5 +175,36 @@ mod tests {
                 0
             );
         }
+    }
+}
+
+#[test]
+fn gapless_off_keeps_silent_edges() {
+    fn stereo(value: i16, frames: usize) -> Vec<u8> {
+        [value.to_le_bytes(), (-value).to_le_bytes()]
+            .concat()
+            .repeat(frames)
+    }
+    use crate::audio::crossfade::RATE;
+    let tail = [stereo(7000, 8 * RATE), stereo(0, 3 * RATE)].concat();
+    let head = [stereo(0, 2 * RATE), stereo(7000, 8 * RATE)].concat();
+    let hints = CueHints {
+        preserve_edges: true,
+        incoming_seconds: 10.,
+        ..Default::default()
+    };
+    assert_eq!(hints.fallback_bytes(&head, true), 0);
+    for smart in [false, true] {
+        let plan = super::super::Plan::prepare(
+            &tail,
+            &head,
+            3 * RATE,
+            20 * RATE,
+            smart,
+            hints,
+            (None, None),
+        )
+        .unwrap();
+        assert_eq!((plan.leading, plan.trailing), (0, 0));
     }
 }

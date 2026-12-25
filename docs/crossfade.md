@@ -4,9 +4,15 @@
 
 The playback settings expose independent controls for ordinary transitions
 and smart crossfades. `switch_fade_ms` accepts 100–5000 ms, defaults to
-5000 ms and uses zero for off. Manual Next, chat skip, explicit selection,
-seeking and blocking do not use either transition. A skip during an overlap
-discards the outgoing audio when the next source is ready.
+5000 ms and uses zero for off. The switch_fade_manual setting defaults to true:
+manual Next, chat skip and explicit selection can overlap already buffered
+audio as soon as the chosen decoder is ready. Turning it off restores
+the direct switch. If ordinary fading is off, manual changes use a one-second fallback.
+Seeking and blocking retain their existing behavior.
+During an existing overlap, the new handoff uses only up to 150 ms of
+the existing mixed signal instead of stacking another mixer.
+The crossfade_gapless setting defaults to true. Disable it to preserve the original
+source edges; when a smart plan would cut them, use a plain overlap instead.
 
 When smart crossfade is off, automatic personal-track transitions use
 constant-power gains without tempo detection or bass processing. For
@@ -22,9 +28,11 @@ no early completion or discarded frames. The same ramps can smooth a
 repeat, resume or other non-overlapping handoff. Both outputs receive
 the same envelope before ducking and individual volume controls.
 
-The player checks the current personal track and the next five queue
-slots (three or four if configured). Read up to 48 seconds from the end
-of each completed cache file at 8 kHz mono. Skip viewer requests. Drop
+The player checks the current track and only the nearest next queue slot.
+Reuse numeric edge hints from the shared profile index; otherwise read up
+to 48 seconds from the end of the completed cache file at 8 kHz mono.
+Prepare at most one speculative stereo pair, on the existing worker lane.
+No extra media download is triggered for either check. Drop
 the temporary estimates and cancel pending reads on removal or pause.
 Never request media for this check. A saved playlist outro or a quiet
 ending in the cache can extend the stereo buffer to 67 seconds. Both
@@ -39,13 +47,19 @@ and the playlist shortcut, zero in `crossfade_seconds` disables the
 feature and any valid positive value enables automatic planning.
 Saved `crossfade_curve`, `crossfade_bass` and `crossfade_beat` values
 do not override the decision for a pair of tracks. The ordinary
-duration slider affects ordinary transitions only. Smart crossfade
-applies to natural changes between personal tracks including Jam
-and playlists. A viewer request on either side keeps its
-original start, final frame, priority and refund rules. A manual selection,
-a repeated recording or a track resuming partway through uses the standard
-handoff. When enabled, smart crossfade takes precedence over ordinary
-overlap for eligible personal tracks.
+duration slider affects ordinary and manual/priority fallback transitions. Smart crossfade
+applies to natural changes across personal, Jam, playlist, Twitch points,
+donation and other request queues in either direction. A resumed track
+uses its original resume position without trimming the incoming cue.
+The stream device must be available for a requested track. An outgoing paid
+request must already have the required 30 seconds actually heard before
+it can overlap; otherwise finish it normally and reuse the next decoder.
+Paid requests near the minimum audible-time threshold or with unknown duration keep their full opening to preserve
+the existing refund rule. Smart handoffs never change queue priority.
+An immediate request or manual choice reuses available PCM without waiting
+for a natural ending; the fast smart path samples a small bounded set of
+stereo frames per source to adapt gain when both normalizations are fixed.
+If the data is unavailable, the constant-power fade remains the fallback.
 
 The player prepares transitions after FFmpeg reaches a verified end.
 It normally reserves 29 seconds of outgoing PCM and requests up to
@@ -277,7 +291,7 @@ even when an old profile saved a twelve-second maximum.
 The ordinary variant checks that the same quiet intro stays intact and
 the transition has no BPM report. Pure PCM tests cover a five-second
 constant-power mix, priority handoff and every frame on both outputs for
-a short request. Burst tests check that manual Next never starts a fade.
+a short request. Burst tests check that manual Next remains a direct cut when manual fading is disabled.
 
 | Mode | Measured overlap | Time between adjacent device callbacks |
 | --- | --- | --- |

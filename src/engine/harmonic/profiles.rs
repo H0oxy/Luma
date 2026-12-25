@@ -69,6 +69,17 @@ impl Profiles {
             .then_some(profile)
     }
 
+    pub(in crate::engine) fn edge_hint(
+        &self,
+        key: &str,
+        duration: f64,
+        intro: bool,
+    ) -> Option<f64> {
+        self.get(key, duration)
+            .and_then(|p| if intro { p.intro } else { p.outro })
+            .map(|v| f64::from(v) / 10.)
+    }
+
     pub(super) fn insert(&self, key: &str, duration: f64, profile: Profile) {
         if !profile.valid_values() || key.is_empty() {
             return;

@@ -16,7 +16,7 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     e.s["prefetch_count"] = json!(5);
     let mut next = e.lookahead();
     e.prepare_pairs(&next);
-    assert_eq!(e.endings.1.jobs.len(), 5);
+    assert_eq!(e.endings.1.jobs.len(), 1);
     let ids = |e: &Engine| {
         e.endings
             .1
@@ -26,21 +26,23 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
             .collect::<Vec<_>>()
     };
     let old = ids(&e);
+    next.swap(3, 4);
+    e.prepare_pairs(&next);
+    assert_eq!(ids(&e), old);
     next.swap(0, 1);
     e.prepare_pairs(&next);
-    assert_eq!(&ids(&e)[3..], &old[3..]);
-    assert!(ids(&e)[..3].iter().all(|id| !old.contains(id)));
+    assert_ne!(ids(&e), old);
     let old = ids(&e);
-    next[3].meta["mix_intro"] = json!(3.);
+    next[0].meta["mix_intro"] = json!(3.);
     e.prepare_pairs(&next);
-    assert_ne!(ids(&e)[3], old[3]);
-    assert_eq!(ids(&e)[4], old[4]);
-    next[3].origin = Origin::Test;
+    assert_ne!(ids(&e), old);
+    let old = ids(&e);
+    next[0].origin = Origin::Test;
     e.prepare_pairs(&next);
-    assert_eq!(ids(&e), old[..3]);
+    assert_eq!(ids(&e), old);
     e.s["normalize"] = json!(e.s["normalize"] != true);
     e.prepare_pairs(&next);
-    assert!(ids(&e).iter().all(|id| !old.contains(id)));
+    assert_ne!(ids(&e), old);
     e.paused = true;
     e.prepare_pairs(&next);
     assert!(ids(&e).is_empty());

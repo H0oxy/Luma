@@ -96,7 +96,7 @@ impl Playback {
         let max = (seconds.min(f64::from(MAX_SECONDS)) * RATE as f64) as usize;
         let (tail, length, outgoing) = {
             let b = self.buffers.lock();
-            if b.stream_required || !b.pcm.len().is_multiple_of(FRAME) {
+            if !b.pcm.len().is_multiple_of(FRAME) {
                 return None;
             }
             let mut tail = Vec::with_capacity(b.pcm.len());
@@ -112,6 +112,7 @@ impl Playback {
             // The live normalizer depends on all audio heard so far.
             // Only reuse a fixed-gain pair on the matching stereo samples.
             if smart
+                && !hints.preserve_edges
                 && outgoing.is_none()
                 && incoming.is_none()
                 && let Some(prepared) = prepared
@@ -157,18 +158,22 @@ impl Output {
         next: Playback,
         plan: &mut Plan,
         head: Vec<u8>,
-    ) -> Option<(usize, f64)> {
-        let devices = self.devices.as_ref()?;
+        allow_stream_overlap: bool,
+    ) -> Result<(usize, f64), Vec<u8>> {
+        let mut head = VecDeque::from(head);
+        let Some(devices) = self.devices.as_ref() else {
+            return Err(head.into());
+        };
         let mut result = None;
         let swapped = devices.transition(&self.playback, &next, |old, new| {
-            result = plan.transfer(old, new, head.into());
+            result = plan.transfer_checked(old, new, &mut head, allow_stream_overlap);
             result.is_some()
         });
         if !swapped {
-            return None;
+            return Err(head.into());
         }
         self.playback = next;
-        result
+        result.ok_or_else(|| head.into())
     }
 }
 
@@ -185,7 +190,22 @@ impl Plan {
             Option<super::normalize::Level>,
         ),
     ) -> Option<Self> {
-        let mut plan = Self::entry(tail, head, max, length, smart, hints, levels.clone())?;
+        let fallback = || {
+            Self::plain(
+                max.min(5 * RATE)
+                    .min(length / 3)
+                    .min(tail.len() / FRAME)
+                    .min(head.len() / FRAME),
+            )
+        };
+        let Some(mut plan) = Self::entry(tail, head, max, length, smart, hints, levels.clone())
+        else {
+            return if hints.preserve_edges {
+                fallback()
+            } else {
+                None
+            };
+        };
         if smart {
             if max >= 4 * RATE
                 && plan.info["simple"] != true
@@ -237,6 +257,14 @@ impl Plan {
                 reference.select(&mut plan, candidate, tail, head, &levels);
             }
             strategy::audition(&mut plan, tail, head, &levels);
+        }
+        if hints.preserve_edges
+            && (plan.leading != 0 || plan.trailing != 0 || plan.retimed.is_some())
+        {
+            plan = fallback()?;
+        }
+        if hints.preserve_edges {
+            plan.info["preserve_edges"] = true.into();
         }
         plan.record_envelope();
         Some(plan)
@@ -375,7 +403,17 @@ impl Plan {
         &mut self,
         old: &mut Buffers,
         new: &mut Buffers,
-        mut head: VecDeque<u8>,
+        head: VecDeque<u8>,
+    ) -> Option<(usize, f64)> {
+        self.transfer_checked(old, new, &mut { head }, false)
+    }
+
+    fn transfer_checked(
+        &mut self,
+        old: &mut Buffers,
+        new: &mut Buffers,
+        head: &mut VecDeque<u8>,
+        allow_stream_overlap: bool,
     ) -> Option<(usize, f64)> {
         let remaining = (old.pcm.len() / FRAME).checked_sub(self.trailing)?;
         let late = self.source_frames().checked_sub(remaining)?;
@@ -401,7 +439,8 @@ impl Plan {
         if frames < minimum
             || frames > available
             || !old.pcm.len().is_multiple_of(FRAME)
-            || old.stream_required
+            || old.stream_required && !allow_stream_overlap
+            || new.stream_required && (old.bridge.is_none() && old.mirror.is_none())
             || old.failure.is_some()
             || old.warning.is_some()
             || old.fade.as_ref().is_some_and(|f| !f.done())
@@ -458,6 +497,7 @@ impl Plan {
             self.curve = Self::plain(frames)?.curve;
             self.record_envelope();
         } else if late > 0
+            && self.info["preserve_edges"] != true
             && (self.info["matched"] == true
                 || self.info.get("vocal_after").is_some()
                 || self.processing.effect.is_some()
@@ -486,7 +526,7 @@ impl Plan {
         new.reconnect_bridge = old.reconnect_bridge;
         new.mirror = old.mirror.take();
         new.limit = new.limit.max(head.len());
-        new.pcm = head;
+        new.pcm = std::mem::take(head);
         let pcm = if let Some((_, mut stretched)) = self.retimed.take() {
             stretched.drain(..late * FRAME);
             stretched

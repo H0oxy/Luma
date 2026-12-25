@@ -42,9 +42,21 @@ impl Engine {
             self.endings.clear();
             return;
         }
+        if self.s["crossfade_gapless"] == false {
+            self.endings.clear();
+            self.reserve_mix();
+            return;
+        }
         let mut previous = std::mem::take(&mut self.endings.0);
-        for item in self.current.iter().chain(next).filter(|e| !e.is_request()) {
+        for item in self.current.iter().chain(next.iter().take(1)) {
             let key = item.audio_key();
+            if self
+                .profiles
+                .edge_hint(&key, item.duration(), false)
+                .is_some()
+            {
+                continue;
+            }
             if self.endings.0.contains_key(&key) {
                 continue;
             }
@@ -84,7 +96,7 @@ impl Engine {
 }
 
 #[tokio::test]
-async fn ending_hints_follow_the_queue_and_exclude_requests() {
+async fn ending_hints_follow_only_the_current_and_next_track() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
     let mut e = app.inner.lock();
@@ -97,15 +109,18 @@ async fn ending_hints_follow_the_queue_and_exclude_requests() {
     let mut next = e.lookahead();
     assert_eq!(next.len(), 5);
     e.prepare_endings(&next);
-    assert_eq!(e.endings.0.len(), 6);
-    let last = next[4].audio_key();
+    assert_eq!(e.endings.0.len(), 2);
+    let first = next[0].audio_key();
     let second = next[1].audio_key();
-    e.endings.0[&second].seconds.set(8.6).unwrap();
-    next.swap(0, 1);
-    next[4].origin = Origin::Test;
+    e.endings.0[&first].seconds.set(8.6).unwrap();
+    next[0].origin = Origin::Test;
     e.prepare_endings(&next);
-    assert_eq!(e.endings.seconds(&second), 8.6);
-    assert!(!e.endings.0.contains_key(&last));
+    assert_eq!(e.endings.seconds(&first), 8.6);
+    next.swap(0, 1);
+    e.prepare_endings(&next);
+    assert_eq!(e.endings.0.len(), 2);
+    assert!(!e.endings.0.contains_key(&first));
+    assert!(e.endings.0.contains_key(&second));
     e.prepare_endings(&[]);
     assert_eq!(e.endings.0.len(), 1);
     e.s["switch_fade_ms"] = json!(0);

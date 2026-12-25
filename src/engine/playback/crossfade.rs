@@ -1,4 +1,4 @@
-//! Crossfade only natural transitions between personal tracks. A prepared
+//! Crossfade natural transitions across queues. A prepared
 //! candidate is speculative until the exact queue head is revalidated.
 use super::*;
 use crate::audio::Output;
@@ -44,7 +44,7 @@ impl Engine {
             {
                 window = window.max(cue.reserve());
             }
-            if window > 0. {
+            if window > 0. && gapless(&self.s) {
                 // A saved playlist measurement is also a hint when the
                 // current stream has no completed local copy yet.
                 let saved = self.current_outro();
@@ -71,6 +71,27 @@ impl Engine {
         Reference::pair(&old.meta, &next.meta)
     }
 
+    pub(super) fn mix_intro(&self, item: &Entry) -> f64 {
+        if item.resume_at > 0. || item.heard > 0. {
+            return 0.;
+        }
+        intro(item).max(cue_seconds(
+            item,
+            self.profiles
+                .edge_hint(&item.audio_key(), item.duration(), true)
+                .unwrap_or_default(),
+        ))
+    }
+
+    // Do not settle a short paid request early based on a speculative overlap.
+    pub(super) fn request_overlap_safe(&self) -> bool {
+        self.current.as_ref().is_some_and(|item| {
+            !item.is_request()
+                || matches!(item.origin, Origin::Test)
+                || item.heard + self.playback.heard() >= REFUND_BEFORE
+        })
+    }
+
     pub(super) fn current_outro(&self) -> f64 {
         let Some(item) = &self.current else { return 0. };
         // A playlist can be measured or restored during this very song.
@@ -80,13 +101,22 @@ impl Engine {
             && let Some(i) = p.pos.checked_sub(1)
             && let Some(row) = p.tracks.get(i).filter(|r| r["url"] == item.url())
         {
-            return cue(item, &row["mix_outro"]);
+            return cue(item, &row["mix_outro"]).max(cue_seconds(
+                item,
+                self.profiles
+                    .edge_hint(&item.audio_key(), item.duration(), false)
+                    .unwrap_or_default(),
+            ));
         }
-        cue(item, &item.meta["mix_outro"])
+        cue(item, &item.meta["mix_outro"]).max(cue_seconds(
+            item,
+            self.profiles
+                .edge_hint(&item.audio_key(), item.duration(), false)
+                .unwrap_or_default(),
+        ))
     }
 
-    // Keep requests on their own device clocks through the last frame.
-    // Explicit selections cut directly. Priority requests have a separate handoff.
+    // An unopened next source must never make the outgoing volume jump.
     pub(super) fn soften_automatic_end(&self) {
         if self.target().is_none() && (!self.orders.is_empty() || self.lib.peek().is_some()) {
             self.playback.soften_end(self.switch_fade_ms());
@@ -100,16 +130,30 @@ fn smart(settings: &Value) -> bool {
     settings["crossfade_seconds"].as_u64().unwrap_or_default() > 0
 }
 
+fn gapless(settings: &Value) -> bool {
+    settings["crossfade_gapless"] != false
+}
+
+fn cue_seconds(item: &Entry, seconds: f64) -> f64 {
+    if (0.15..=24.).contains(&seconds) && item.audio_key() == item.key() {
+        seconds
+    } else {
+        0.
+    }
+}
+
 fn cue(item: &Entry, value: &Value) -> f64 {
-    value
-        .as_f64()
-        .filter(|s| (0.15..=24.).contains(s))
-        .filter(|_| !item.is_request() && item.audio_key() == item.key())
-        .unwrap_or_default()
+    cue_seconds(item, value.as_f64().unwrap_or_default())
 }
 
 fn intro(item: &Entry) -> f64 {
     cue(item, &item.meta["mix_intro"])
+}
+
+pub(super) fn protect_request_intro(item: &Entry, duration: f64) -> bool {
+    item.is_request()
+        && !matches!(item.origin, Origin::Test)
+        && duration < REFUND_BEFORE + crate::audio::crossfade::TAIL_SECONDS + 1.
 }
 
 fn head_seconds(smart: bool, duration: f64, budget: f64, expected: f64, intro: f64) -> f64 {
@@ -137,7 +181,7 @@ async fn incoming_span(
     limit: f64,
 ) -> f64 {
     if start.expected > 0. {
-        return start.expected;
+        return (start.expected - start.seek).max(0.);
     }
     let cache = inner.lock().cache.clone();
     let context = if smart {
@@ -150,18 +194,17 @@ async fn incoming_span(
         biased;
         copy = cache.wait_for_file(&start.key) => {
             start.expected = copy.seconds;
-            copy.seconds
+            (copy.seconds - start.seek).max(0.)
         }
         Some(bytes) = start.pcm.head(probe, mark) => crate::audio::pcm_time(bytes.len()).0,
     }
 }
 
 pub(super) fn seconds(item: &Entry, settings: &Value) -> f64 {
-    if item.is_request() {
-        return 0.;
-    }
     if smart(settings) {
         f64::from(crate::audio::crossfade::MAX_SECONDS)
+    } else if item.is_request() {
+        0.
     } else {
         settings["switch_fade_ms"]
             .as_u64()
@@ -195,16 +238,17 @@ fn head(e: &mut Engine, generation: u64, settings: &Value) -> Option<Entry> {
             "normalize",
             "crossfade_seconds",
             "switch_fade_ms",
+            "crossfade_gapless",
         ]
         .iter()
         .any(|k| e.s[*k] != settings[*k])
     {
         return None;
     }
-    personal_next(e)
+    transition_next(e)
 }
 
-fn personal_next(e: &mut Engine) -> Option<Entry> {
+fn transition_next(e: &mut Engine) -> Option<Entry> {
     let item = if let Some(next) = e.auto_successor() {
         next.clone()
     } else if let Some(item) = e.orders.front() {
@@ -214,11 +258,10 @@ fn personal_next(e: &mut Engine) -> Option<Entry> {
         let pid = p.id.clone();
         e.predict_song(&pid, i)?
     };
-    if e.current.as_ref()?.is_request()
-        || item.is_request()
-        || item.resume_at != 0.
-        || item.heard != 0.
-        || item.audio_key() == e.current.as_ref()?.audio_key()
+    let old = e.current.as_ref()?;
+    if (!smart(&e.s)
+        && (old.is_request() || item.is_request() || item.resume_at != 0. || item.heard != 0.))
+        || item.audio_key() == old.audio_key()
     {
         return None;
     }
@@ -226,14 +269,19 @@ fn personal_next(e: &mut Engine) -> Option<Entry> {
 }
 
 // EOF can win even before the standby has opened. Mark only an eligible
-// personal successor. A manual selection or interruption clears the mark.
+// natural successor. A manual selection or interruption clears the mark.
 pub(super) fn marked_successor(e: &mut Engine) -> bool {
-    !e.paused
+    gapless(&e.s)
+        && !e.paused
         && e.target().is_none()
         && e.current
             .as_ref()
             .is_some_and(|old| seconds(old, &e.s) > 0.)
-        && personal_next(e).is_some_and(|item| intro(&item) > 0.)
+        && transition_next(e).is_some_and(|item| {
+            item.resume_at == 0.
+                && item.heard == 0.
+                && !protect_request_intro(&item, item.duration())
+        })
 }
 
 pub(super) async fn apply_natural_intro(
@@ -245,27 +293,37 @@ pub(super) async fn apply_natural_intro(
     if start.continuation.is_some()
         || start.seek != 0.
         || item.heard != 0.
-        || item.is_request()
+        || protect_request_intro(item, start.expected)
         || start.key != item.key()
     {
         return;
     }
     let hints = CueHints {
-        intro: intro(item),
+        intro: {
+            let e = inner.lock();
+            if e.generation != generation || !gapless(&e.s) {
+                return;
+            }
+            e.mix_intro(item)
+        },
         ..CueHints::default()
     };
-    if hints.intro > 0. {
+    {
         // A late or partial standby must not hold up the next track for
         // a slow network. Cancellation keeps all PCM already read.
         let _ = tokio::time::timeout(
             Duration::from_millis(150),
-            start.pcm.head(hints.intro, hints.intro),
+            start.pcm.head(hints.intro.max(3.), hints.intro),
         )
         .await;
     }
     let smart = {
         let e = inner.lock();
-        if e.generation != generation || e.target().is_some() || seconds(item, &e.s) == 0. {
+        if e.generation != generation
+            || e.target().is_some()
+            || seconds(item, &e.s) == 0.
+            || !gapless(&e.s)
+        {
             return;
         }
         smart(&e.s)
@@ -282,10 +340,12 @@ pub(super) async fn apply_natural_intro(
 }
 
 fn same(a: &Entry, b: &Entry) -> bool {
-    match (&a.origin, &b.origin) {
-        (Origin::Playlist(x), Origin::Playlist(y)) => x == y && a.url() == b.url(),
-        _ => a.id == b.id && a.url() == b.url(),
-    }
+    a.resume_at == b.resume_at
+        && a.heard == b.heard
+        && match (&a.origin, &b.origin) {
+            (Origin::Playlist(x), Origin::Playlist(y)) => x == y && a.url() == b.url(),
+            _ => a.id == b.id && a.url() == b.url(),
+        }
 }
 
 // Observe queue changes without consuming the playback loop's wake.
@@ -385,7 +445,7 @@ pub(super) async fn drain(
                     let (start, plan) = e.take_auto(item)?;
                     return Some((item, start, requested, Some(plan)));
                 }
-                let start = prepare(inner, item, 0., false).await.ok()?;
+                let start = prepare(inner, item, item.resume_at, false).await.ok()?;
                 Some((item, start, requested, None))
             } => ready,
         };
@@ -409,10 +469,17 @@ pub(super) async fn drain(
                 if planned.is_some() {
                     return planned;
                 }
+                // No costly beat plan when a paid source cannot possibly
+                // meet its existing audible-time threshold before the join.
+                if inner.lock().current.as_ref().is_some_and(|old| old.is_request()
+                    && !matches!(old.origin, Origin::Test) && old.heard + length <= REFUND_BEFORE + 0.4) {
+                    return None;
+                }
                 // Leave an unblended middle on short interludes.
                 let smart = smart(settings);
                 let limit = seconds(item, settings);
-                let mark = intro(item);
+                let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
+                let mark = if preserve_edges { 0. } else { inner.lock().mix_intro(item) };
                 let span = incoming_span(inner, &mut start, mark, smart, limit).await;
                 let budget = length.min(span) / 3.;
                 let duration = limit.min(budget);
@@ -422,10 +489,11 @@ pub(super) async fn drain(
                 }
                 let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
                 let hints = CueHints {
-                    reference,
+                    reference: if preserve_edges { None } else { reference },
                     intro: mark,
-                    outro: inner.lock().current_outro(),
+                    outro: if preserve_edges {0.} else {inner.lock().current_outro()},
                     incoming_seconds: span,
+                    preserve_edges,
                 };
                 let bytes = if start.expected > 0. {
                     let head = head_seconds(smart, duration, budget, span, mark)
@@ -477,52 +545,81 @@ pub(super) async fn drain(
                 && policy(&next, &start.track, start.expected, &e.s).is_ok()
             {
                 let Some(mut plan) = plan else {
+                    if start.capture.is_some() {
+                        start.capture = e.profiles.capture(&start.key, start.expected);
+                    }
                     e.advance_mix(next);
                     e.current.as_mut().unwrap().ready = item.ready.clone();
                     e.natural_intro_for = e.current.as_ref().map(|current| current.id);
                     e.prepared = Some(start);
                     return Ok(true);
                 };
-                let bytes = start.pcm.take_head();
-                let incoming = playback.successor();
-                if let Some(gain) = &start.live_gain {
-                    incoming.normalize_live(gain.clone());
-                }
-                incoming.volume(
-                    e.s["volume_self"].as_f64().unwrap_or(0.5),
-                    e.s["volume_stream"].as_f64().unwrap_or(0.7),
-                );
-                if let Some((written, seconds)) = out.transition(incoming.clone(), &mut plan, bytes)
-                {
-                    start.seek += plan.offset();
-                    start.pcm.skip_intro(plan.offset());
-                    let mut info = plan.info.take();
-                    info["rev"] = json!(e.last_mix["rev"].as_u64().unwrap_or_default() + 1);
-                    info["seconds"] = json!(seconds);
-                    let previous = e.current.as_ref().unwrap();
-                    info["title_out"] = json!(string(&previous.meta, "title"));
-                    if let Origin::Playlist(pid) = &previous.origin {
-                        info["playlist_out"] = json!(pid);
-                        info["url_out"] = json!(previous.url());
+                let safe = e.request_overlap_safe();
+                if safe {
+                    let bytes = start.pcm.take_head();
+                    let incoming = playback.successor();
+                    if let Some(gain) = &start.live_gain {
+                        incoming.normalize_live(gain.clone());
                     }
-                    info["title_in"] = json!(string(&next.meta, "title"));
-                    e.advance_mix(next);
-                    // A preview of a different pair may still be open. Bind
-                    // the live graph to this exact playback occurrence.
-                    info["eid_in"] = json!(e.current.as_ref().unwrap().id);
-                    e.last_mix = info;
-                    e.current.as_mut().unwrap().ready = item.ready.clone();
-                    e.playback = incoming;
-                    e.position = start.seek;
-                    start.continuation = Some((out, written));
-                    e.prepared = Some(start);
-                    return Ok(true);
+                    incoming.volume(
+                        e.s["volume_self"].as_f64().unwrap_or(0.5),
+                        e.s["volume_stream"].as_f64().unwrap_or(0.7),
+                    );
+                    if next.is_request() && !string(&e.s, "device_stream").is_empty() {
+                        incoming.require_stream();
+                    }
+                    match out.transition(incoming.clone(), &mut plan, bytes, safe) {
+                        Ok((written, seconds)) => {
+                            start.seek += plan.offset();
+                            start.pcm.skip_intro(plan.offset());
+                            let mut info = plan.info.take();
+                            info["rev"] = json!(e.last_mix["rev"].as_u64().unwrap_or_default() + 1);
+                            info["seconds"] = json!(seconds);
+                            let previous = e.current.as_ref().unwrap();
+                            info["title_out"] = json!(string(&previous.meta, "title"));
+                            if let Origin::Playlist(pid) = &previous.origin {
+                                info["playlist_out"] = json!(pid);
+                                info["url_out"] = json!(previous.url());
+                            }
+                            info["title_in"] = json!(string(&next.meta, "title"));
+                            e.advance_mix(next);
+                            // A preview of a different pair may still be open. Bind
+                            // the live graph to this exact playback occurrence.
+                            info["eid_in"] = json!(e.current.as_ref().unwrap().id);
+                            e.last_mix = info;
+                            e.current.as_mut().unwrap().ready = item.ready.clone();
+                            e.playback = incoming;
+                            e.position = start.seek;
+                            start.continuation = Some((out, written));
+                            e.prepared = Some(start);
+                            return Ok(true);
+                        }
+                        Err(bytes) => start.pcm.restore_head(bytes),
+                    }
                 }
             }
         }
         if !finished {
             soften();
             out.finish().await?;
+            {
+                crate::media::check_duration(playback.played(), length)?;
+                let mut e = inner.lock();
+                if let Some(next) = head(&mut e, generation, settings)
+                    && same(item, &next)
+                    && policy(&next, &start.track, start.expected, &e.s).is_ok()
+                {
+                    // The unconsumed head will be captured by normal playback.
+                    if start.capture.is_some() {
+                        start.capture = e.profiles.capture(&start.key, start.expected);
+                    }
+                    e.advance_mix(next);
+                    e.current.as_mut().unwrap().ready = item.ready.clone();
+                    e.natural_intro_for = e.current.as_ref().map(|current| current.id);
+                    e.prepared = Some(start);
+                    return Ok(true);
+                }
+            }
         }
         return Ok(false);
     }
@@ -547,7 +644,7 @@ fn newly_measured_playing_row_and_next_intro_supply_both_marks() {
     e.s["crossfade_seconds"] = json!(12);
     assert_eq!(e.current_outro(), 8.6);
     assert!(marked_successor(&mut e));
-    assert_eq!(intro(&personal_next(&mut e).unwrap()), 5.5);
+    assert_eq!(intro(&transition_next(&mut e).unwrap()), 5.5);
     assert_eq!(head_seconds(true, 8., 8., 24., 5.5), 13.5);
     assert_eq!(head_seconds(false, 5., 8., 24., 5.5), 10.5);
     assert_eq!(head_seconds(true, 8., 8., 24., 0.), 8.);
@@ -564,7 +661,7 @@ fn newly_measured_playing_row_and_next_intro_supply_both_marks() {
 }
 
 #[test]
-fn natural_intro_is_not_inherited_by_requests_alternates_or_a_later_selection() {
+fn natural_intro_respects_alternates_short_requests_and_later_selections() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
     let mut e = app.inner.lock();
@@ -580,8 +677,8 @@ fn natural_intro_is_not_inherited_by_requests_alternates_or_a_later_selection() 
     let mut second = item(&mut e, Origin::Manual, 2);
     second.alternative = Some("https://example.test/alternate".into());
     assert_eq!(intro(&second), 0.);
-    let request = item(&mut e, Origin::Test, 3);
-    assert_eq!(intro(&request), 0.);
+    let request = item(&mut e, Origin::Order("o".into()), 3);
+    assert_eq!(intro(&request), 5.5);
     e.select_entry(first, 0.);
     e.orders.push_back(request);
     assert!(!marked_successor(&mut e));
@@ -647,7 +744,7 @@ fn only_the_matching_manual_start_can_claim_a_mix() {
 }
 
 #[test]
-fn never_crossfade_viewer_audio_or_commit_a_changed_candidate() {
+fn smart_crossfade_accepts_all_queue_origins_and_rejects_stale_candidates() {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut replies) = crate::App::new(dir.path());
     let mut e = app.inner.lock();
@@ -675,16 +772,20 @@ fn never_crossfade_viewer_audio_or_commit_a_changed_candidate() {
             json!({"url":format!("https://example.test/{i}")}),
             "viewer".into(),
         );
-        assert_eq!(seconds(&order, &settings), 0.);
+        assert_eq!(seconds(&order, &settings), 12.);
         e.select_entry(song.clone(), 0.);
         e.orders.push_back(order.clone());
         let generation = e.generation;
-        assert!(head(&mut e, generation, &settings).is_none());
+        assert!(head(&mut e, generation, &settings).is_some());
         e.orders.clear();
+        let test = matches!(order.origin, Origin::Test);
         e.select_entry(order, 0.);
         e.orders.push_back(song);
         let generation = e.generation;
-        assert!(head(&mut e, generation, &settings).is_none());
+        assert!(head(&mut e, generation, &settings).is_some());
+        assert_eq!(e.request_overlap_safe(), test);
+        e.current.as_mut().unwrap().heard = REFUND_BEFORE;
+        assert!(e.request_overlap_safe());
         e.orders.clear();
     }
     let song = e.entry(

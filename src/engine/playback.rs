@@ -224,7 +224,7 @@ pub(super) async fn prepare_head(
         if number > 0 && !verified_file(&item, &proxy) {
             item.ready = Ready::default();
         }
-        let result = if let Some(pending) = pending_mix
+        let mut result = if let Some(pending) = pending_mix
             && let Ok(start) = pending.await
         {
             Ok(start)
@@ -237,6 +237,64 @@ pub(super) async fn prepare_head(
             )
             .await
         };
+        // The current track keeps playing while the ready decoder supplies
+        // a small prefix. Never delay a priority/manual change for analysis.
+        let (smart, trim, mark, fade) = {
+            let e = inner.lock();
+            let manual = e.selection.is_some();
+            let smart = e.s["crossfade_seconds"].as_u64().unwrap_or_default() > 0;
+            let fade = if manual {
+                e.s["switch_fade_manual"] != false
+            } else {
+                smart || e.switch_fade_ms() > 0
+            };
+            (
+                smart,
+                e.s["crossfade_gapless"] != false,
+                e.mix_intro(&item),
+                fade,
+            )
+        };
+        if let Ok(start) = &mut result
+            && fade
+        {
+            let may_trim = trim
+                && start.seek == 0.
+                && item.heard == 0.
+                && start.key == item.key()
+                && !crossfade::protect_request_intro(&item, start.expected);
+            if smart || may_trim {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    start.pcm.head(
+                        if may_trim { mark.max(2.) } else { 1. },
+                        if may_trim { mark } else { 0. },
+                    ),
+                )
+                .await;
+            }
+            let still_trim = {
+                let e = inner.lock();
+                e.generation == generation
+                    && e.target() == Some(id)
+                    && e.s["crossfade_gapless"] != false
+                    && (e.selection.is_none() || e.s["switch_fade_manual"] != false)
+            };
+            if may_trim && still_trim {
+                let hints = crate::audio::crossfade::CueHints {
+                    intro: mark,
+                    ..Default::default()
+                };
+                let head = start.pcm.buffered_head();
+                let bytes = hints.fallback_bytes(head, smart);
+                if bytes > 0 {
+                    if let Some(tap) = &mut start.capture {
+                        tap.feed(&head[..bytes]);
+                    }
+                    start.seek += start.pcm.discard_intro(bytes);
+                }
+            }
+        }
         let mut e = inner.lock();
         if proxy != string(&e.s, "music_proxy") {
             return None;
@@ -260,13 +318,52 @@ pub(super) async fn prepare_head(
                         e.wake();
                         return None;
                     }
+                    let manual = e.s["switch_fade_manual"] != false;
+                    let ms = if e.switch_fade_ms() > 0 {
+                        e.switch_fade_ms()
+                    } else {
+                        1000
+                    };
+                    let remaining = (start.expected - start.seek).max(0.);
+                    let fade = if manual {
+                        e.playback.priority_fade_checked(
+                            ms,
+                            remaining,
+                            start.live_gain.as_ref(),
+                            e.request_overlap_safe(),
+                            smart.then(|| start.pcm.buffered_head()),
+                        )
+                    } else {
+                        None
+                    };
+                    let attack = manual && fade.is_none();
                     e.activate(choice, false);
+                    e.playback.start_priority(fade);
+                    if attack {
+                        e.playback.soften_start(200, remaining);
+                    }
                 } else {
-                    let fade = e.playback.priority_fade(
-                        e.switch_fade_ms(),
-                        start.expected - start.seek,
-                        start.live_gain.as_ref(),
-                    );
+                    let duration = start.expected - start.seek;
+                    let fade = if smart {
+                        let ms = if e.switch_fade_ms() > 0 {
+                            e.switch_fade_ms()
+                        } else {
+                            5000
+                        };
+                        e.playback.priority_fade_checked(
+                            ms,
+                            duration,
+                            start.live_gain.as_ref(),
+                            false,
+                            Some(start.pcm.buffered_head()),
+                        )
+                    } else {
+                        e.playback.priority_fade(
+                            e.switch_fade_ms(),
+                            duration,
+                            start.live_gain.as_ref(),
+                        )
+                    };
                     e.play_now(id);
                     e.playback.start_priority(fade);
                 }

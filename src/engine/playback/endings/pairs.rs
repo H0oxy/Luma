@@ -95,7 +95,7 @@ impl Engine {
         hints: CueHints,
     ) -> Option<Arc<PreparedPair>> {
         let jobs = &self.endings.1.jobs;
-        if jobs.is_empty() {
+        if jobs.is_empty() || hints.preserve_edges {
             return None;
         }
         let key = Pair::new(a, b, hints, self.s["normalize"] == true);
@@ -106,7 +106,11 @@ impl Engine {
     }
 
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
-        if self.paused || self.s["crossfade_seconds"].as_u64().unwrap_or_default() == 0 {
+        if self.paused
+            || self.immediate().is_some()
+            || self.s["crossfade_gapless"] == false
+            || self.s["crossfade_seconds"].as_u64().unwrap_or_default() == 0
+        {
             self.endings.1.clear();
             return;
         }
@@ -115,10 +119,8 @@ impl Engine {
             return;
         };
         let normalize = self.s["normalize"] == true;
-        for (from, b) in std::iter::once(current).chain(next).zip(next) {
-            if [from, b]
-                .iter()
-                .any(|e| e.is_request() || e.audio_key() != e.key())
+        for (from, b) in std::iter::once(current).zip(next.iter().take(1)) {
+            if [from, b].iter().any(|e| e.audio_key() != e.key())
                 || b.resume_at != 0.
                 || b.heard != 0.
                 || from.audio_key() == b.audio_key()
@@ -126,7 +128,7 @@ impl Engine {
                 continue;
             }
             let hints = CueHints {
-                intro: b.meta["mix_intro"].as_f64().unwrap_or_default(),
+                intro: self.mix_intro(b),
                 outro: if std::ptr::eq(from, current) {
                     self.current_outro()
                 } else {
@@ -208,6 +210,7 @@ async fn prepare_pair(
         outro: key.outro,
         incoming_seconds: span,
         reference: key.reference,
+        ..Default::default()
     };
     // An in-flight blocking render cannot be aborted. Keep the one-worker
     // permit with it, and publish only to this job's private result cell.

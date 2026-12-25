@@ -176,6 +176,10 @@ pub(super) fn plan(
 fn balance(plan: &mut Plan, outgoing: &[u8], incoming: &[u8]) {
     let first = rms(&outgoing[..outgoing.len() / 2]);
     let last = rms(&incoming[incoming.len() / 2..]);
+    balance_levels(plan, first, last);
+}
+
+pub(super) fn balance_levels(plan: &mut Plan, first: f32, last: f32) {
     if first.min(last) < 18. || plan.frames < RATE / 2 {
         return;
     }

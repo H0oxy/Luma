@@ -31,6 +31,7 @@ pub(super) struct Job {
     processed: usize,
     analyzed: usize,
     estimated_end: Option<Instant>,
+    seconds_per_scan: Option<f64>,
     result_pid: String,
     error: Option<&'static str>,
     task: Option<AbortHandle>,
@@ -63,9 +64,14 @@ impl Job {
 
     fn estimate(&mut self, start: Instant, now: Instant, samples: usize) {
         let left = self.total - self.processed;
-        if left > 0 && samples > 0 {
-            let seconds = (now - start).as_secs_f64() * left as f64 / samples as f64;
-            self.estimated_end = now.checked_add(Duration::from_secs_f64(seconds));
+        if samples > 0 {
+            let rate = (now - start).as_secs_f64() / samples as f64;
+            if samples >= 3 && rate >= 0.05 {
+                self.seconds_per_scan = Some(rate);
+            }
+            if left > 0 {
+                self.estimated_end = now.checked_add(Duration::from_secs_f64(rate * left as f64));
+            }
         }
     }
 
@@ -114,6 +120,47 @@ fn scan_key<'a>(rows: impl IntoIterator<Item = &'a Value>, settings: &Value) -> 
         (duration(row).round() as u32).hash(&mut hash);
     }
     hash.finish()
+}
+
+// Limit the analysis to the first complete tracks in the original order.
+fn analysis_count(rows: &[Value], scope: &str) -> Option<usize> {
+    let count = match scope {
+        "" | "all" => rows.len(),
+        "50" => rows.len().min(50),
+        "100" => rows.len().min(100),
+        "6h" | "8h" => {
+            let budget = if scope == "6h" { 21600. } else { 28800. };
+            let (sum, known) = rows
+                .iter()
+                .map(duration)
+                .filter(|s| *s > 0.)
+                .fold((0., 0usize), |(sum, n), s| (sum + s, n + 1));
+            let average = if known > 0 { sum / known as f64 } else { 240. };
+            let mut used = 0.;
+            rows.iter()
+                .take_while(|row| {
+                    let seconds = duration(row);
+                    used += if seconds > 0. { seconds } else { average };
+                    used <= budget
+                })
+                .count()
+                .max(2)
+                .min(rows.len())
+        }
+        _ => return None,
+    };
+    Some(count)
+}
+
+fn arrange_prefix(
+    rows: &[Value],
+    profiles: &[Profile],
+    count: usize,
+) -> Option<(Vec<Value>, Vec<usize>)> {
+    let (mut mixed, mut order) = arrange(&rows[..count], &profiles[..count])?;
+    mixed.extend_from_slice(&rows[count..]);
+    order.extend(count..rows.len());
+    Some((mixed, order))
 }
 
 fn saved_profiles(db: &Profiles, rows: &[Value]) -> Vec<Profile> {
@@ -205,16 +252,27 @@ impl Engine {
         if !Arc::ptr_eq(current, source) {
             for (row, &i) in tracks.iter_mut().zip(&order) {
                 if current[i] != source[i] {
-                    *row = profiles[i].annotate(current[i].clone());
+                    *row = if self.harmonic.pid == pid
+                        && self.harmonic.state == "running"
+                        && i >= self.harmonic.total
+                    {
+                        current[i].clone()
+                    } else {
+                        profiles[i].annotate(current[i].clone())
+                    };
                 }
             }
         }
         let playing = self.playing_in(pid).to_owned();
         // Sorting available profiles while another list owns the scanner
         // must not mark unvisited rows as scanned across a restart.
-        let pending = !list.smart_mix()
-            && profiles.iter().any(|p| !p.valid())
-            && self.harmonic.completed.get(pid) != Some(&scan_key(current.iter(), &self.s));
+        let partial = self.harmonic.pid == pid
+            && self.harmonic.state == "running"
+            && self.harmonic.total < source.len();
+        let pending = partial
+            || !list.smart_mix()
+                && profiles.iter().any(|p| !p.valid())
+                && self.harmonic.completed.get(pid) != Some(&scan_key(current.iter(), &self.s));
         self.lib.apply_mix(pid, tracks, order, &playing, pending);
         self.wake();
     }
@@ -331,14 +389,64 @@ impl Engine {
     // While another playlist owns the scanner, an already measured list
     // can still be sorted locally. The command awaits its own result so
     // polls, cancellation and progress continue to belong to the scanner.
+    pub fn harmonic_plan(&self, pid: &str, scope: &str) -> Value {
+        let Some(list) = self.lib.get(pid) else {
+            return json!({"error":crate::i18n::text("Плейлист изменился","Playlist changed")});
+        };
+        let Some(count) = analysis_count(&list.tracks, scope) else {
+            return json!({"error":crate::i18n::text("Некорректный лимит анализа","Invalid analysis limit")});
+        };
+        let reference_mix = list
+            .tracks
+            .windows(2)
+            .any(|p| crate::audio::crossfade::Reference::pair(&p[0], &p[1]).is_some());
+        let cached = list.tracks[..count]
+            .iter()
+            .filter(|row| {
+                self.profiles
+                    .get(&url_key(string(row, "url")), duration(row))
+                    .is_some()
+                    || Profile::stored(row).is_some_and(Profile::valid)
+            })
+            .count();
+        let cached = if reference_mix { count } else { cached };
+        let missing = count - cached;
+        let (low, high) = self
+            .harmonic
+            .seconds_per_scan
+            .map_or((2., 12.), |rate| (rate * 0.6, rate * 2.));
+        json!({"total":count,"cached":cached,"new_scans":missing,
+            "eta_low":(missing as f64 * low).ceil() as u64,"eta_high":(missing as f64 * high).ceil() as u64,
+            "estimated_duration":list.tracks[..count].iter().any(|row| duration(row) <= 0.)})
+    }
+
+    #[cfg(test)]
     pub async fn harmonic_enable(inner: &Shared, pid: &str) -> Value {
+        Self::harmonic_enable_scope(inner, pid, "").await
+    }
+
+    pub async fn harmonic_enable_scope(inner: &Shared, pid: &str, scope: &str) -> Value {
         let (source, db) = {
             let mut e = inner.lock();
+            let Some(count) = e
+                .lib
+                .get(pid)
+                .and_then(|list| analysis_count(&list.tracks, scope))
+            else {
+                return json!({"error":"Invalid playlist or analysis limit"});
+            };
+            let full = e
+                .lib
+                .get(pid)
+                .is_some_and(|list| count == list.tracks.len());
             if e.lib.save_error().is_none() && e.enable_reference_mix(pid) > 0 {
                 return json!({"state":"done","pid":pid,"result_pid":pid});
             }
             if e.harmonic.task.is_none() || e.harmonic.pid == pid {
-                return e.harmonic_start(inner.clone(), pid);
+                return e.harmonic_start_limit(inner.clone(), pid, count);
+            }
+            if !full {
+                return json!({"error":crate::i18n::text("Дождитесь окончания другого анализа", "Wait for the other analysis to finish")});
             }
             let Some(list) = e
                 .lib
@@ -365,7 +473,13 @@ impl Engine {
         json!({"state":"done","pid":pid,"result_pid":pid})
     }
 
+    #[cfg(test)]
     fn harmonic_start(&mut self, inner: Shared, pid: &str) -> Value {
+        let count = self.lib.get(pid).map_or(0, |p| p.tracks.len());
+        self.harmonic_start_limit(inner, pid, count)
+    }
+
+    fn harmonic_start_limit(&mut self, inner: Shared, pid: &str, count: usize) -> Value {
         if self.harmonic.task.is_some() {
             return json!({"error":crate::i18n::text(
                 "Уже анализирую плейлист. Дождитесь окончания или отмените анализ.",
@@ -382,6 +496,10 @@ impl Engine {
             return json!({"error":crate::i18n::text("Умный микс уже включён", "Smart mix is already on")});
         }
         let source = list.tracks.clone();
+        let count = count.min(source.len());
+        if count < 2 {
+            return json!({"error":"At least two tracks are required"});
+        }
         let same = self.harmonic.source.ptr_eq(&Arc::downgrade(&source))
             && self.harmonic.measurements.len() == source.len();
         let mut completed = std::mem::take(&mut self.harmonic.completed);
@@ -389,13 +507,16 @@ impl Engine {
             completed.retain(|pid, _| self.lib.get(pid).is_some());
         }
         let key = scan_key(source.iter(), &self.s);
-        let repeat = completed.get(pid) == Some(&key);
+        let repeat = count == source.len() && completed.get(pid) == Some(&key);
+        if count < source.len() {
+            completed.remove(pid);
+        }
         let id = self.harmonic.id + 1;
         let mut job = Job {
             id,
             state: "running",
             pid: pid.into(),
-            total: source.len(),
+            total: count,
             source: Arc::downgrade(&source),
             completed,
             measurements: if repeat {
@@ -406,6 +527,7 @@ impl Engine {
                 Arc::new(vec![Profile::default(); source.len()])
             },
             estimated_end: None,
+            seconds_per_scan: self.harmonic.seconds_per_scan,
             processed: 0,
             analyzed: 0,
             result_pid: String::new(),
@@ -416,7 +538,7 @@ impl Engine {
         if repeat {
             job.processed = job.total;
         } else {
-            for (index, profile) in job.measurements.iter().enumerate() {
+            for (index, profile) in job.measurements.iter().take(count).enumerate() {
                 if profile.valid() {
                     job.processed += 1;
                     job.analyzed += usize::from(profile.useful());
@@ -432,6 +554,7 @@ impl Engine {
             pending,
             repeat,
             key,
+            count,
         ));
         job.task = Some(task.abort_handle());
         self.harmonic = job;
@@ -504,6 +627,7 @@ async fn analyze(
     mut pending: Vec<usize>,
     repeat: bool,
     key: u64,
+    count: usize,
 ) {
     let Some(db) = owner.upgrade().map(|inner| inner.lock().profiles.clone()) else {
         return;
@@ -563,7 +687,7 @@ async fn analyze(
         }
     }
     let started = Instant::now();
-    let cached = tracks.len() - pending.len();
+    let cached = count - pending.len();
     let pool = ranges::Pool::default();
     let mut limit = parallel::Limit::new(*crate::media::ANALYSIS_SLOTS);
     let mut scans = stream::FuturesUnordered::new();
@@ -623,7 +747,9 @@ async fn analyze(
         job.analyzed += usize::from(profile.useful());
         // Account for the actual overlapping first batch, including this row.
         let samples = (job.processed - cached).max(scans.len() + 1);
-        job.estimate(started, Instant::now(), samples);
+        if sample.is_some() {
+            job.estimate(started, Instant::now(), samples);
+        }
     }
     if !repeat {
         db.flush(true).await;
@@ -649,7 +775,7 @@ async fn analyze(
         } else {
             data
         };
-        arrange(&list, &data).map(|result| (result, data))
+        arrange_prefix(&list, &data, count).map(|result| (result, data))
     })
     .await;
     let Some(inner) = owner.upgrade() else {
@@ -677,7 +803,9 @@ async fn analyze(
         let pid = e.harmonic.pid.clone();
         // Only remember the original inputs. Routes and durations may have
         // changed during the scan without invalidating the URL order.
-        e.harmonic.completed.insert(pid.clone(), key);
+        if count == tracks.len() {
+            e.harmonic.completed.insert(pid.clone(), key);
+        }
         if repeat {
             e.harmonic.analyzed = profiles.iter().filter(|p| p.useful()).count();
             e.harmonic.measurements = profiles.clone();
@@ -853,4 +981,30 @@ async fn scan(
     })
     .await
     .ok()
+}
+
+#[test]
+fn analysis_scope_is_bounded_and_tail_is_untouched() {
+    let rows: Vec<_> = (0..500)
+        .map(|n| json!({"url":format!("https://example.test/{n}"),"duration":240}))
+        .collect();
+    assert_eq!(analysis_count(&rows, "50"), Some(50));
+    assert_eq!(analysis_count(&rows, "100"), Some(100));
+    assert_eq!(analysis_count(&rows, "6h"), Some(90));
+    assert_eq!(analysis_count(&rows, "8h"), Some(120));
+    assert_eq!(analysis_count(&rows, "all"), Some(500));
+    assert_eq!(analysis_count(&rows, "99"), None);
+    let mut unknown = rows.clone();
+    unknown[0]["duration"] = json!(0);
+    assert_eq!(analysis_count(&unknown, "6h"), Some(90));
+    // Full source slots remain available for restoring the original order.
+    let mut profiles = vec![Profile::default(); rows.len()];
+    for (i, p) in profiles.iter_mut().take(100).enumerate() {
+        *p = Profile::stored(&json!({"mix_bpm":100 + (i % 20), "mix_intro":0., "mix_outro":0.}))
+            .unwrap();
+    }
+    let (mixed, order) = arrange_prefix(&rows, &profiles, 50).unwrap();
+    assert_eq!(&mixed[50..], &rows[50..]);
+    assert!(order[50..].iter().copied().eq(50..500));
+    assert_eq!(mixed.len(), 500);
 }

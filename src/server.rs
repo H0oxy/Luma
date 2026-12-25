@@ -692,6 +692,7 @@ fn update_settings(e: &mut Engine, apply: impl FnOnce(&mut Value)) -> Json<Value
         e.ducker().configure(&e.s);
         if e.s["crossfade_seconds"] != old["crossfade_seconds"]
             || e.s["switch_fade_ms"] != old["switch_fade_ms"]
+            || e.s["crossfade_gapless"] != old["crossfade_gapless"]
         {
             e.reserve_mix();
         }
@@ -1009,16 +1010,20 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
     if matches!(cmd, "jam_add" | "mix_start") {
         return Ok(jam::add(&server, &d));
     }
-    if matches!(cmd, "harmonic_start" | "harmonic_cancel" | "harmonic_off") {
+    if matches!(
+        cmd,
+        "harmonic_start" | "harmonic_plan" | "harmonic_cancel" | "harmonic_off"
+    ) {
         if d["instance"] != app.inner.lock().instance {
             return Ok(error(restarted()));
         }
         let result = if cmd == "harmonic_start" {
-            Engine::harmonic_enable(&app.inner, text(&d["pid"])).await
+            Engine::harmonic_enable_scope(&app.inner, text(&d["pid"]), text(&d["scope"])).await
         } else {
             let mut e = app.inner.lock();
             match cmd {
                 "harmonic_off" => e.harmonic_off(text(&d["pid"])),
+                "harmonic_plan" => e.harmonic_plan(text(&d["pid"]), text(&d["scope"])),
                 _ => e.harmonic_cancel(d["job"].as_u64().unwrap_or_default()),
             }
         };
@@ -2889,6 +2894,8 @@ mod tests {
         assert!(initial["input_devices"].is_array());
         assert_eq!(initial["crossfade_seconds"], 5);
         assert_eq!(initial["switch_fade_ms"], 5000);
+        assert_eq!(initial["switch_fade_manual"], true);
+        assert_eq!(initial["crossfade_gapless"], true);
         assert_eq!(initial["crossfade_curve"], "auto");
         assert_eq!(initial["crossfade_bass"], true);
         assert_eq!(initial["crossfade_beat"], true);
@@ -2898,6 +2905,8 @@ mod tests {
             json!({"crossfade_seconds":2.5}),
             json!({"switch_fade_ms":-1}),
             json!({"switch_fade_ms":99}),
+            json!({"switch_fade_manual":1}),
+            json!({"crossfade_gapless":"yes"}),
             json!({"switch_fade_ms":5001}),
             json!({"switch_fade_ms":300.5}),
             json!({"crossfade_curve":"unknown"}),
@@ -2923,7 +2932,8 @@ mod tests {
             "ducking":true, "ducking_device":"fixture", "ducking_threshold":-45,
             "ducking_reduction":16, "ducking_monitor":true, "crossfade_seconds":12,"switch_fade_ms":600,
             "ducking_hold_ms":1800, "ducking_release_ms":1300,
-            "crossfade_curve":"rise", "crossfade_bass":false, "crossfade_beat":false
+            "crossfade_curve":"rise", "crossfade_bass":false, "crossfade_beat":false,
+            "crossfade_gapless":false,"switch_fade_manual":false
         });
         assert_eq!(
             json_response(&router, post(prefs.clone())).await["ok"],

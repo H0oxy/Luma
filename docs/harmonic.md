@@ -8,6 +8,18 @@ a playlist or updating track metadata keeps the job. Publication checks
 the URL sequence and applies the permutation to the latest rows so new
 titles and durations survive. Changing the sequence cancels publication.
 
+For playlists longer than 50 tracks choose the first 50, 100, up to 6
+or 8 hours, or the whole playlist. The scope preview reports the number
+of source rows and an upper bound on new scans using local saved measures.
+The initial ETA starts with a rough 2 to 12 seconds per new scan, not playback time.
+After a real scan it uses the observed effective rate (including parallelism);
+it becomes the measured ETA during the job. Unknown track durations use
+the known average or four minutes. At least two tracks are required.
+Only the chosen prefix is analyzed and rearranged; the remaining rows,
+including their original order, are preserved. A partial job never marks
+the full list as scanned. Turn Smart mix off and select a larger scope
+to continue using the same measurement cache.
+
 The playlist file keeps a permutation in `original_order` only while the
 mix is on. Each entry maps one playing slot to its original position.
 Loading verifies its length and rejects duplicates and out-of-range slots.

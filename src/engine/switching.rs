@@ -75,6 +75,8 @@ enum QueueSetup {
     UnknownNext,
     Marked,
     NoOverlap,
+    RequestToPersonal,
+    PersonalToRequest,
 }
 
 async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
@@ -144,13 +146,21 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         e.s["switch_fade_ms"] = json!(seconds.min(5) * 1000);
         e.s["normalize"] = json!(seconds > 1 && !marked);
         e.s["device_stream"] = json!(crate::audio::devices()[0]);
+        e.s["music_sites"] = json!(["127.0.0.1"]);
         let local = |e: &mut Engine, url: String| {
             let duration = if unknown && url == b {
                 0
             } else {
                 length(url != a)
             };
-            let mut item = regression::local(e, Origin::Manual, url);
+            let origin = if (setup == QueueSetup::RequestToPersonal && url == a)
+                || (setup == QueueSetup::PersonalToRequest && url == b)
+            {
+                Origin::Test
+            } else {
+                Origin::Manual
+            };
+            let mut item = regression::local(e, origin, url);
             item.meta["duration"] = json!(duration);
             let ready = Arc::get_mut(&mut item.ready).unwrap().get_mut().unwrap();
             Arc::get_mut(ready.as_mut().unwrap()).unwrap().meta["duration"] = json!(duration);
@@ -723,6 +733,7 @@ async fn burst_handoffs() {
                 e.s["volume_self"] = json!(0.);
                 e.s["volume_stream"] = json!(0.);
                 e.s["normalize"] = json!(false);
+                e.s["switch_fade_manual"] = json!(false);
                 let song = regression::local(&mut e, Origin::Replay, urls[0].clone());
                 e.select_entry(song, 0.);
                 for url in &urls[1..] {
@@ -1396,4 +1407,68 @@ async fn temporary_outage_does_not_consume_a_pending_priority_order() {
     assert_eq!(e.current.as_ref().unwrap().id, id);
     assert!(replies.try_recv().is_err() && e.log.is_empty());
     assert_eq!(e.notices.len(), 1);
+}
+
+#[tokio::test]
+#[ignore = "Two synthetic loopback WAV streams, FFmpeg and muted Windows audio"]
+async fn manual_fade_default_uses_buffered_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let a = format!("{base}/a.wav");
+    let b = format!("{base}/b.wav");
+    let routes = Router::new().route(
+        "/{name}",
+        get(
+            |axum::extract::Path(name): axum::extract::Path<String>,
+             headers: axum::http::HeaderMap| async move {
+                let mut bytes = wav(44100 * 9);
+                let hz = if name == "a.wav" { 440. } else { 880. };
+                for (i, frame) in bytes[44..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    let v = (9000. * (std::f64::consts::TAU * hz * i as f64 / 44100.).sin()) as i16;
+                    frame[..2].copy_from_slice(&v.to_le_bytes());
+                }
+                wav_response(headers, &bytes)
+            },
+        ),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    {
+        let mut e = app.inner.lock();
+        assert_eq!(e.s["switch_fade_manual"], true);
+        e.s["volume_self"] = json!(0.);
+        e.s["volume_stream"] = json!(0.);
+        e.s["normalize"] = json!(false);
+        e.s["crossfade_seconds"] = json!(0);
+        e.s["switch_fade_ms"] = json!(1000);
+        let old = regression::local(&mut e, Origin::Manual, a.clone());
+        let next = regression::local(&mut e, Origin::Manual, b.clone());
+        e.select_entry(old, 0.);
+        e.orders.push_back(next);
+    }
+    let worker = tokio::spawn(run(app.inner.clone()));
+    let before = live(&app.inner, &a).await;
+    sleep(Duration::from_millis(250)).await;
+    {
+        let mut e = app.inner.lock();
+        assert_eq!(e.command(&json!({"cmd":"skip"})), Some(json!({})));
+    }
+    let after = live(&app.inner, &b).await;
+    assert!(after.crossfade_active() || after.has_attack());
+    assert!(before.played() < 9.);
+    worker.abort();
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "Synthetic loopback WAV streams and muted Windows outputs"]
+async fn smart_fade_from_personal_into_viewer_request() {
+    check_overlap(3, true, QueueSetup::PersonalToRequest).await;
+}
+
+#[tokio::test]
+#[ignore = "Synthetic loopback WAV streams and muted Windows outputs"]
+async fn smart_fade_from_viewer_request_into_personal() {
+    check_overlap(3, true, QueueSetup::RequestToPersonal).await;
 }
