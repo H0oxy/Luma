@@ -2899,6 +2899,7 @@ mod tests {
         assert_eq!(initial["crossfade_seconds"], 5);
         assert_eq!(initial["switch_fade_ms"], 5000);
         assert_eq!(initial["switch_fade_manual"], true);
+        assert_eq!(initial["switch_fade_manual_ms"], 1500);
         assert_eq!(initial["crossfade_gapless"], true);
         assert_eq!(initial["crossfade_curve"], "auto");
         assert_eq!(initial["crossfade_bass"], true);
@@ -2910,6 +2911,8 @@ mod tests {
             json!({"switch_fade_ms":-1}),
             json!({"switch_fade_ms":99}),
             json!({"switch_fade_manual":1}),
+            json!({"switch_fade_manual_ms":3001}),
+            json!({"switch_fade_manual_ms":0}),
             json!({"crossfade_gapless":"yes"}),
             json!({"switch_fade_ms":5001}),
             json!({"switch_fade_ms":300.5}),
@@ -2937,7 +2940,7 @@ mod tests {
             "ducking_reduction":16, "ducking_monitor":true, "crossfade_seconds":12,"switch_fade_ms":600,
             "ducking_hold_ms":1800, "ducking_release_ms":1300,
             "crossfade_curve":"rise", "crossfade_bass":false, "crossfade_beat":false,
-            "crossfade_gapless":false,"switch_fade_manual":false
+            "crossfade_gapless":false,"switch_fade_manual":false,"switch_fade_manual_ms":1800
         });
         assert_eq!(
             json_response(&router, post(prefs.clone())).await["ok"],

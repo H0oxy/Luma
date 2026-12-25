@@ -236,9 +236,14 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
     sleep(Duration::from_millis(330)).await;
     let overlap = {
         let e = app.inner.lock();
-        assert_eq!(e.snapshot()["transition_rev"], 1);
+        let snapshot = e.snapshot();
+        assert_eq!(snapshot["transition_rev"], 1);
         assert_eq!(e.transition_preview()["rev"], 1);
-        e.last_mix["seconds"].as_f64().expect("expected overlap")
+        let overlap = e.last_mix["seconds"].as_f64().expect("expected overlap");
+        assert_eq!(snapshot["now"]["transition"]["blending"], true);
+        let range = &snapshot["now"]["transition"]["entry"];
+        assert!((range[1].as_f64().unwrap() - e.position - overlap).abs() < 0.01);
+        overlap
     };
     let interval = after
         .callback_times(false)
@@ -1441,7 +1446,8 @@ async fn manual_fade_default_uses_buffered_audio() {
         e.s["volume_stream"] = json!(0.);
         e.s["normalize"] = json!(false);
         e.s["crossfade_seconds"] = json!(0);
-        e.s["switch_fade_ms"] = json!(1000);
+        e.s["switch_fade_ms"] = json!(5000);
+        e.s["switch_fade_manual_ms"] = json!(1000);
         let old = regression::local(&mut e, Origin::Manual, a.clone());
         let next = regression::local(&mut e, Origin::Manual, b.clone());
         e.select_entry(old, 0.);
@@ -1456,6 +1462,7 @@ async fn manual_fade_default_uses_buffered_audio() {
     }
     let after = live(&app.inner, &b).await;
     assert!(after.crossfade_active() || after.has_attack());
+    assert!(after.entry_fade_seconds() > 0. && after.entry_fade_seconds() <= 1.);
     assert!(before.played() < 9.);
     worker.abort();
     server.abort();

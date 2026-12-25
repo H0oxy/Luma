@@ -149,8 +149,9 @@ pub fn try_settings(dir: &Path) -> Result<Value> {
     Ok(settings)
 }
 
-pub const MIX_KEYS: [&str; 14] = [
+pub const MIX_KEYS: [&str; 15] = [
     "switch_fade_ms",
+    "switch_fade_manual_ms",
     "crossfade_seconds",
     "crossfade_gapless",
     "switch_fade_manual",
@@ -170,6 +171,7 @@ pub fn valid_mix_option(key: &str, value: &Value) -> bool {
     let within = |low, high| value.as_i64().is_some_and(|n| (low..=high).contains(&n));
     match key {
         "switch_fade_ms" => within(100, 5000) || value == 0,
+        "switch_fade_manual_ms" => within(100, 3000),
         "crossfade_seconds" => within(0, i64::from(crate::audio::crossfade::MAX_SECONDS)),
         "crossfade_curve" => matches!(value.as_str(), Some("auto" | "fade" | "rise" | "linear")),
         "crossfade_bass" | "crossfade_beat" | "crossfade_gapless" | "switch_fade_manual"
@@ -203,6 +205,7 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
         "cover_transition": true, "music_glow": false, "prefetch_count": 5,
         "blacklist": [], "blacklist_titles": {}, "rewards": []
     });
+    s["switch_fade_manual_ms"] = json!(1500);
     // Only a genuinely new installation can start with empty settings.
     // Otherwise shutdown or a delayed slider write would replace the original.
     match fs::read(&path) {

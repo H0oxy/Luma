@@ -126,10 +126,11 @@ fn scan_key<'a>(rows: impl IntoIterator<Item = &'a Value>, settings: &Value) -> 
 fn analysis_count(rows: &[Value], scope: &str) -> Option<usize> {
     let count = match scope {
         "" | "all" => rows.len(),
-        "50" => rows.len().min(50),
-        "100" => rows.len().min(100),
-        "6h" | "8h" => {
-            let budget = if scope == "6h" { 21600. } else { 28800. };
+        hours if hours.ends_with("h") => {
+            let budget = hours.strip_suffix("h")?.parse::<f64>().ok()? * 3600.;
+            if !budget.is_finite() || budget <= 0. {
+                return None;
+            }
             let (sum, known) = rows
                 .iter()
                 .map(duration)
@@ -145,7 +146,13 @@ fn analysis_count(rows: &[Value], scope: &str) -> Option<usize> {
                 })
                 .count()
         }
-        _ => return None,
+        tracks => {
+            let count = tracks.parse::<usize>().ok()?;
+            if count == 0 {
+                return None;
+            }
+            rows.len().min(count)
+        }
     };
     Some(count)
 }
@@ -1014,7 +1021,12 @@ fn analysis_scope_is_bounded_and_tail_is_untouched() {
     assert_eq!(analysis_count(&rows, "6h"), Some(90));
     assert_eq!(analysis_count(&rows, "8h"), Some(120));
     assert_eq!(analysis_count(&rows, "all"), Some(500));
-    assert_eq!(analysis_count(&rows, "99"), None);
+    assert_eq!(analysis_count(&rows, "99"), Some(99));
+    assert_eq!(analysis_count(&rows, "1.5h"), Some(22));
+    assert_eq!(analysis_count(&rows, "950"), Some(500));
+    for invalid in ["0", "-2", "0h", "NaNh", "infh", "-1h", "2.5"] {
+        assert_eq!(analysis_count(&rows, invalid), None, "{invalid}");
+    }
     let long = vec![
         json!({"duration":14400}),
         json!({"duration":14400}),

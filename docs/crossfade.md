@@ -7,7 +7,9 @@ and smart crossfades. `switch_fade_ms` accepts 100–5000 ms, defaults to
 5000 ms and uses zero for off. The switch_fade_manual setting defaults to true:
 manual Next, chat skip and explicit selection can overlap already buffered
 audio as soon as the chosen decoder is ready. Turning it off restores
-the direct switch. If ordinary fading is off, manual changes use a one-second fallback.
+the direct switch. The separate switch_fade_manual_ms setting accepts
+100–3000 ms, defaults to 1500 ms, and is independent of ordinary or smart
+automatic fading. The actual overlap remains bounded by available decoded audio.
 Seeking and blocking retain their existing behavior.
 During an existing overlap, the new handoff uses only up to 150 ms of
 the existing mixed signal instead of stacking another mixer.
@@ -47,7 +49,21 @@ and the playlist shortcut, zero in `crossfade_seconds` disables the
 feature and any valid positive value enables automatic planning.
 Saved `crossfade_curve`, `crossfade_bass` and `crossfade_beat` values
 do not override the decision for a pair of tracks. The ordinary
-duration slider affects ordinary and manual/priority fallback transitions. Smart crossfade
+duration slider controls the simple automatic transition and fallback
+release/attack, not the Smart blend or the manual duration. A prepared
+overlap clears an unstarted fallback release; after a release is audible,
+the natural blend is rejected instead of layering both curves. A fallback
+release cannot start during another blend or its recovery.
+
+The main progress bar shades the actual incoming transition violet and
+the planned outgoing source range peach, including any skipped source edges.
+The dimmer part of a zone and its separate negative time label represent
+the skipped edge, not the overlap. It shows a live transition status
+while a blend or edge ramp is audible. The outgoing plan is cleared if
+its standby is cancelled; the incoming range survives pause but not a seek.
+The compact player keeps the zones on its existing scrubber.
+
+Smart crossfade
 applies to natural changes across personal, Jam, playlist, Twitch points,
 donation and other request queues in either direction. A resumed track
 uses its original resume position without trimming the incoming cue.

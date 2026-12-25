@@ -444,3 +444,71 @@ fn stream_overlap_requires_verified_permission_and_a_live_route() {
             .is_none()
     );
 }
+
+#[test]
+fn automatic_release_never_stacks_with_a_prepared_crossfade() {
+    let old = Playback::new();
+    let next = Playback::new();
+    old.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 5));
+    old.soften_end(5000);
+    assert!(old.has_release());
+    let mut plan = Plan::plain(5 * RATE).unwrap();
+    // Transfer while the fallback is merely armed, not audible.
+    plan.transfer(
+        &mut old.buffers.lock(),
+        &mut next.buffers.lock(),
+        8000i16.to_le_bytes().repeat(RATE * 2 * 5).into(),
+    )
+    .unwrap();
+    assert!(!old.has_release());
+    assert_eq!(next.entry_fade_seconds(), 5.);
+    next.soften_end(5000);
+    assert!(!next.has_release());
+    assert!(next.transition_status().1);
+
+    let late = Playback::new();
+    late.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 5));
+    late.soften_end(5000);
+    late.buffers.lock().render(&mut vec![0; RATE * 2 * 4]);
+    assert!(
+        Plan::plain(RATE)
+            .unwrap()
+            .transfer(
+                &mut late.buffers.lock(),
+                &mut Buffers::default(),
+                8000i16.to_le_bytes().repeat(RATE * 2).into()
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn planned_exit_marker_is_cleared_when_wait_is_cancelled() {
+    let playback = Playback::new();
+    playback
+        .buffers
+        .lock()
+        .pcm
+        .extend(vec![0; 10 * RATE * FRAME]);
+    let worker = tokio::spawn({
+        let playback = playback.clone();
+        async move { playback.wait_fade((2 * RATE, RATE / 2)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while playback.transition_status().0.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(playback.transition_status().0, Some((8., 10., 0.5)));
+    worker.abort();
+    let _ = worker.await;
+    assert!(playback.transition_status().0.is_none());
+}

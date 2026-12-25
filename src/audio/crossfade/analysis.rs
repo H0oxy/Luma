@@ -930,6 +930,10 @@ impl Plan {
         self.source_frames() + self.trailing
     }
 
+    pub(crate) fn exit_window(&self) -> (usize, usize) {
+        (self.target(), self.trailing)
+    }
+
     pub(crate) fn offset(&self) -> f64 {
         self.leading as f64 / RATE as f64
     }

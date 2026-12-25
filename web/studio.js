@@ -3,7 +3,7 @@
 const Studio = (() => {
   // Positive values enable Smart crossfade in existing profiles.
   const SMART_ON = 5;
-  const DEFAULT_SWITCH_MS = 5000;
+  const DEFAULT_SWITCH_MS = 5000, DEFAULT_MANUAL_MS = 1500;
   const L = (ru,en) => PanelI18n.lang==="en" ? en : ru;
   const label = name => ({social:tr("Чат и рулетка"),viewers:tr("Блокировки зрителей"),fade:tr("Переходы между треками"),duck:tr("Приглушение при речи")})[name];
   const api = (cmd,extra={}) => post("/api/cmd",{cmd,instance:S?.instance,...extra});
@@ -141,10 +141,12 @@ const Studio = (() => {
       change("crossfade_seconds",v?SMART_ON:0,el);fadeTools(host);
     });
     host.replaceChildren(
-      section(simple,ms?slider(L("Длительность","Duration"),"switch_fade_ms",100,5000,DEFAULT_SWITCH_MS,L(" с"," s"),null,100):null),
+      section(simple,smart?hint(L("При умном кроссфейде это резерв: два перехода не накладываются.","With Smart crossfade this is a fallback; the two transitions never stack.")):null,
+        ms?slider(L("Длительность","Duration"),"switch_fade_ms",100,5000,DEFAULT_SWITCH_MS,L(" с"," s"),null,100):null),
       section(
         box(prefs.switch_fade_manual!==false,L("Плавно при ручной смене трека","Smooth manual track changes"),
-          (v,el)=>change("switch_fade_manual",v,el)),
+          (v,el)=>{change("switch_fade_manual",v,el);fadeTools(host);}),
+        prefs.switch_fade_manual!==false?slider(L("Длительность ручного перехода","Manual transition duration"),"switch_fade_manual_ms",100,3000,DEFAULT_MANUAL_MS,L(" с"," s"),null,100):null,
         box(prefs.crossfade_gapless!==false,L("Без пауз — обрезать тихие края","Gapless — trim quiet track edges"),
           (v,el)=>change("crossfade_gapless",v,el))),
       section(toggle,hint(smart
@@ -539,28 +541,59 @@ const Studio = (() => {
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0;
-    let scope="100",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null;
+    let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer;
     const limited=!on&&p.tracks.length>50;
     const scopeHelp=hint("");
+    const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
+      maxlength:15,"aria-label":L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks")});
+    const drafts={tracks:String(Math.min(100,p.tracks.length)),hours:"6"};
+    scopeNumber.value=drafts.tracks;
     const scopeSelect=pick([
-      ["50",L("50 треков","50 tracks")],["100",L("100 треков","100 tracks")],
-      ["6h",L("До 6 часов музыки","Up to 6 hours of music")],
-      ["8h",L("До 8 часов музыки","Up to 8 hours of music")],
-      ["all",L("Без ограничений","Unlimited")]
-    ],scope,value=>{scope=value;previewScope();});
+      ["tracks",L("\u0427\u0438\u0441\u043b\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Track count")],
+      ["hours",L("\u0427\u0430\u0441\u044b \u043c\u0443\u0437\u044b\u043a\u0438","Listening hours")],
+      ["all",L("\u0411\u0435\u0437 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439","Unlimited")]
+    ],scope==="all"?"all":"tracks",value=>{
+      if(value!=="all")scopeNumber.value=drafts[value];
+      scopeNumber.setAttribute("inputmode",value==="hours"?"decimal":"numeric");
+      scopeNumber.setAttribute("aria-label",value==="hours"?L("\u0427\u0430\u0441\u044b \u043c\u0443\u0437\u044b\u043a\u0438","Listening hours"):L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks"));
+      scopeNumber.classList.toggle("hidden",value==="all");
+      previewScope();
+    });
+    scopeNumber.classList.toggle("hidden",scopeSelect.value==="all");
+    scopeNumber.oninput=()=>{
+      drafts[scopeSelect.value]=scopeNumber.value;
+      ++planSeq;scopePending=true;scopeValid=false;scopeTotal=null;toggle.disabled=true;
+      clearTimeout(planTimer);
+      planTimer=setTimeout(previewScope,250);
+    };
+    scopeNumber.onchange=()=>{drafts[scopeSelect.value]=scopeNumber.value;clearTimeout(planTimer);previewScope();};
     const scopeField=h("div",{class:"tool-group mix-scope"},
-      field(L("Объём анализа","Analysis scope"),scopeSelect),scopeHelp);
+      field(L("\u041e\u0431\u044a\u0451\u043c \u0430\u043d\u0430\u043b\u0438\u0437\u0430","Analysis scope"),h("div",{class:"mix-scope-inputs"},scopeSelect,scopeNumber)),scopeHelp);
     async function previewScope(){
       if(!limited||!ready())return;
+      clearTimeout(planTimer);
       const seq=++planSeq;
-      scopePending=true;scopeTotal=null;toggle.disabled=true;
+      const mode=scopeSelect.value,raw=scopeNumber.value.trim().replace(",",".");
+      const value=Number(raw);
+      scope=mode==="all"?"all":mode==="hours"?raw+"h":raw;
+      scopeTotal=null;
+      scopeValid=mode==="all" || (mode==="hours"?/^\d+(?:\.\d+)?$/.test(raw)&&Number.isFinite(value)&&value>0:
+        /^\d+$/.test(raw)&&Number.isSafeInteger(value)&&value>=2);
+      scopeNumber.setAttribute("aria-invalid",String(!scopeValid));
+      toggle.disabled=true;
+      if(!scopeValid){
+        scopePending=false;
+        scopeHelp.textContent=mode==="hours"?L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u0447\u0438\u0441\u043b\u043e \u0447\u0430\u0441\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0443\u043b\u044f.","Enter a positive number of hours."):L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043c\u0438\u043d\u0438\u043c\u0443\u043c 2 \u0442\u0440\u0435\u043a\u0430.","Enter at least 2 tracks.");
+        return;
+      }
+      scopePending=true;
       scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
       const res=await api("harmonic_plan",{instance,pid,scope}).catch(()=>null);
       if(!ready()||seq!==planSeq)return;
       scopePending=false;
-      scopeValid=res?.ok!==false;
+      scopeValid=!!res?.ok&&Number.isFinite(res.total);
       toggle.disabled=!scopeValid;
-      if(!res?.ok||!Number.isFinite(res.total)){
+      if(!scopeValid){
         scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
         return;
       }
@@ -577,6 +610,7 @@ const Studio = (() => {
         if(!ready()||toggle.disabled)return;
         toggle.disabled=true;
         scopeSelect.disabled=true;
+        scopeNumber.disabled=true;
         status.textContent=on?L("Возвращаем исходный порядок…","Restoring original order…"):L("Готовим микс…","Preparing mix…");
         return run(on?"harmonic_off":"harmonic_start");
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
@@ -588,6 +622,7 @@ const Studio = (() => {
       }
       toggle.disabled=scopePending||limited&&!scopeValid;
       scopeSelect.disabled=false;
+      scopeNumber.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
       status.textContent=message||(on

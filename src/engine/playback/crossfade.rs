@@ -584,6 +584,10 @@ pub(super) async fn drain(
                             e.current.as_mut().unwrap().ready = item.ready.clone();
                             e.playback = incoming;
                             e.position = start.seek;
+                            e.mark_entry_mix(
+                                start.seek,
+                                plan.offset() > 0. && item.resume_at == 0.,
+                            );
                             start.continuation = Some((out, written));
                             e.prepared = Some(start);
                             return Ok(true);

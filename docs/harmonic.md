@@ -8,8 +8,9 @@ a playlist or updating track metadata keeps the job. Publication checks
 the URL sequence and applies the permutation to the latest rows so new
 titles and durations survive. Changing the sequence cancels publication.
 
-For playlists longer than 50 tracks choose the first 50, 100, up to 6
-or 8 hours, or the whole playlist. The scope preview reports the number
+For playlists longer than 50 tracks enter any positive track count
+(at least two), a listening-time limit in hours (fractional hours are
+supported), or choose the whole playlist. The scope preview reports the number
 of source rows and an upper bound on new scans using local saved measures.
 The initial ETA starts with a rough 2 to 12 seconds per new scan, not playback time.
 After a real scan it uses the observed effective rate (including parallelism);

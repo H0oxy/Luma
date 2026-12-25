@@ -847,8 +847,9 @@ body:has(#mini.show) .page{padding-bottom:36px}
           <button class="coverInfo onlyDock" id="np-origin"></button>
         </div>
         <div class="scrub" id="scrub">
+          <div class="transition-labels hidden" id="np-transition"><span id="np-entry-label"></span><span id="np-exit-label"></span></div>
           <div class="seek off" id="np-seek" role="slider" tabindex="0" aria-label="Перемотка"
-           title="Перемотать: щелчок или перетаскивание, ← → по 5 с"><div class="bar" id="np-bar"><i id="np-fill"></i></div><span class="knob" id="np-knob"></span></div>
+           title="Перемотать: щелчок или перетаскивание, ← → по 5 с"><div class="bar" id="np-bar"><i id="np-fill"></i><span class="transition-zone entry hidden" id="np-entry-zone"></span><span class="transition-zone exit hidden" id="np-exit-zone"></span></div><span class="knob" id="np-knob"></span></div>
 
           <div class="between counter"><span id="np-el">0:00</span><span id="np-dur"></span></div>
         </div>
@@ -2026,7 +2027,9 @@ function playbackStatus(s, changed) {
     }
     return;
   }
-  text("state",s.paused ? tr("На паузе") : n?.reconnecting ? tr("Нет связи") : n ? tr("Сейчас играет") : tr("Нет музыки"));
+  text("state",s.paused ? tr("На паузе") : n?.reconnecting ? tr("Нет связи") :
+    n?.transition?.blending && n.playing ? (PanelI18n.lang==="en"?"Crossfading":"Переход между треками") :
+    n ? tr("Сейчас играет") : tr("Нет музыки"));
   $("np-bar").classList.toggle("loading", !!n?.reconnecting);
 }
 function renderCover(s, changed) {
@@ -2078,6 +2081,38 @@ function renderCover(s, changed) {
     }
   }
 }
+let zoneKey="";
+function transitionZones(n) {
+  const duration=n?.duration||0,transition=n?.transition;
+  const key=JSON.stringify([PanelI18n.lang,duration,transition?.entry,transition?.exit]);
+  if(key===zoneKey)return;
+  zoneKey=key;
+  const labels=$("np-transition");
+  const seconds=v=>v.toLocaleString(PanelI18n.lang,{maximumFractionDigits:1,minimumFractionDigits:1})+
+    (PanelI18n.lang==="en"?" s":" с");
+  let shown=false;
+  for(const name of ["entry","exit"]){
+    const range=transition?.[name],zone=$("np-"+name+"-zone"),label=$("np-"+name+"-label");
+    const start=Math.max(0,range?.[0]??0),end=Math.min(duration,range?.[1]??0);
+    const valid=duration>0&&Number.isFinite(start)&&Number.isFinite(end)&&end>start;
+    zone.classList.toggle("hidden",!valid);
+    const cut=valid?Math.max(0,Math.min(end-start,Number(range?.[2])||0)):0;
+    const blend=end-start-cut;
+    const title=name==="entry"?
+      (PanelI18n.lang==="en"?"In ":"\u0412\u0445\u043e\u0434 "):
+      (PanelI18n.lang==="en"?"Out ":"\u0412\u044b\u0445\u043e\u0434 ");
+    label.textContent=valid?title+
+      [blend>=.05?(name==="exit"?"\u2248":"")+seconds(blend):"",cut>=.05?"\u2212"+seconds(cut):""].filter(Boolean).join(" \u00b7 "):"";
+    if(!valid)continue;
+    shown=true;
+    zone.style.left=start/duration*100+"%";
+    zone.style.width=(end-start)/duration*100+"%";
+    zone.style.setProperty("--cut",cut/(end-start)*100+"%");
+  }
+  labels.classList.toggle("hidden",!shown);
+  const seekHint=tr("Перемотать: щелчок или перетаскивание, ← → по 5 с");
+  $("np-seek").title=[seekHint,$("np-entry-label").textContent,$("np-exit-label").textContent].filter(Boolean).join(" · ");
+}
 function renderNow(s) {
   const n = s.now, title = n?.title || (n ? tr("Без названия") : tr("Тишина"));
   const changed = lastTrack !== n?.eid;
@@ -2100,6 +2135,7 @@ function renderNow(s) {
   $("mini-key").title = Studio.keyName(n?.mix_key);
   text("widget-title",n ? title : "Luma");
   playbackStatus(s,changed);
+  transitionZones(n);
   $("mini").classList.toggle("show",tab !== "now" && !!n);
   const fromList = n?.kind === "playlist";
   const info = n?.kind === "donation" ? tr("Донат · ") + n.user : n?.kind === "test" ? tr("Тестовый заказ") : n?.kind === "manual" ? tr("Добавлено вручную") : n?.kind === "replay" ? tr("Повтор")

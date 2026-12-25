@@ -3525,20 +3525,68 @@ test("large playlist estimates the chosen scope before starting",async()=>{
   const wait=()=>new Promise(resolve=>setImmediate(resolve));
   await run("openPlaylist('x')");await wait();
   const controls=get("mix-order").firstChild;
-  const scope=controls.lastChild.firstChild.lastChild;
+  const fields=controls.lastChild.firstChild.lastChild;
+  const mode=fields.firstChild,scope=fields.lastChild;
+  assert.equal(mode.value,"tracks");
   assert.equal(scope.value,"100");
   assert.equal(posts.at(-1).cmd,"harmonic_plan");
   assert.match(controls.lastChild.lastChild.textContent,/100 \/ 500/);
+  data["/api/cmd"]={ok:true,total:73,cached:40,new_scans:33,eta_low:66,eta_high:396};
+  scope.value="73";scope.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"73");
+  assert.match(controls.lastChild.lastChild.textContent,/73 \/ 500/);
+  scope.value="";scope.oninput();assert.equal(controls.firstChild.disabled,true);
+  scope.onchange();
+  assert.equal(controls.firstChild.disabled,true);
   data["/api/cmd"]={ok:false,error:"Fewer than two tracks fit this limit."};
-  scope.value="6h";scope.onchange();await wait();
+  mode.value="hours";mode.onchange();await wait();
   assert.equal(controls.firstChild.disabled,true);
   assert.match(controls.lastChild.lastChild.textContent,/Fewer than two/);
-  data["/api/cmd"]={ok:true,total:120,cached:40,new_scans:80,eta_low:160,eta_high:960};
-  scope.value="8h";scope.onchange();await wait();
-  assert.equal(posts.at(-1).scope,"8h");
-  assert.match(controls.lastChild.lastChild.textContent,/120 \/ 500/);
+  data["/api/cmd"]={ok:true,total:112,cached:40,new_scans:72,eta_low:144,eta_high:864};
+  scope.value="7,5";scope.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"7.5h");
+  assert.match(controls.lastChild.lastChild.textContent,/112 \/ 500/);
   assert.equal(controls.firstChild.disabled,false);
-  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:120,processed:0};
+  data["/api/cmd"]={ok:true,total:500,cached:40,new_scans:460,eta_low:920,eta_high:5520};
+  mode.value="all";mode.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"all");
+  assert.ok(scope.classList.contains("hidden"));
+  assert.match(controls.lastChild.lastChild.textContent,/500 \/ 500/);
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:500,processed:0};
   await controls.firstChild.onclick();
-  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"8h",expected_total:120});
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"all",expected_total:500});
+});
+
+
+test("player shows actual transition zones and clears stale markers",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:100,elapsed:1,playing:true,
+    transition:{entry:[0,1.5,0],exit:[91.7,100,2.1],blending:true}}};
+  const {get,tick}=await page("panel",{"/api/state":state});
+  assert.equal(parseFloat(get("np-entry-zone").style.width),1.5);
+  assert.ok(Math.abs(parseFloat(get("np-exit-zone").style.left)-91.7)<1e-8);
+  assert.match(get("np-entry-label").textContent,/1,5/);
+  assert.match(get("np-exit-label").textContent,/6,2/);
+  assert.match(get("np-exit-label").textContent,/\u22122,1/);
+  assert.ok(Math.abs(parseFloat(get("np-exit-zone").style.getPropertyValue("--cut"))-2.1/8.3*100)<1e-8);
+  assert.ok(!get("np-transition").classList.contains("hidden"));
+  state.now={eid:2,duration:100,elapsed:0,playing:true};
+  await tick();
+  assert.ok(get("np-entry-zone").classList.contains("hidden"));
+  assert.ok(get("np-exit-zone").classList.contains("hidden"));
+  assert.ok(get("np-transition").classList.contains("hidden"));
+});
+
+test("manual transition slider is separate from the automatic duration",async()=>{
+  const {host,get}=await transitionPanel(null);
+  const automatic=host.firstChild.lastChild.lastChild;
+  const manual=host.children[1].children[1].lastChild;
+  assert.equal(Number(automatic.value),5000);
+  assert.equal(Number(manual.value),1500);
+  assert.equal(Number(manual.max),3000);
+  manual.value=2300;manual.oninput();
+  assert.equal(Number(automatic.value),5000);
+  assert.equal(get("fade-badge").textContent,"5 \u0441");
+  const checkbox=host.children[1].firstChild.firstChild;
+  checkbox.checked=false;checkbox.onchange();
+  assert.equal(host.children[1].children.length,2);
 });

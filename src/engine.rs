@@ -297,6 +297,8 @@ pub struct Engine {
     session: u64,
     track_epoch: u64,
     auto_attack_ms: u64,
+    // Absolute source range of the actual incoming transition (including a trimmed intro).
+    entry_mix: Option<(f64, f64, f64)>,
     // Only the exact personal track promoted at a natural EOF may use
     // a verified intro when its overlap was not ready in time.
     natural_intro_for: Option<u64>,
@@ -357,6 +359,7 @@ impl Engine {
             session: 0,
             track_epoch: 0,
             auto_attack_ms: 0,
+            entry_mix: None,
             natural_intro_for: None,
             changed: Arc::new(Notify::new()),
             interrupted: Arc::new(Notify::new()),
@@ -448,6 +451,7 @@ impl Engine {
     fn interrupt(&mut self, pos: f64) {
         self.youtube_prompt = None;
         self.auto_attack_ms = 0;
+        self.entry_mix = None;
         self.natural_intro_for = None;
         self.close_airtime_segment();
         if let Some(item) = &mut self.current {
@@ -763,6 +767,21 @@ impl Engine {
         self.s["switch_fade_ms"].as_u64().unwrap_or(5000).min(5000)
     }
 
+    fn manual_fade_ms(&self) -> u64 {
+        self.s["switch_fade_manual_ms"]
+            .as_u64()
+            .unwrap_or(1500)
+            .clamp(100, 3000)
+    }
+
+    fn mark_entry_mix(&mut self, seek: f64, trimmed: bool) {
+        let seconds = self.playback.entry_fade_seconds();
+        if trimmed || seconds > 0. {
+            let cut = if trimmed { seek } else { 0. };
+            self.entry_mix = Some((seek - cut, seek + seconds, cut));
+        }
+    }
+
     fn manual_full(&self) -> bool {
         // Rehearsals still share the dock's admission limit, separate from Twitch.
         // A pending history play is the only manual selection outside the queue.
@@ -867,6 +886,7 @@ impl Engine {
                 attack.min(self.switch_fade_ms()),
                 (item.duration() - self.position).max(0.),
             );
+            self.mark_entry_mix(self.position, false);
         }
     }
 
@@ -1160,7 +1180,15 @@ impl Engine {
             && let Some(s) = self.selection.take()
             && self.valid_choice(&s)
         {
+            let fade = s.mode != Mode::Restart && self.s["switch_fade_manual"] != false;
             self.activate(s, true);
+            if fade && let Some(item) = &self.current {
+                self.playback.soften_start(
+                    self.manual_fade_ms(),
+                    (item.duration() - self.position).max(0.),
+                );
+                self.mark_entry_mix(self.position, false);
+            }
             return;
         }
         self.keep_priority();
@@ -1445,7 +1473,9 @@ impl Engine {
                 self.fails = 0;
                 let (played, fade) = self.playback.park();
                 let auto = self.auto_mix.take();
+                let entry_mix = self.entry_mix;
                 self.interrupt(self.position + played);
+                self.entry_mix = entry_mix;
                 self.auto_mix = auto;
                 self.playback.resume_fade(fade);
             }
@@ -1718,6 +1748,14 @@ impl Engine {
             if !live && !self.paused {
                 view["cached"] = json!(self.cache.file(&e.audio_key()).is_some());
             }
+            let (exit, blending) = self.playback.transition_status();
+            view["transition"] = json!({
+                "entry": self.entry_mix,
+                "exit": if self.target().is_none() && !self.paused {
+                    exit.map(|(a,b,cut)| (self.position+a,self.position+b,cut))
+                } else { None },
+                "blending":blending,
+            });
             view["url"] = json!(e.url());
             view["site"] = json!(track.map(|t| t.site.as_str()).unwrap_or_default());
             let liked = match self.like_cache.get() {

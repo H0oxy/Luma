@@ -10,6 +10,14 @@ pub(in crate::audio) struct Edges {
 }
 
 impl Edges {
+    pub(super) fn release_started(self, frames: u64) -> bool {
+        self.release > self.end.saturating_sub(frames + self.offset)
+    }
+
+    pub(super) fn clear_release(&mut self) {
+        self.release = 0;
+    }
+
     pub(super) fn advanced(mut self, frames: u64) -> Self {
         self.offset += frames;
         self
@@ -108,6 +116,11 @@ impl Playback {
                 );
             }
         }
+        // Preserve an already audible release for continuity, but never
+        // carry a merely armed fallback into a successful immediate blend.
+        if !b.edges.release_started(b.frames) {
+            b.edges.clear_release();
+        }
         let mut pcm = std::mem::take(&mut b.pcm);
         pcm.truncate(count * FRAME);
         let mut gain = b.live_gain.take();
@@ -157,6 +170,29 @@ impl Playback {
         };
     }
 
+    pub(crate) fn entry_fade_seconds(&self) -> f64 {
+        let b = self.buffers.lock();
+        b.fade.as_ref().map_or(b.edges.attack, |f| f.frames as u64) as f64 / RATE as f64
+    }
+
+    pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool) {
+        let b = self.buffers.lock();
+        let exit = b.planned_exit.or_else(|| {
+            (b.edges.release > 0).then(|| {
+                let end = b.edges.end.saturating_sub(b.edges.offset);
+                (
+                    end.saturating_sub(b.edges.release) as f64 / RATE as f64,
+                    end as f64 / RATE as f64,
+                    0.,
+                )
+            })
+        });
+        let blending = b.fade.as_ref().is_some_and(|f| f.index < f.frames)
+            || b.frames + b.edges.offset < b.edges.attack
+            || b.edges.release_started(b.frames) && b.frames + b.edges.offset < b.edges.end;
+        (exit, blending)
+    }
+
     pub(crate) fn has_release(&self) -> bool {
         self.buffers.lock().edges.release > 0
     }
@@ -165,7 +201,7 @@ impl Playback {
     // first. Never jump back to full volume once the audience has heard it.
     pub(crate) fn can_overlap(&self) -> bool {
         let mut b = self.buffers.lock();
-        if b.edges.release > b.edges.end.saturating_sub(b.frames + b.edges.offset) {
+        if b.edges.release_started(b.frames) {
             return false;
         }
         b.edges.release = 0;
@@ -174,7 +210,14 @@ impl Playback {
 
     pub(crate) fn soften_end(&self, ms: u64) {
         let mut b = self.buffers.lock();
+        // Do not layer a fallback release over a planned exit.
+        if b.planned_exit.is_some() {
+            return;
+        }
         let pending = (b.pcm.len() / FRAME) as u64;
+        let occupied = b.fade.as_ref().map_or(0, |f| {
+            (f.frames + f.recovery).saturating_sub(f.index) as u64
+        });
         let at = b.frames + b.edges.offset;
         let end = at + pending;
         if b.edges.release > 0
@@ -184,7 +227,9 @@ impl Playback {
         }
         // Preserve the middle of short clips.
         b.edges.attack = b.edges.attack.min(end / 3);
-        b.edges.release = (frames(ms) / 2).min(pending).min(end / 3);
+        b.edges.release = (frames(ms) / 2)
+            .min(pending.saturating_sub(occupied))
+            .min(end / 3);
         b.edges.end = end;
     }
 }

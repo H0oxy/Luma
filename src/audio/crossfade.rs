@@ -43,6 +43,14 @@ pub(crate) struct Parked {
     edges: Edges,
 }
 
+// The drain future can be cancelled by a queue edit, seek or pause.
+struct ExitMarker(Playback);
+impl Drop for ExitMarker {
+    fn drop(&mut self) {
+        self.0.buffers.lock().planned_exit = None;
+    }
+}
+
 impl Playback {
     pub(crate) fn decoded(&self) -> f64 {
         let b = self.buffers.lock();
@@ -132,11 +140,21 @@ impl Playback {
         })
         .await
         .ok()??;
-        self.wait_fade(plan.target()).await;
+        self.wait_fade(plan.exit_window()).await;
         Some(plan)
     }
 
-    pub(crate) async fn wait_fade(&self, target: usize) {
+    pub(crate) async fn wait_fade(&self, (target, cut): (usize, usize)) {
+        let _marker = ExitMarker(self.clone());
+        {
+            let mut b = self.buffers.lock();
+            let end = b.frames as usize + b.pcm.len() / FRAME;
+            b.planned_exit = Some((
+                end.saturating_sub(target) as f64 / RATE as f64,
+                end as f64 / RATE as f64,
+                cut as f64 / RATE as f64,
+            ));
+        }
         // Let normal output and error handling continue during this wait.
         // Recompute from the device cursor after each wake, never wall time.
         loop {
@@ -443,6 +461,7 @@ impl Plan {
             || new.stream_required && (old.bridge.is_none() && old.mirror.is_none())
             || old.failure.is_some()
             || old.warning.is_some()
+            || old.edges.release_started(old.frames)
             || old.fade.as_ref().is_some_and(|f| !f.done())
             || old
                 .live_gain
@@ -521,6 +540,8 @@ impl Plan {
         {
             live.0.lock().protect_lead(frames);
         }
+        // A standby release is only a fallback, never an extra contour on a successful blend.
+        old.edges.clear_release();
         head.drain(..self.leading * FRAME);
         new.broadcast_stream = old.broadcast_stream;
         new.reconnect_bridge = old.reconnect_bridge;

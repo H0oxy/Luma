@@ -319,11 +319,7 @@ pub(super) async fn prepare_head(
                         return None;
                     }
                     let manual = choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false;
-                    let ms = if e.switch_fade_ms() > 0 {
-                        e.switch_fade_ms()
-                    } else {
-                        1000
-                    };
+                    let ms = e.manual_fade_ms();
                     let remaining = (start.expected - start.seek).max(0.);
                     let fade = if manual {
                         e.playback.priority_fade_checked(
@@ -340,18 +336,15 @@ pub(super) async fn prepare_head(
                     e.activate(choice, false);
                     e.playback.start_priority(fade);
                     if attack {
-                        e.playback.soften_start(200, remaining);
+                        e.playback.soften_start(ms, remaining);
                     }
                 } else {
                     let duration = start.expected - start.seek;
                     let fade = if smart_now {
-                        let ms = if e.switch_fade_ms() > 0 {
-                            e.switch_fade_ms()
-                        } else {
-                            5000
-                        };
+                        // Smart immediate transitions have their own bounded blend,
+                        // independent of the simple automatic fallback slider.
                         e.playback.priority_fade_checked(
-                            ms,
+                            5000,
                             duration,
                             start.live_gain.as_ref(),
                             false,
@@ -367,6 +360,7 @@ pub(super) async fn prepare_head(
                     e.play_now(id);
                     e.playback.start_priority(fade);
                 }
+                e.mark_entry_mix(start.seek, trim_bytes > 0 && may_commit_trim);
                 e.current.as_mut().unwrap().ready = item.ready;
                 e.prepared = Some(start);
                 return None;
@@ -507,6 +501,9 @@ async fn attempt(
             e.playback.normalize_live(gain);
         }
         e.position = seek;
+        if natural && requested == 0. && seek > 0. {
+            e.mark_entry_mix(seek, true);
+        }
         e.session += 1;
         e.sync_volume();
         if item.is_request() && !string(&e.s, "device_stream").is_empty() {
