@@ -452,28 +452,52 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
             )
         }
     };
+    // Local file metadata uses the fixture's basename once resolved.
+    let title_is = |v: &Value, name: &str| {
+        v.as_str().is_some_and(|s| {
+            s.eq_ignore_ascii_case(name)
+                || s.strip_prefix("Fixture ")
+                    .is_some_and(|s| s.eq_ignore_ascii_case(name))
+        })
+    };
     let wait_graph = |out: &'static str, incoming: &'static str| {
         let state = &state;
         async move {
+            let mut last = String::new();
             timeout(Duration::from_secs(40), async {
                 loop {
-                    if let Ok(s) = state().await {
-                        let t = &s["active_transition"];
-                        if s["now"]["title"] == out
-                            && t["title_in"] == incoming
-                            && t["ready"] == true
-                        {
-                            return Ok::<Value, anyhow::Error>(s);
+                    match state().await {
+                        Ok(s) => {
+                            let t = &s["active_transition"];
+                            let summary =
+                                json!({"now":s["now"]["title"],"playing":s["now"]["playing"],
+                                "transition":t,"notices":s["notices"]})
+                                .to_string();
+                            if last != summary {
+                                println!("Graph state: {summary}");
+                                last = summary;
+                            }
+                            if title_is(&s["now"]["title"], out)
+                                && title_is(&t["title_in"], incoming)
+                                && t["ready"] == true
+                            {
+                                return Ok::<Value, anyhow::Error>(s);
+                            }
                         }
+                        Err(err) if last.is_empty() => {
+                            last = err.to_string();
+                            println!("Waiting for player: {err:#}");
+                        }
+                        Err(_) => {}
                     }
                     sleep(Duration::from_millis(100)).await;
                 }
             })
             .await
-            .context("portable graph was not ready")?
+            .with_context(|| format!("portable graph {out} -> {incoming} was not ready: {last}"))?
         }
     };
-    let first = wait_graph("Fixture A", "Fixture B").await?;
+    let first = wait_graph("a", "b").await?;
     let instance = first["instance"].clone();
     let descriptor = &first["active_transition"];
     ensure!(
@@ -484,8 +508,8 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
         cmd(json!({"cmd":"active_transition","instance":instance,"key":descriptor["key"]})).await?;
     ensure!(
         graph["ok"] == true
-            && graph["transition"]["preview"]["title_out"] == "Fixture A"
-            && graph["transition"]["preview"]["title_in"] == "Fixture B",
+            && title_is(&graph["transition"]["preview"]["title_out"], "a")
+            && title_is(&graph["transition"]["preview"]["title_in"], "b"),
         "{graph}"
     );
     ensure!(graph["transition"]["preview"]["envelope"].is_array());
@@ -494,7 +518,7 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     let response =
         cmd(json!({"cmd":"seek","instance":instance,"eid":first["now"]["eid"],"t":0.})).await?;
     ensure!(response["ok"] == true, "{response}");
-    let second = wait_graph("Fixture B", "Fixture A").await?;
+    let second = wait_graph("b", "a").await?;
     ensure!(
         second["now"]["transition"]["entry"].is_array(),
         "missing actual Smart entry: {second}"
@@ -502,7 +526,7 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     ensure!(second["transition_rev"].as_u64().unwrap_or_default() > 0);
     let last = cmd(json!({"cmd":"transition_preview","instance":instance})).await?;
     ensure!(
-        last["preview"]["title_out"] == "Fixture A" && last["preview"]["title_in"] == "Fixture B",
+        title_is(&last["preview"]["title_out"], "a") && title_is(&last["preview"]["title_in"], "b"),
         "{last}"
     );
     let old_key = second["active_transition"]["key"].clone();
@@ -510,7 +534,7 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     ensure!(result["ok"] == true, "{result}");
     let stale = cmd(json!({"cmd":"active_transition","instance":instance,"key":old_key})).await?;
     ensure!(
-        stale["transition"]["title_in"] != "Fixture A"
+        !title_is(&stale["transition"]["title_in"], "a")
             && stale["transition"].get("preview").is_none(),
         "stale graph served: {stale}"
     );
