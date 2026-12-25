@@ -127,6 +127,47 @@ impl Engine {
         cue(item, &item.meta["mix_outro"]).max(self.cached_edge(item, false))
     }
 
+    // Current successor in actual priority order, without allocating an Entry
+    // or opening a stream. The playlist row remains usable during cold lookahead.
+    fn display_next(&self) -> Option<(&Value, Option<&Entry>, f64)> {
+        Some(
+            if let Some(next) = self
+                .selection
+                .as_ref()
+                .map(|s| &s.item)
+                .or_else(|| self.immediate())
+                .or_else(|| self.auto_successor())
+                .or_else(|| self.orders.front())
+            {
+                (&next.meta, Some(next), next.resume_at)
+            } else {
+                let (p, i) = self.lib.peek()?;
+                let row = p.tracks.get(i)?;
+                let url = string(row, "url");
+                let next = self.upcoming.iter().map(|job| &job.item).find(|item| {
+                    matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                        && item.url() == url
+                });
+                let resume = self
+                    .resume
+                    .as_ref()
+                    .filter(|(item, _)| {
+                        item.url() == url
+                            && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                    })
+                    .map(|(_, at)| *at)
+                    .or_else(|| {
+                        self.earlier
+                            .get(url)
+                            .filter(|point| point.pid == p.id)
+                            .map(|point| point.at)
+                    })
+                    .unwrap_or_default();
+                (row, next, resume)
+            },
+        )
+    }
+
     // Derive a stable forecast from the real next candidate, the existing
     // lookahead and the cached plan. This is read-only: snapshots do not
     // allocate a new queue entry, open audio or schedule analysis.
@@ -140,34 +181,7 @@ impl Engine {
         if !duration.is_finite() || segment <= 0. {
             return None;
         }
-        let (row, next, resume) = if let Some(next) =
-            self.auto_successor().or_else(|| self.orders.front())
-        {
-            (&next.meta, Some(next), next.resume_at)
-        } else {
-            let (p, i) = self.lib.peek()?;
-            let row = p.tracks.get(i)?;
-            let url = string(row, "url");
-            let next = self.upcoming.iter().map(|job| &job.item).find(|item| {
-                matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id) && item.url() == url
-            });
-            let resume = self
-                .resume
-                .as_ref()
-                .filter(|(item, _)| {
-                    item.url() == url
-                        && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
-                })
-                .map(|(_, at)| *at)
-                .or_else(|| {
-                    self.earlier
-                        .get(url)
-                        .filter(|point| point.pid == p.id)
-                        .map(|point| point.at)
-                })
-                .unwrap_or_default();
-            (row, next, resume)
-        };
+        let (row, next, resume) = self.display_next()?;
         let smart = smart(&self.s);
         let limit = seconds(old, &self.s);
         let fallback = || {
@@ -215,36 +229,155 @@ impl Engine {
                     return Some(((duration - target, duration, cut), "prepared"));
                 }
             }
-            if smart
-                && gapless(&self.s)
-                && resume == 0.
-                && self.position < duration
-                && next.heard == 0.
-                && old.live_gain.is_none()
+            if old.live_gain.is_none()
                 && next.live_gain.is_none()
-                && old.audio_key() == old.key()
-                && next.audio_key() == next.key()
-                && !protect_request_intro(next, next.duration())
-                && span > 0.
+                && let Some((_, range)) = self.prepared_for_display(
+                    old,
+                    next,
+                    duration,
+                    segment,
+                    span,
+                    resume,
+                    paid_budget,
+                )
             {
-                let hints = CueHints {
-                    intro: self.mix_intro(next),
-                    outro: self.current_outro(),
-                    reference: self.reference(next),
-                    incoming_seconds: span,
-                    ..Default::default()
-                };
-                if let Some(prepared) = self.prepared_mix(&old.meta, &next.meta, hints)
-                    && let Some(range) = prepared.display_exit(duration, segment, span)
-                    && range.1 - range.0 <= paid_budget
-                {
-                    return Some((range, "prepared"));
-                }
+                return Some((range, "prepared"));
             }
         }
         // Until stereo PCM confirms the cut, only advertise an upper bound
         // on overlap, not a fictional exact intro/outro cut.
         Some(((duration - overlap, duration, 0.), "estimate"))
+    }
+
+    fn prepared_for_display(
+        &self,
+        old: &Entry,
+        next: &Entry,
+        duration: f64,
+        segment: f64,
+        span: f64,
+        resume: f64,
+        paid_budget: f64,
+    ) -> Option<(Arc<crate::audio::crossfade::PreparedPair>, (f64, f64, f64))> {
+        if !smart(&self.s)
+            || !gapless(&self.s)
+            || resume != 0.
+            || next.heard != 0.
+            || span <= 0.
+            || segment <= 0.
+            || old.audio_key() != old.key()
+            || next.audio_key() != next.key()
+            || old.audio_key() == next.audio_key()
+            || protect_request_intro(next, next.duration())
+        {
+            return None;
+        }
+        let hints = CueHints {
+            intro: self.mix_intro(next),
+            outro: self.current_outro(),
+            reference: self.reference(next),
+            incoming_seconds: span,
+            ..Default::default()
+        };
+        let prepared = self.prepared_mix(&old.meta, &next.meta, hints)?;
+        let range = prepared.display_exit(duration, segment, span)?;
+        (range.1 - range.0 <= paid_budget).then_some((prepared, range))
+    }
+
+    // Only the small descriptor is included in routine panel snapshots.
+    // The full compact report is copied on demand, while the graph is visible.
+    pub(crate) fn active_transition(&self, include_report: bool) -> Value {
+        let Some(old) = &self.current else {
+            return json!({"key":"idle","status":"idle","ready":false});
+        };
+        let Some((row, next, resume)) = self.display_next() else {
+            return json!({"key":format!("{}:none",self.track_epoch),"status":"no_next","ready":false,
+                "title_out":old.meta["title"]});
+        };
+        let duration = old.duration();
+        let segment = (duration - self.position).max(0.);
+        let span = (next
+            .and_then(|n| n.track())
+            .and_then(|t| t.meta["duration"].as_f64())
+            .filter(|s| *s > 0. && s.is_finite())
+            .or_else(|| {
+                row["duration"]
+                    .as_f64()
+                    .filter(|s| *s > 0. && s.is_finite())
+            })
+            .unwrap_or_default()
+            - resume)
+            .max(0.);
+        let paid_budget = if old.is_request() && !matches!(old.origin, Origin::Test) {
+            (old.heard + segment - REFUND_BEFORE).max(0.)
+        } else {
+            f64::INFINITY
+        };
+        let mut status = if self.target().is_some() {
+            "switching"
+        } else if !smart(&self.s) && self.switch_fade_ms() == 0 {
+            "disabled"
+        } else {
+            "pending"
+        };
+        let mut revision = String::new();
+        let mut report = None;
+        if self.target().is_none() {
+            if let Some(graph) = self
+                .playback
+                .planned_graph()
+                .filter(|_| self.live_exit_current())
+            {
+                status = "live";
+                revision = format!("live:{}", graph.revision);
+                if include_report {
+                    report = Some((*graph.report).clone());
+                }
+            } else if let Some(next) = next {
+                if let Some(plan) = self.auto_plan(next) {
+                    status = "prepared";
+                    revision = format!("auto:{}", next.id);
+                    if include_report {
+                        report = Some(plan.graph_report());
+                    }
+                } else if let Some((prepared, _)) = self.prepared_for_display(
+                    old,
+                    next,
+                    duration,
+                    segment,
+                    span,
+                    resume,
+                    paid_budget,
+                ) {
+                    status = "prepared";
+                    revision = format!("prepared:{}", prepared.revision);
+                    if include_report {
+                        report = Some(prepared.plan.graph_report());
+                    }
+                }
+            }
+        }
+        let title_out = string(&old.meta, "title");
+        let title_in = string(row, "title");
+        let key = json!([
+            self.track_epoch,
+            old.id,
+            next.map(|n| n.id),
+            string(row, "url"),
+            title_out,
+            title_in,
+            status,
+            revision
+        ])
+        .to_string();
+        let mut view = json!({"key":key,"status":status,"title_out":title_out,"title_in":title_in,
+            "ready":matches!(status,"prepared"|"live")});
+        if let Some(mut report) = report {
+            report["title_out"] = json!(title_out);
+            report["title_in"] = json!(title_in);
+            view["preview"] = report;
+        }
+        view
     }
 
     // A snapshot can race with the drain's cancellation. Hide the old live

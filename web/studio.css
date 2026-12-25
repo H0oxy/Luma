@@ -184,3 +184,21 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 }
 #ban-viewers{color:var(--lilac);font-size:14px}
 @media(max-width:390px){.tool-field{gap:6px}.tool-field>.inp{max-width:54%}.tool-group{padding-inline:10px}.tool-field,.tool-check{font-size:13px}.tool-save{bottom:-19px}#history-tabs button{font-size:12px;padding-inline:0}}
+
+/* One card, two views. The mobile layout keeps the switch above its two
+   volume sliders; the graph is a compact full-width alternative. */
+#mixer-head .studio-tools{gap:4px}
+#mix-graph-toggle[aria-pressed=true]{color:var(--lilac);background:#b88aff20;border-radius:10px}
+#active-transition-panel{min-width:0;padding:4px 0 10px}
+#active-transition-panel .mix-caption{min-width:0;margin:8px 0;font-size:12px}
+#active-transition-panel .mix-caption .cut{min-width:0;flex:1}
+#active-transition-panel .mix-plot{aspect-ratio:800/448;max-width:100%;height:auto;border-radius:13px}
+#active-transition-panel .tool-hint{margin:7px 0 4px;font-size:12px}
+.current-mix-placeholder{display:grid;place-content:center;justify-items:center;gap:8px;height:clamp(100px,18vw,180px);color:var(--mute);font-size:12px;text-align:center;padding:12px;border:1px solid var(--line);background:#ffffff04;border-radius:13px}
+.current-mix-placeholder svg.i{width:24px;height:24px;color:var(--lilac)}
+@media(max-width:830px){
+  .mixer #mixer-head{display:flex;min-height:32px;margin:0 0 4px}
+  #mixer-head h2{font-size:15px}
+  #mixer-head .icon{min-width:34px;min-height:34px}
+  #active-transition-panel{margin-bottom:12px;padding:4px 0 8px;border-block:1px solid var(--line)}
+}

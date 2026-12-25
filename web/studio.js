@@ -219,12 +219,12 @@ const Studio = (() => {
     const parts=processing(report,time);
     return parts.curve?Object.values(parts).filter(Boolean).join(" · "):"";
   }
-  function transitionNodes(report){
+  function transitionNodes(report, kind="last"){
     const samples=report?.envelope;
     const recorded=Array.isArray(samples)&&samples.length>1&&samples.every(row=>
       Array.isArray(row)&&row.length>=6&&row.every(Number.isFinite)) ? samples : null;
     if(!recorded){
-      return [hint(L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."))];
+      return [hint(kind==="last"?L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."):L("Схема этой пары пока недоступна.","This pair has no graph yet."))];
     }
     const canvas=h("canvas",{class:"mix-plot",width:800,height:448,role:"img"});
     const filter=recorded.some(row=>row[4]>0||row[5]>0);
@@ -256,7 +256,9 @@ const Studio = (() => {
       ? L(" · вход "," · entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
         {maximumFractionDigits:1,signDisplay:"exceptZero"})+L(" дБ · возврат за "," dB · restored over ")+time(report.recovery_seconds) : "";
     const processing=transitionParts(report,time)||style;
-    const note=legend+" "+L("Последний переход","Last transition")+" · "+time(report.seconds)+
+    const heading=kind==="live"?L("Подтверждённый план","Confirmed plan"):
+      kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
+    const note=legend+" "+heading+" · "+time(report.seconds)+
       (processing?" · "+processing:"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
       (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
         :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
@@ -265,6 +267,59 @@ const Studio = (() => {
     const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name}),bpm?h("b",{text:bpm+" BPM"}):null);
     return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),canvas,
       song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),hint(note)];
+  }
+
+  // Only the active card asks for a full report. Track changes replace the
+  // old graph immediately; a response for an old pair can never repaint it.
+  let graphOpen=false,graphKey="",graphRequest=0;
+  function graphChrome(){
+    const toggle=$("mix-graph-toggle");
+    const title=graphOpen?L("Громкость","Volume"):L("Схема кроссфейда","Crossfade graph");
+    toggle.title=title;toggle.setAttribute("aria-label",title);
+    toggle.setAttribute("aria-pressed",String(graphOpen));
+    text("mixer-title",graphOpen?L("Кроссфейд","Crossfade"):L("Громкость","Volume"));
+    $("mixpanel").classList.toggle("hidden",graphOpen);
+    $("active-transition-panel").classList.toggle("hidden",!graphOpen);
+  }
+  function graphPlaceholder(state,message){
+    const labels={
+      idle:L("Нет трека","Nothing playing"),
+      no_next:L("Нет следующего трека","No next track"),
+      disabled:L("Автопереходы выключены","Automatic transitions are off"),
+      switching:L("Готовится переключение","Preparing the switch"),
+      pending:L("Готовим сведение…","Preparing the transitionâ¦"),
+      prepared:L("Загружаем схему…","Loading graphâ¦"),
+      live:L("Загружаем схему…","Loading graphâ¦")
+    };
+    const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title})):null;
+    return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:"status"},icon("transition"),
+      h("span",{text:message||labels[state?.status]||labels.idle})),song(state?.title_in)].filter(Boolean);
+  }
+  async function currentGraph(s){
+    const host=$("active-transition-panel");
+    if(!graphOpen||tab!=="now"){
+      if(graphKey){graphKey="";++graphRequest;host.replaceChildren();}
+      return;
+    }
+    const state=s?.active_transition;
+    const key=JSON.stringify([s?.instance,state?.key,PanelI18n.lang]);
+    if(key===graphKey)return;
+    graphKey=key;
+    const seq=++graphRequest;
+    host.replaceChildren(...graphPlaceholder(state));
+    if(!state?.ready)return;
+    let data;
+    try{data=await api("active_transition",{key:state.key});}catch{}
+    if(!graphOpen||tab!=="now"||seq!==graphRequest||S?.active_transition?.key!==state.key||S?.instance!==s.instance)return;
+    const result=data?.transition;
+    if(data?.ok&&result?.key===state.key&&result.preview){
+      host.replaceChildren(...transitionNodes(result.preview,result.status));
+    }else if(result?.key&&result.key!==state.key){
+      // A newer engine snapshot will request the new pair.
+      graphKey="";
+    }else{
+      host.replaceChildren(...graphPlaceholder(state,L("Не удалось получить схему","Graph unavailable")));
+    }
   }
 
   function defaults(){
@@ -856,15 +911,20 @@ const Studio = (() => {
     if(studioLang!==PanelI18n.lang){
       studioLang=PanelI18n.lang;
       badges();
+      graphChrome();
       if(sheet.open&&label(sheet.dataset.view)&&sheet.dataset.view!=="social")open(sheet.dataset.view);
     }
     if(active("fade")&&transitionKey(s)!==fadeKey)refreshFade($("extra-tools"));
+    currentGraph(s);
   }
   function init(){
+    $("mix-graph-toggle").onclick=()=>{
+      graphOpen=!graphOpen;graphChrome();return currentGraph(S);
+    };
     $("air-tab").onclick=()=>{air=true;return history(true);};
     $("orders-tab").onclick=()=>{air=false;history();};
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }
-  return {init,settings,state,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
+  return {init,settings,state,currentGraph,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
 })();

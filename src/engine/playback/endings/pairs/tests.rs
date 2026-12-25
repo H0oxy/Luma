@@ -81,7 +81,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
     let cache = app.inner.lock().cache.clone();
-    let rows = ["a", "b"].map(|id| json!({"url":format!("http://{host}/{id}.wav"),"duration":16}));
+    let rows = ["a", "b"]
+        .map(|id| json!({"url":format!("http://{host}/{id}.wav"),"title":id,"duration":16}));
     for r in &rows {
         let url = string(r, "url");
         let key = url_key(url);
@@ -102,6 +103,15 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.s["normalize"] = json!(false);
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
+        // Both files exist, but the worker still has its debounce. Serving
+        // the passive graph must not start another task or decode a file.
+        let job = e.endings.1.jobs[0].task.id();
+        let pending = e.active_transition(true);
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["title_out"], "a");
+        assert_eq!(pending["title_in"], "b");
+        assert!(pending.get("preview").is_none());
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
     }
     let warm = || {
         app.inner
@@ -133,6 +143,29 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         let forecast = e.forecast_exit().unwrap();
         assert_eq!(forecast.1, "prepared");
         assert_eq!(forecast.0.0, ready.plan.info["join"].as_f64().unwrap());
+        let descriptor = e.active_transition(false);
+        assert_eq!(descriptor["status"], "prepared");
+        assert_eq!(descriptor["ready"], true);
+        assert!(descriptor.get("preview").is_none());
+        let graph = e.active_transition(true);
+        assert_eq!(graph["key"], descriptor["key"]);
+        assert_eq!(graph["preview"]["title_out"], "a");
+        assert_eq!(graph["preview"]["title_in"], "b");
+        assert!(graph["preview"]["envelope"].is_array());
+        assert!(graph["preview"].get("waveform").is_none());
+        let other = e.entry(
+            Origin::Manual,
+            json!({"url":"https://example.test/other","title":"other","duration":180.}),
+            String::new(),
+        );
+        e.orders.push_front(other);
+        let fresh = e.active_transition(true);
+        assert_ne!(fresh["key"], graph["key"]);
+        assert_eq!(fresh["title_in"], "other");
+        assert_eq!(fresh["status"], "pending");
+        assert!(fresh.get("preview").is_none());
+        e.orders.pop_front();
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
         let started = std::time::Instant::now();
         for _ in 0..1000 {
             std::hint::black_box(e.forecast_exit());

@@ -147,12 +147,16 @@ impl Engine {
         .then_some(next)
     }
 
-    pub(super) fn auto_target(&self, next: &Entry) -> Option<(usize, usize)> {
+    pub(super) fn auto_plan(&self, next: &Entry) -> Option<&Plan> {
         let mix = self.auto_mix.as_ref()?;
         if next.id != mix.next.id {
             return None;
         }
-        Some(mix.ready.as_ref()?.1.exit_window())
+        Some(&mix.ready.as_ref()?.1)
+    }
+
+    pub(super) fn auto_target(&self, next: &Entry) -> Option<(usize, usize)> {
+        self.auto_plan(next).map(Plan::exit_window)
     }
 
     pub(super) fn take_auto(&mut self, next: &Entry) -> Option<(Start, Plan)> {

@@ -3616,3 +3616,53 @@ test("transition forecast stays visible and upgrades without preview requests",a
   assert.equal(entry.style.width,oldWidth);
   assert.ok(!posts.some(p=>["mix_preview","transition_preview","play_transition"].includes(p.cmd)));
 });
+
+test("volume card switches to the actual next crossfade and ignores stale reports",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:180,title:"A"},
+    active_transition:{key:"A-B-wait",status:"pending",title_out:"A",title_in:"B",ready:false}};
+  const data={"/api/state":state};
+  const {get,tick,posts,run}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  const graph=get("active-transition-panel"),button=get("mix-graph-toggle");
+  assert.ok(!get("mixpanel").classList.contains("hidden"));
+  await button.onclick();
+  assert.ok(get("mixpanel").classList.contains("hidden"));
+  assert.ok(!graph.classList.contains("hidden"));
+  assert.equal(graph.firstChild.firstChild.textContent,"A");
+  assert.equal(graph.lastChild.firstChild.textContent,"B");
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,
+    envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+  state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true};
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview}};
+  await tick();await wait();
+  assert.equal(graph.children[0].firstChild.textContent,"A");
+  assert.equal(graph.children[2].firstChild.textContent,"B");
+  assert.match(graph.lastChild.textContent,/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
+  const requests=posts.filter(p=>p.cmd==="active_transition").length;
+  state.now.elapsed=10;await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  state.now={eid:2,duration:180,title:"B"};
+  state.active_transition={key:"B-C-wait",status:"pending",title_out:"B",title_in:"C",ready:false};
+  await tick();await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"B");
+  assert.equal(graph.lastChild.firstChild.textContent,"C");
+  let release;
+  state.active_transition={...state.active_transition,key:"B-C-ready",status:"prepared",ready:true};
+  const old=state.active_transition;
+  data["/api/cmd"]=new Promise(resolve=>release=resolve);
+  await tick();await wait();
+  state.now={eid:3,duration:180,title:"C"};
+  state.active_transition={key:"C-D-ready",status:"prepared",title_out:"C",title_in:"D",ready:true};
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview:{...preview,title_out:"C",title_in:"D"}}};
+  await tick();await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"C");
+  release({ok:true,transition:{...old,preview:{...preview,title_out:"B",title_in:"C"}}});
+  await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"C");
+  assert.equal(graph.children[2].firstChild.textContent,"D");
+  assert.ok(!posts.some(p=>["mix_preview","play_transition","transition_preview"].includes(p.cmd)));
+  await button.onclick();
+  assert.ok(graph.classList.contains("hidden"));
+  assert.ok(!get("mixpanel").classList.contains("hidden"));
+});

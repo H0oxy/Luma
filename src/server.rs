@@ -1050,6 +1050,7 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
             | "airtime_tracks"
             | "airtime_save"
             | "transition_preview"
+            | "active_transition"
     ) {
         let mut e = app.inner.lock();
         if d["instance"] != e.instance {
@@ -1058,6 +1059,16 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
         let id = text(&d["session"]);
         let result = match cmd {
             "transition_preview" => json!({"preview":e.transition_preview()}),
+            "active_transition" => {
+                let current = e.active_transition(false);
+                // A stale request should not even copy the new pair's report.
+                let current = if d["key"] == current["key"] && current["ready"] == true {
+                    e.active_transition(true)
+                } else {
+                    current
+                };
+                json!({"transition":current})
+            }
             "mix_stop" => {
                 if e.mix_epoch() != d["epoch"] {
                     return Ok(error(restarted()));

@@ -1911,6 +1911,7 @@ impl Engine {
         // Move the existing views into the response. json! would serialize
         // these owned values into another complete tree on every clock tick.
         state["now"] = self.now(true).unwrap_or_default();
+        state["active_transition"] = self.active_transition(false);
         state["youtube_prompt"] = self.youtube_prompt_view();
         state["youtube_connected"] = json!(self.youtube_source.is_some());
         state["queue"] = Value::Array(queue);

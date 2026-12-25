@@ -1,10 +1,11 @@
 //! A queue-local mix keeps the decision and the graph, never a decoder.
 //! Verify PCM again because a stream, seek or standby can decode differently.
-use super::{FRAME, Plan, RATE};
+use super::{FRAME, Plan, RATE, TransitionGraph};
 use std::hash::{DefaultHasher, Hasher};
 
 pub(crate) struct PreparedPair {
     pub(crate) plan: Plan,
+    pub(crate) revision: u64,
     ends: [u64; 2],
 }
 
@@ -17,7 +18,12 @@ fn fingerprint(bytes: &[u8]) -> u64 {
 impl PreparedPair {
     pub(crate) fn new(plan: Plan, tail: &[u8], head: &[u8]) -> Option<Self> {
         let ends = Self::check(&plan, tail, head)?;
-        Some(Self { plan, ends })
+        let revision = TransitionGraph::next_revision();
+        Some(Self {
+            plan,
+            revision,
+            ends,
+        })
     }
 
     fn check(plan: &Plan, tail: &[u8], head: &[u8]) -> Option<[u64; 2]> {

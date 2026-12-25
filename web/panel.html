@@ -789,6 +789,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <symbol id="i-search" viewBox="0 0 24 24"><circle cx="11" cy="11" r="6.5"/><path d="M16 16l4.5 4.5"/></symbol>
   <symbol id="i-check" viewBox="0 0 24 24"><path d="M5 12.5l4.5 4.5L19 7.5"/></symbol>
 
+  <symbol id="i-transition" viewBox="0 0 24 24"><path d="M3 5h3c6 0 6 14 12 14h3M3 19h3c6 0 6-14 12-14h3"/></symbol>
   <symbol id="i-wave" viewBox="0 0 24 24"><path d="M3 10v4m4-8v12m5-15v18m5-15v12m4-8v4"/></symbol>
   <symbol id="i-twitch" viewBox="0 0 24 24"><path stroke="none" fill="currentColor" fill-rule="evenodd" d="M5 2h17v12l-5 5h-4l-3 3H7v-3H2V7zm2 2v11h4v3l3-3h3l3-3V4zm4 3h2v5h-2zm5 0h2v5h-2z"/></symbol>
   <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12Q12 -3 22 12Q12 27 2 12Z"/><circle cx="12" cy="12" r="3"/></symbol>
@@ -886,7 +887,13 @@ body:has(#mini.show) .page{padding-bottom:36px}
       </section>
     </section>
     <section class="mixer">
-      <div class="barHead between"><h2>Громкость</h2><button id="devices" class="icon discrete" title="Настройки звука" aria-label="Настройки звука"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg></button></div>
+      <div class="barHead between" id="mixer-head">
+        <h2 id="mixer-title">Громкость</h2>
+        <div class="studio-tools flex">
+          <button id="mix-graph-toggle" class="icon discrete" type="button" aria-controls="active-transition-panel" aria-pressed="false" title="Схема кроссфейда" aria-label="Схема кроссфейда"><svg class="i" aria-hidden="true"><use href="#i-transition"/></svg></button>
+          <button id="devices" class="icon discrete" title="Настройки звука" aria-label="Настройки звука"><svg class="i" aria-hidden="true"><use href="#i-sliders"/></svg></button>
+        </div>
+      </div>
       <div class="mixpanel" id="mixpanel">
         <div class="sliderbox" id="mix-self">
           <button id="mute-self" class="icon" title="Выключить звук · Себе" aria-label="Выключить звук · Себе"><svg class="i" aria-hidden="true"><use href="#i-phones"/></svg></button>
@@ -900,6 +907,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
         </div>
         <button class="hush" id="v-stream-off" data-goto="set"><svg class="i" aria-hidden="true"><use href="#i-live"/></svg>Один выход · Настроить</button>
       </div>
+      <div id="active-transition-panel" class="hidden"></div>
     </section>
     <section class="studio">
       <div class="barHead between"><h2>Виджет OBS</h2><div class="studio-tools flex">
@@ -1557,6 +1565,7 @@ function go(name, open = false) {
     scheduleFrame();
   }
   $("mini").classList.toggle("show", name !== "now" && !!S?.now);
+  if(changed)Studio.currentGraph(S);
   if (changed) {
     animate($("t-"+name), [{opacity:.3,translate:"0 7px"},{opacity:1,translate:"0 0"}]);
     if (switchLayout && name !== "now" && S?.now) animate($("mini"), [{opacity:0,translate:"0 8px"},{opacity:1,translate:"0 0"}],180);

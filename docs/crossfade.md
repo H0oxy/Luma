@@ -369,3 +369,20 @@ generations. Cancelling an asynchronous waiter cannot stop an already running
 blocking render, so the permit lives in that worker until completion. A
 subsequent planner waits before copying PCM. Playback itself never waits
 for this permit; it can finish normally or use its existing fallback.
+
+## Current-pair graph in the player
+
+The volume card switches to a graph of the current track and actual next
+candidate, including viewer orders and explicit selections. The same
+toggle stays visible in the narrow mobile layout; the graph replaces,
+rather than duplicates, the sliders. The settings graph remains the last
+completed transition, useful for comparing what was played.
+
+Panel snapshots carry a small candidate/graph descriptor. Only the open
+graph asks for its compact report when that descriptor changes. The report
+is taken from an existing prepared pair or a confirmed live plan; it omits
+the separate high-resolution playlist waveform. A pending pair shows its
+titles and a waiting state, not invented waveforms. The read-only command
+never invokes the interactive preview endpoint, opens a decoder, schedules
+analysis or consumes the queue. A cancelled plan and an old response cannot
+paint a different candidate; no graph is fetched when the card is closed.

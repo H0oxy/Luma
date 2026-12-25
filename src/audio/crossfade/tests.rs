@@ -562,3 +562,38 @@ async fn cancelled_live_planner_keeps_its_slot_across_playback_generations() {
             .is_ok()
     );
 }
+
+#[tokio::test]
+async fn live_graph_is_read_only_and_clears_with_the_cancelled_exit() {
+    let playback = Playback::new();
+    playback
+        .buffers
+        .lock()
+        .pcm
+        .extend(vec![0; 10 * RATE * FRAME]);
+    let plan = Plan::plain(2 * RATE).unwrap();
+    let graph = plan.transition_graph();
+    let revision = graph.revision;
+    let worker = tokio::spawn({
+        let playback = playback.clone();
+        async move { playback.wait_fade_graph((2 * RATE, 0), Some(graph)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while playback.planned_graph().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = playback.planned_graph().unwrap();
+    assert_eq!(before.revision, revision);
+    assert_eq!(before.report["seconds"], 2.);
+    assert!(before.report["envelope"].is_array());
+    assert!(Arc::ptr_eq(
+        &before.report,
+        &playback.planned_graph().unwrap().report
+    ));
+    worker.abort();
+    let _ = worker.await;
+    assert!(playback.planned_graph().is_none());
+}

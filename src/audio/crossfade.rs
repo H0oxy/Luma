@@ -1,6 +1,7 @@
 //! The next song takes over at the first mixed frame. Keep the existing
 //! hardware callbacks and the outgoing PCM, but start fresh source clocks.
 use super::*;
+use serde_json::Value;
 
 mod analysis;
 mod blend;
@@ -31,6 +32,48 @@ mod tests;
 mod timing;
 
 pub(crate) const MAX_SECONDS: u32 = 12;
+
+#[derive(Clone)]
+pub(crate) struct TransitionGraph {
+    pub(crate) revision: u64,
+    pub(crate) report: Arc<Value>,
+}
+
+impl TransitionGraph {
+    pub(super) fn next_revision() -> u64 {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    }
+}
+
+impl Plan {
+    pub(crate) fn graph_report(&self) -> Value {
+        let mut report = Value::Object(
+            self.info
+                .as_object()
+                .into_iter()
+                .flatten()
+                .filter(|(key, _)| key.as_str() != "waveform")
+                .map(|(key, value)| (key.clone(), value.clone()))
+                .collect(),
+        );
+        report["seconds"] = (self.frames as f64 / RATE as f64).into();
+        if report["envelope"].is_null() {
+            // Plain transitions already have a gain curve, even without
+            // waveform/BPM analysis. Draw that curve without scanning PCM.
+            report["envelope"] = blend::envelope(&self.curve, self.sweep.as_ref());
+        }
+        report
+    }
+
+    pub(crate) fn transition_graph(&self) -> TransitionGraph {
+        TransitionGraph {
+            revision: TransitionGraph::next_revision(),
+            report: Arc::new(self.graph_report()),
+        }
+    }
+}
 pub(crate) const TAIL_SECONDS: f64 = 28.;
 pub(crate) const HEAD_SECONDS: f64 = 20.;
 
@@ -47,7 +90,9 @@ pub(crate) struct Parked {
 struct ExitMarker(Playback);
 impl Drop for ExitMarker {
     fn drop(&mut self) {
-        self.0.buffers.lock().planned_exit = None;
+        let mut b = self.0.buffers.lock();
+        b.planned_exit = None;
+        b.planned_graph = None;
     }
 }
 
@@ -154,11 +199,20 @@ impl Playback {
         })
         .await
         .ok()??;
-        self.wait_fade(plan.exit_window()).await;
+        self.wait_fade_graph(plan.exit_window(), Some(plan.transition_graph()))
+            .await;
         Some(plan)
     }
 
-    pub(crate) async fn wait_fade(&self, (target, cut): (usize, usize)) {
+    pub(crate) fn planned_graph(&self) -> Option<TransitionGraph> {
+        self.buffers.lock().planned_graph.clone()
+    }
+
+    pub(crate) async fn wait_fade(&self, window: (usize, usize)) {
+        self.wait_fade_graph(window, None).await;
+    }
+
+    async fn wait_fade_graph(&self, (target, cut): (usize, usize), graph: Option<TransitionGraph>) {
         let _marker = ExitMarker(self.clone());
         {
             let mut b = self.buffers.lock();
@@ -168,6 +222,7 @@ impl Playback {
                 end as f64 / RATE as f64,
                 cut as f64 / RATE as f64,
             ));
+            b.planned_graph = graph;
         }
         self.wait_remaining_frames(target).await;
     }
