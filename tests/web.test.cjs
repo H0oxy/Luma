@@ -3631,16 +3631,26 @@ test("volume card switches to the actual next crossfade and ignores stale report
   assert.equal(graph.firstChild.firstChild.textContent,"A");
   assert.equal(graph.lastChild.firstChild.textContent,"B");
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
-  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",
+  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",bass_focus:true,
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
-  state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true};
+  state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true,plan_revision:"pair:1"};
   data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview}};
   await tick();await wait();
   assert.equal(graph.children[0].firstChild.textContent,"A");
   assert.equal(graph.children[2].firstChild.textContent,"B");
   assert.match(graph.lastChild.textContent,/\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430/);
+  assert.match(graph.lastChild.textContent,/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430/);
   assert.match(graph.lastChild.textContent,/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
   const requests=posts.filter(p=>p.cmd==="active_transition").length;
+  state.active_transition={...state.active_transition,key:"A-B-live",status:"live"};
+  data["/api/cmd"]={ok:false,error:"unexpected graph request"};
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  assert.match(graph.lastChild.textContent,/\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434/);
+  state.active_transition={...state.active_transition,key:"A-B-seek",status:"prepared"};
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  assert.equal(graph.children[2].firstChild.textContent,"B");
   state.now.elapsed=10;await tick();await wait();
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
   state.now={eid:2,duration:180,title:"B"};

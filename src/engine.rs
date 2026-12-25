@@ -1469,6 +1469,9 @@ impl Engine {
         };
         match cmd {
             "pause" => {
+                if !self.paused {
+                    self.remember_live_mix();
+                }
                 self.paused = !self.paused;
                 self.fails = 0;
                 let (played, fade) = self.playback.park();
@@ -1492,6 +1495,7 @@ impl Engine {
                         t
                     };
                     let entry_mix = self.entry_mix;
+                    self.remember_live_mix();
                     self.interrupt(pos);
                     self.entry_mix = entry_mix;
                 }

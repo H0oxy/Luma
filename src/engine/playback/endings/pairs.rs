@@ -138,6 +138,35 @@ impl Engine {
             .then(|| ready.prepared.clone())
     }
 
+    // A real fixed-gain playback plan is stronger evidence than the
+    // speculative preview. Reuse its exact PCM fingerprint on a seek
+    // only while the same cache files, gains and pair still own the job.
+    pub(in crate::engine) fn remember_pair(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        hints: CueHints,
+        prepared: Arc<PreparedPair>,
+    ) {
+        let key = Pair::new(a, b, hints, self.s["normalize"] == true);
+        let Some(job) = self.endings.1.jobs.iter_mut().find(|job| job.key == key) else {
+            return;
+        };
+        let Some(inputs) = job
+            .result
+            .get()
+            .map(|r| r.inputs.clone())
+            .or_else(|| job.attempted.get().cloned())
+        else {
+            return;
+        };
+        if !inputs.valid(&key, &self.cache) {
+            return;
+        }
+        job.task.abort();
+        job.result = Arc::new(OnceLock::from(Ready { inputs, prepared }));
+    }
+
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
         if self.immediate().is_some()
             || self.s["crossfade_gapless"] == false

@@ -70,7 +70,7 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
     p.buffers.lock().pcm.extend(vec![0; 5 * RATE * FRAME]);
     let head = vec![0; 5 * RATE * FRAME];
     let plan = p
-        .plan_fade(&head, 5., false, None, CueHints::default(), None)
+        .plan_fade(&head, 5., false, None, CueHints::default(), 0., None)
         .await
         .unwrap();
     assert_eq!(plan.frames, 5 * RATE);
@@ -576,7 +576,11 @@ async fn live_graph_is_read_only_and_clears_with_the_cancelled_exit() {
     let revision = graph.revision;
     let worker = tokio::spawn({
         let playback = playback.clone();
-        async move { playback.wait_fade_graph((2 * RATE, 0), Some(graph)).await }
+        async move {
+            playback
+                .wait_fade_graph((2 * RATE, 0), Some(graph), None)
+                .await
+        }
     });
     tokio::time::timeout(Duration::from_secs(1), async {
         while playback.planned_graph().is_none() {
@@ -596,4 +600,64 @@ async fn live_graph_is_read_only_and_clears_with_the_cancelled_exit() {
     worker.abort();
     let _ = worker.await;
     assert!(playback.planned_graph().is_none());
+}
+
+#[tokio::test]
+async fn live_planner_reuses_the_saved_bass_curve_after_a_seek() {
+    let source_duration = 198.;
+    let mut plan = Plan::plain((5.3 * RATE as f64).round() as usize).unwrap();
+    plan.trailing = (14.9 * RATE as f64).round() as usize;
+    plan.info["join"] = (source_duration - plan.target() as f64 / RATE as f64).into();
+    plan.info["bass"] = true.into();
+    plan.info["bass_focus"] = true.into();
+    let n = plan.curve.len() - 1;
+    for (i, [a, b, x, y]) in plan.curve.iter_mut().enumerate() {
+        let t = i as f32 / n as f32;
+        *x = *a * t;
+        *y = *b * (1. - t);
+    }
+    plan.record_envelope();
+    let tail = vec![1; 29 * RATE * FRAME];
+    let head = vec![2; 12 * RATE * FRAME];
+    let ready = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    let playback = Playback::new();
+    playback.buffers.lock().pcm = tail[4 * RATE * FRAME..].to_vec().into();
+    let worker = {
+        let p = playback.clone();
+        let ready = ready.clone();
+        tokio::spawn(async move {
+            p.plan_fade(
+                &head,
+                25. / 3.,
+                true,
+                None,
+                CueHints {
+                    incoming_seconds: 180.,
+                    ..Default::default()
+                },
+                source_duration,
+                Some((ready, source_duration)),
+            )
+            .await
+        })
+    };
+    let (saved, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(pair) = playback.planned_pair() {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(&saved, &ready),
+        "the planner did not reuse the original exact plan"
+    );
+    let graph = playback.planned_graph().unwrap();
+    assert_eq!(graph.revision, ready.revision);
+    assert_eq!(*graph.report, ready.plan.graph_report());
+    worker.abort();
+    let _ = worker.await;
 }

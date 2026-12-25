@@ -262,7 +262,7 @@ const Studio = (() => {
     const heading=kind==="live"?L("Подтверждённый план","Confirmed plan"):
       kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
     const note=legend+" "+heading+" · "+time(report.seconds)+
-      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
+      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.bass_focus===true?L(" \u00b7 \u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430"," \u00b7 defined bass handoff"):"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
       (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
         :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
       (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
@@ -274,7 +274,7 @@ const Studio = (() => {
 
   // Only the active card asks for a full report. Track changes replace the
   // old graph immediately; a response for an old pair can never repaint it.
-  let graphOpen=false,graphKey="",graphRequest=0;
+  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null;
   function openCurrentGraph(){
     graphOpen=true;graphChrome();go("now");return currentGraph(S);
   }
@@ -307,7 +307,7 @@ const Studio = (() => {
   async function currentGraph(s){
     const host=$("active-transition-panel");
     if(!graphOpen||tab!=="now"){
-      if(graphKey){graphKey="";++graphRequest;host.replaceChildren();}
+      if(graphKey){graphKey="";graphReportKey="";graphReport=null;++graphRequest;host.replaceChildren();}
       return;
     }
     const state=s?.active_transition;
@@ -315,6 +315,14 @@ const Studio = (() => {
     if(key===graphKey)return;
     graphKey=key;
     const seq=++graphRequest;
+    // A confirmed plan becomes preliminary while its exact PCM is
+    // reopened after seeking. The underlying report is still identical.
+    const reportKey=state?.ready&&state.plan_revision?JSON.stringify([s.instance,s.now?.eid,state.plan_revision,state.title_out,state.title_in]):"";
+    if(reportKey&&reportKey===graphReportKey&&graphReport){
+      host.replaceChildren(...transitionNodes(graphReport,state.status));
+      return;
+    }
+    graphReportKey="";graphReport=null;
     host.replaceChildren(...graphPlaceholder(state));
     if(!state?.ready)return;
     let data;
@@ -322,6 +330,7 @@ const Studio = (() => {
     if(!graphOpen||tab!=="now"||seq!==graphRequest||S?.active_transition?.key!==state.key||S?.instance!==s.instance)return;
     const result=data?.transition;
     if(data?.ok&&result?.key===state.key&&result.preview){
+      graphReportKey=reportKey;graphReport=result.preview;
       host.replaceChildren(...transitionNodes(result.preview,result.status));
     }else if(result?.key&&result.key!==state.key){
       // A newer engine snapshot will request the new pair.

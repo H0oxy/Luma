@@ -57,3 +57,24 @@ baseline. These are CPU-side fixture timings, not a guarantee of
 provider or real-track latency. The existing offline cache test measured
 1,000 marker reads in 57.5 ms in a debug build; snapshots did not rerun
 the planner.
+
+## Defined bass handoff
+
+After choosing the musical window, compare a narrower complementary
+low-band exchange at the existing cue. Finish at the incoming attack
+when the accepted rhythm supports it (roughly 36% of a beat, bounded to
+75-220 ms); for an unmetered exchange the proposed width is 380 ms.
+The main volume and source clocks are unchanged. Apply equal-power low
+gains without boosting either source. Existing voice/loop/reference
+protections remain in effect.
+
+Keep the alternative only when the actual filtered stereo parts show
+less simultaneous low-frequency energy without an excessive bass dip,
+listening-band level step, peak, foreground jump or collision. The graph
+labels a winning adjustment as a defined bass handoff. If the original
+exchange is already clear, do not add another render or effect.
+
+In a generated two-tone/bass fixture, the weighted shared-low measure
+fell from 2.07 to 0.92 seconds-equivalent; the level cost rose from 0.03
+to 0.15, within the comparison guards. This measures a synthetic fixture,
+not listening preference across all music.

@@ -44,15 +44,49 @@ impl PreparedPair {
         let join = p.info["join"].as_f64()?;
         let (target, cut) = p.exit_window();
         let end = join + target as f64 / RATE as f64;
-        let length = (segment * RATE as f64) as usize;
-        let max = (segment.min(incoming) / 3. * RATE as f64) as usize;
-        if (end - duration).abs() > 0.5
+        // The one-third music budget belongs to the original recording,
+        // not to the playback position. A seek before the saved join
+        // merely removes already played context. Keep the same half
+        // second of PCM used by the fingerprint check at playback.
+        let length = (duration * RATE as f64).round() as usize;
+        let max = (duration.min(incoming) / 3. * RATE as f64) as usize;
+        if !duration.is_finite()
+            || !segment.is_finite()
+            || !incoming.is_finite()
+            || duration <= 0.
+            || segment <= 0.
+            || incoming <= 0.
+            || (end - duration).abs() > 0.5
+            || target + RATE / 2 > (segment * RATE as f64).round() as usize
             || p.frames.max(p.source_frames()) > max
             || p.source_frames() > length.saturating_sub(cut) / 3
         {
             return None;
         }
         Some((join, end, cut as f64 / RATE as f64))
+    }
+
+    // When seeking, revalidate the original budget and the actual
+    // ending, rather than recalculating the overlap from a shorter segment.
+    pub(crate) fn reuse_after_seek(
+        &self,
+        tail: &[u8],
+        head: &[u8],
+        duration: f64,
+        incoming: f64,
+    ) -> Option<Plan> {
+        self.display_exit(
+            duration,
+            tail.len() as f64 / (FRAME * RATE) as f64,
+            incoming,
+        )?;
+        let length = (duration * RATE as f64).round() as usize;
+        let max = (duration.min(incoming) / 3. * RATE as f64) as usize;
+        self.reuse(tail, head, max, length)
+    }
+
+    pub(crate) fn required_head_seconds(&self) -> f64 {
+        (self.plan.leading + self.plan.frames + self.plan.recovery) as f64 / RATE as f64
     }
 
     pub(crate) fn for_click(
@@ -92,6 +126,42 @@ impl PreparedPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_seek_before_the_saved_exit_keeps_the_original_long_outro() {
+        let mut plan = Plan::plain((5.3 * RATE as f64).round() as usize).unwrap();
+        plan.trailing = (14.9 * RATE as f64).round() as usize;
+        let duration = 198.;
+        let join = duration - plan.target() as f64 / RATE as f64;
+        plan.info["join"] = join.into();
+        let tail = vec![1; 29 * RATE * FRAME];
+        let head = vec![2; 12 * RATE * FRAME];
+        let ready = PreparedPair::new(plan, &tail, &head).unwrap();
+        assert_eq!(ready.display_exit(duration, 25., 180.).unwrap().0, join);
+        assert!(ready.display_exit(duration, 20., 180.).is_none());
+        assert!(ready.display_exit(duration + 2., 25., 180.).is_none());
+        assert!(ready.display_exit(duration, 25., 10.).is_none());
+        // The exact same ending after the seek is still available.
+        let tail = &tail[4 * RATE * FRAME..];
+        assert!(
+            ready
+                .reuse_after_seek(tail, &head, duration, 180.)
+                .is_some()
+        );
+        assert!(
+            ready
+                .reuse_after_seek(&tail[5 * RATE * FRAME..], &head, duration, 180.)
+                .is_none()
+        );
+        let mut changed = tail.to_vec();
+        let n = changed.len() - 1;
+        changed[n] ^= 1;
+        assert!(
+            ready
+                .reuse_after_seek(&changed, &head, duration, 180.)
+                .is_none()
+        );
+    }
+
     #[test]
     fn shorter_budget_seek_stall_or_changed_samples_reject_the_plan() {
         let mut plan = Plan::plain(RATE).unwrap();

@@ -272,6 +272,167 @@ pub(in crate::audio::crossfade) fn best_dj(
     Some(plan)
 }
 
+// Measure actual filtered low-band energy, not just the two displayed
+// gain curves. Fifty-millisecond blocks keep the handoff itself visible.
+fn bass_overlap(stems: &Stems) -> f32 {
+    stems
+        .blocks
+        .iter()
+        .map(|[a, b]| {
+            let lo = a.low.min(b.low);
+            let hi = a.low.max(b.low);
+            if lo < 180. * 180. || lo < 0.06 * a.power().min(b.power()) {
+                0.
+            } else {
+                lo / hi.max(1.)
+            }
+        })
+        .sum::<f32>()
+        * HOP as f32
+        / RATE as f32
+}
+
+fn bass_dip(stems: &Stems, pivot: f32) -> f32 {
+    let n = stems.blocks.len();
+    let at = (n as f32 * pivot).round() as usize;
+    if at < 12 || at + 12 > n {
+        return 0.;
+    }
+    let energy = |range: std::ops::Range<usize>| {
+        let len = range.len() as f32;
+        stems.blocks[range]
+            .iter()
+            .map(|[a, b]| a.low + b.low)
+            .sum::<f32>()
+            / len
+    };
+    let before = energy(at - 12..at - 6);
+    let after = energy(at + 6..at + 12);
+    let floor = (at - 5..at + 2)
+        .map(|i| energy(i..i + 4))
+        .fold(f32::INFINITY, f32::min);
+    let reference = before.min(after);
+    if reference < 180. * 180. {
+        return 0.;
+    }
+    (10. * (reference / floor.max(1.)).log10()).max(0.)
+}
+
+// A more definite low-end transfer follows the already selected cue.
+// Never retime, change the source ranges, boost bass or alter main faders.
+pub(in crate::audio::crossfade) fn focus_bass(
+    plan: &mut Plan,
+    tail: &[u8],
+    head: &[u8],
+    levels: &Levels,
+) {
+    if plan.frames < 2 * RATE
+        || plan.info["bass"] != true
+        || plan.info.get("vocal_after").is_some()
+        || plan.info.get("loop_beats").is_some()
+        || plan.info.get("mix_reference").is_some()
+        || plan.info["volume_mode"] == "carry"
+        || plan.target() + RATE > tail.len() / FRAME
+    {
+        return;
+    }
+    let Some(pivot) = plan.info["pivot"].as_f64().filter(|v| v.is_finite()) else {
+        return;
+    };
+    let Some(old_width) = plan.info["bass_width"]
+        .as_f64()
+        .filter(|v| v.is_finite() && *v > 0.)
+    else {
+        return;
+    };
+    let seconds = plan.frames as f32 / RATE as f32;
+    let rhythmic = plan.info["matched"] == true || plan.info["dj_strategy"] == "relay";
+    let width_seconds = if rhythmic {
+        plan.info["bpm_in"]
+            .as_f64()
+            .filter(|v| *v > 0.)
+            .map_or(0.20, |bpm| (0.36 * 60. / bpm).clamp(0.075, 0.22)) as f32
+    } else {
+        0.38
+    };
+    let width = (width_seconds / seconds).clamp(0.015, 0.22);
+    let anchor = if rhythmic {
+        // The existing rhythmic exchange finishes on the incoming attack.
+        let end = (pivot + old_width * 0.5) as f32;
+        plan.center_beat
+            .filter(|(t, _)| (*t - end).abs() < 0.09)
+            .map_or(end, |p| p.0)
+    } else {
+        pivot as f32
+    };
+    if !(0.18..=0.82).contains(&anchor) {
+        return;
+    }
+    let new_pivot = if rhythmic {
+        anchor - width * 0.5
+    } else {
+        anchor
+    };
+    // Avoid even a private render when already only one bass is audible.
+    let overlap = plan
+        .curve
+        .iter()
+        .map(|[a, b, x, y]| {
+            let lo = (a - x).min(b - y).max(0.);
+            lo * lo
+        })
+        .sum::<f32>()
+        / plan.curve.len() as f32
+        * seconds;
+    if overlap < 0.045 {
+        return;
+    }
+    let old = Trial::measure(plan, tail, head, levels);
+    let clash = bass_overlap(&old.stems);
+    if clash < 0.08 {
+        return;
+    }
+    let mut candidate = plan.clone();
+    let n = candidate.curve.len() - 1;
+    for (i, [a, b, x, y]) in candidate.curve.iter_mut().enumerate() {
+        let t = i as f32 / n as f32;
+        let k = smooth(0.5 + (t - new_pivot) / width);
+        let (input, output) = (k * std::f32::consts::FRAC_PI_2).sin_cos();
+        *x = *a * (1. - output);
+        *y = *b * (1. - input);
+    }
+    candidate.info["pivot"] = new_pivot.into();
+    candidate.info["bass_width"] = width.into();
+    if candidate.info["eq_mode"] != "three_band" {
+        candidate.info["eq_mode"] = (if new_pivot < 0.38 {
+            "early"
+        } else if new_pivot > 0.62 {
+            "late"
+        } else {
+            "middle"
+        })
+        .into();
+    }
+    let check = Trial::measure(&candidate, tail, head, levels);
+    let remaining = bass_overlap(&check.stems);
+    if remaining + 0.04 < clash
+        && remaining < 0.85 * clash
+        && bass_dip(&check.stems, new_pivot) <= bass_dip(&old.stems, new_pivot) + 0.6
+        && check.cost <= old.cost + 0.25
+        && check
+            .steps
+            .iter()
+            .zip(old.steps)
+            .all(|(&x, y)| x <= y + 0.40)
+        && check.jump <= old.jump + 0.08
+        && check.collision <= old.collision + 0.02
+        && check.stems.peak <= old.stems.peak.max(31000.)
+    {
+        candidate.info["bass_focus"] = true.into();
+        *plan = candidate;
+    }
+}
+
 pub(in crate::audio::crossfade) fn audition(
     plan: &mut Plan,
     tail: &[u8],

@@ -189,7 +189,29 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
             assert!(e.snapshot()["now"]["transition"]["exit"].is_array());
         }
         assert_eq!(e.forecast_exit(), Some(forecast));
-        e.paused = true;
+        // A seek close to the cached join leaves only a fraction of the
+        // original song but all the samples needed to perform this mix.
+        let join = forecast.0.0;
+        e.command(&json!({"cmd":"seek","t":join-0.8}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        let after = e.active_transition(true);
+        assert_eq!(after["key"], graph["key"]);
+        assert_eq!(after["preview"]["bass"], graph["preview"]["bass"]);
+        assert_eq!(after["preview"]["envelope"], graph["preview"]["envelope"]);
+        assert_eq!(after["preview"]["seconds"], graph["preview"]["seconds"]);
+        // Jumping into the planned overlap is different: do not advertise
+        // the old plan as if its first mixed frame were still ahead.
+        e.command(&json!({"cmd":"seek","t":join+0.1}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_ne!(e.active_transition(true)["status"], "prepared");
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        e.command(&json!({"cmd":"seek","t":0.}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        e.command(&json!({"cmd":"pause"}));
+        assert!(e.paused);
         e.prepare_pairs(std::slice::from_ref(&next));
         assert_eq!(e.endings.1.jobs[0].task.id(), job);
         assert_eq!(e.forecast_exit(), Some(forecast));
@@ -200,6 +222,15 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     let (a, t) = read(read_side(&rows[0]), 0., true).await.unwrap();
     let (b, u) = read(read_side(&rows[1]), 0., false).await.unwrap();
     assert_eq!(ready.for_click(&a, &b, t, u).unwrap().info, ready.plan.info);
+    let verified = Arc::new(PreparedPair::new(ready.plan.clone(), &a, &b).unwrap());
+    {
+        let mut e = app.inner.lock();
+        e.remember_pair(&rows[0], &rows[1], CueHints::default(), verified.clone());
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+    }
+    assert!(Arc::ptr_eq(&warm().unwrap(), &verified));
+
     assert!(
         app.inner
             .lock()

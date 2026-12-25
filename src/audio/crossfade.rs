@@ -93,6 +93,7 @@ impl Drop for ExitMarker {
         let mut b = self.0.buffers.lock();
         b.planned_exit = None;
         b.planned_graph = None;
+        b.planned_pair = None;
     }
 }
 
@@ -153,7 +154,8 @@ impl Playback {
         smart: bool,
         incoming: Option<&LiveGain>,
         hints: CueHints,
-        prepared: Option<Arc<PreparedPair>>,
+        source_duration: f64,
+        prepared: Option<(Arc<PreparedPair>, f64)>,
     ) -> Option<Plan> {
         // A cancelled spawn_blocking cannot stop DSP already in progress.
         // Wait asynchronously before cloning PCM; a new generation shares
@@ -174,20 +176,19 @@ impl Playback {
         };
         let head = head.to_vec();
         let incoming = incoming.map(|g| g.0.lock().clone());
-        let plan = tokio::task::spawn_blocking(move || {
+        let (plan, saved) = tokio::task::spawn_blocking(move || {
             let _slot = slot;
-            // The live normalizer depends on all audio heard so far.
-            // Only reuse a fixed-gain pair on the matching stereo samples.
-            if smart
-                && !hints.preserve_edges
-                && outgoing.is_none()
-                && incoming.is_none()
-                && let Some(prepared) = prepared
-                && let Some(plan) = prepared.reuse(&tail, &head, max, length)
+            // A live normalizer can change across a seek. Only fixed-gain
+            // PCM may keep a confirmed plan with its exact edge hashes.
+            let fixed = smart && !hints.preserve_edges && outgoing.is_none() && incoming.is_none();
+            if fixed
+                && let Some((prepared, duration)) = prepared
+                && let Some(plan) =
+                    prepared.reuse_after_seek(&tail, &head, duration, hints.incoming_seconds)
             {
-                return Some(plan);
+                return Some((plan, Some(prepared)));
             }
-            Plan::prepare(
+            let plan = Plan::prepare(
                 &tail,
                 &head,
                 max,
@@ -195,13 +196,37 @@ impl Playback {
                 smart,
                 hints,
                 (outgoing, incoming),
-            )
+            )?;
+            let saved = if fixed
+                && source_duration.is_finite()
+                && source_duration > plan.target() as f64 / RATE as f64
+            {
+                let mut copy = plan.clone();
+                copy.info["join"] = (source_duration - copy.target() as f64 / RATE as f64).into();
+                copy.info["seconds"] = (copy.frames as f64 / RATE as f64).into();
+                PreparedPair::new(copy, &tail, &head).map(Arc::new)
+            } else {
+                None
+            };
+            Some((plan, saved))
         })
         .await
         .ok()??;
-        self.wait_fade_graph(plan.exit_window(), Some(plan.transition_graph()))
+        let graph = if let Some(pair) = &saved {
+            TransitionGraph {
+                revision: pair.revision,
+                report: Arc::new(plan.graph_report()),
+            }
+        } else {
+            plan.transition_graph()
+        };
+        self.wait_fade_graph(plan.exit_window(), Some(graph), saved.map(|p| (p, hints)))
             .await;
         Some(plan)
+    }
+
+    pub(crate) fn planned_pair(&self) -> Option<(Arc<PreparedPair>, CueHints)> {
+        self.buffers.lock().planned_pair.clone()
     }
 
     pub(crate) fn planned_graph(&self) -> Option<TransitionGraph> {
@@ -209,10 +234,15 @@ impl Playback {
     }
 
     pub(crate) async fn wait_fade(&self, window: (usize, usize)) {
-        self.wait_fade_graph(window, None).await;
+        self.wait_fade_graph(window, None, None).await;
     }
 
-    async fn wait_fade_graph(&self, (target, cut): (usize, usize), graph: Option<TransitionGraph>) {
+    async fn wait_fade_graph(
+        &self,
+        (target, cut): (usize, usize),
+        graph: Option<TransitionGraph>,
+        pair: Option<(Arc<PreparedPair>, CueHints)>,
+    ) {
         let _marker = ExitMarker(self.clone());
         {
             let mut b = self.buffers.lock();
@@ -223,6 +253,7 @@ impl Playback {
                 cut as f64 / RATE as f64,
             ));
             b.planned_graph = graph;
+            b.planned_pair = pair;
         }
         self.wait_remaining_frames(target).await;
     }
@@ -290,7 +321,7 @@ impl Plan {
             return Self::prepare_base(tail, head, max, length, smart, hints, levels);
         }
         let mut plan = Self::prepare_base(tail, head, max, length, smart, hints, levels.clone())?;
-        if let Some(mut other) = analysis::dj::choose(
+        if let Some(other) = analysis::dj::choose(
             &plan,
             tail,
             head,
@@ -299,9 +330,10 @@ impl Plan {
             hints.incoming_seconds,
             &levels,
         ) {
-            other.record_envelope();
             plan = other;
         }
+        strategy::focus_bass(&mut plan, tail, head, &levels);
+        plan.record_envelope();
         Some(plan)
     }
 
@@ -619,6 +651,7 @@ impl Plan {
                 "dj_beats",
                 "dj_improvement",
                 "dj_sync_error_ms",
+                "bass_focus",
                 "pivot",
                 "bass_width",
             ] {

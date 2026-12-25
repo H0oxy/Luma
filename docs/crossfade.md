@@ -415,3 +415,25 @@ attempt. The one-worker budget remains enforced across cancellation.
 
 The fade settings include a shortcut to the upcoming graph in the main
 player. The mobile graph and settings switches have 44 px touch targets.
+
+## Seeking across a prepared musical handoff
+
+The full-recording one-third budget applies when choosing a new plan.
+A seek before an already selected source-frame join may reuse that plan
+even when the remaining segment is less than three times its audible
+overlap. For example, a 5.3 s overlap plus a 14.9 s discarded outro fits
+within a 25 s remaining segment of a 198 s recording.
+
+Require the full planned tail plus the existing half-second fingerprint
+margin, the original duration and incoming-scope limits, and unchanged
+queue, cues, cache file identities, fixed gains and actual PCM fingerprints.
+Read enough of the standby to check the original intro, overlap and gain
+recovery. If a seek crosses the join, or the real samples or live level
+contract differ, the normal shorter-segment planner remains the fallback.
+The paid-listening threshold is still rechecked before a transition.
+
+A fixed-gain confirmed playback plan can replace its speculative cached
+pair in the existing job before seeking or pausing, using the original input stamp. The active graph
+uses the same plan revision across confirmed and preliminary states and
+reuses its one compact report in the panel. No per-seek planner or
+additional decoder is created.

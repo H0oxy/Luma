@@ -239,10 +239,6 @@ impl Engine {
         let budget = segment.min(known_span.unwrap_or(segment)) / 3.;
         let overlap = limit.min(budget).min(paid_budget);
         let minimum = if smart { 0.4 } else { 0.05 };
-        if overlap < minimum {
-            return fallback();
-        }
-
         if let Some(next) = next {
             if let Some((target, cut)) = self.auto_target(next) {
                 let target = crate::audio::pcm_time(target * 4).0;
@@ -265,6 +261,9 @@ impl Engine {
             {
                 return Some((range, "prepared"));
             }
+        }
+        if overlap < minimum {
+            return fallback();
         }
         // Until stereo PCM confirms the cut, only advertise an upper bound
         // on overlap, not a fictional exact intro/outro cut.
@@ -345,7 +344,7 @@ impl Engine {
                 .filter(|_| self.live_exit_current())
             {
                 status = "live";
-                revision = format!("live:{}", graph.revision);
+                revision = format!("pair:{}", graph.revision);
                 if include_report {
                     report = Some((*graph.report).clone());
                 }
@@ -366,7 +365,7 @@ impl Engine {
                     paid_budget,
                 ) {
                     status = "prepared";
-                    revision = format!("prepared:{}", prepared.revision);
+                    revision = format!("pair:{}", prepared.revision);
                     if include_report {
                         report = Some(prepared.plan.graph_report());
                     }
@@ -410,12 +409,15 @@ impl Engine {
             title_in,
             status,
             reason,
-            revision,
+            &revision,
         )
             .hash(&mut token);
         let key = format!("{:016x}", token.finish());
         let mut view = json!({"key":key,"status":status,"reason":reason,"title_out":title_out,"title_in":title_in,
             "ready":matches!(status,"prepared"|"live")});
+        if revision.starts_with("pair:") {
+            view["plan_revision"] = json!(revision);
+        }
         if let Some(mut report) = report {
             report["title_out"] = json!(title_out);
             report["title_in"] = json!(title_in);
@@ -486,6 +488,30 @@ impl Engine {
     }
 
     // An unopened next source must never make the outgoing volume jump.
+    // Preserve the actual confirmed plan before a seek drops its decoder.
+    // A changed queue head, settings or input stamp cannot promote it.
+    pub(in crate::engine) fn remember_live_mix(&mut self) {
+        if !self.live_exit_current() {
+            return;
+        }
+        let Some((pair, hints)) = self.playback.planned_pair() else {
+            return;
+        };
+        let Some(old) = self.current.as_ref().filter(|a| a.audio_key() == a.key()) else {
+            return;
+        };
+        let Some(next) = self
+            .pending_mix
+            .as_ref()
+            .map(|m| &m.item)
+            .filter(|b| b.audio_key() == b.key())
+        else {
+            return;
+        };
+        let (old, next) = (old.meta.clone(), next.meta.clone());
+        self.remember_pair(&old, &next, hints, pair);
+    }
+
     pub(super) fn soften_automatic_end(&self) {
         if self.target().is_none() && (!self.orders.is_empty() || self.lib.peek().is_some()) {
             self.playback.soften_end(self.switch_fade_ms());
@@ -903,9 +929,6 @@ pub(super) async fn drain(
                     let budget = length.min(span) / 3.;
                     let duration = limit.min(budget);
                     let minimum = if smart { 0.4 } else { 0.05 };
-                    if duration < minimum {
-                        return None;
-                    }
                     let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
                     let hints = CueHints {
                         reference: if preserve_edges { None } else { reference },
@@ -914,9 +937,28 @@ pub(super) async fn drain(
                         incoming_seconds: span,
                         preserve_edges,
                     };
+                    let prepared = if smart && !preserve_edges && start.live_gain.is_none() {
+                        let e = inner.lock();
+                        let source_duration = e.position + length;
+                        e.current.as_ref().and_then(|a| {
+                            if a.live_gain.is_some() { return None; }
+                            let pair = e.prepared_mix(&a.meta, &item.meta, hints)?;
+                            let (join, end, _) = pair.display_exit(source_duration, length, span)?;
+                            if a.is_request() && !matches!(a.origin, Origin::Test)
+                                && end - join > (a.heard + length - REFUND_BEFORE).max(0.) {
+                                return None;
+                            }
+                            Some((pair, source_duration))
+                        })
+                    } else { None };
+                    if duration < minimum && prepared.is_none() {
+                        return None;
+                    }
                     let bytes = if start.expected > 0. {
                         let head = head_seconds(smart, duration, budget, span, mark)
-                            .max(reference.map_or(0., Reference::head));
+                            .max(reference.map_or(0., Reference::head))
+                            // head_bytes already adds a second of context.
+                            .max(prepared.as_ref().map_or(0., |(p,_)| (p.required_head_seconds() - 0.99).max(0.)));
                         start.pcm.head(head, mark).await?
                     } else {
                         start.pcm.buffered_head()
@@ -934,13 +976,8 @@ pub(super) async fn drain(
                         tap.feed(bytes);
                     }
                     let window = if smart { budget } else { duration };
-                    let prepared = if smart && start.live_gain.is_none() {
-                        let e = inner.lock();
-                        e.current.as_ref().and_then(|a| e.prepared_mix(&a.meta, &item.meta, hints))
-                    } else {
-                        None
-                    };
-                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, prepared).await?;
+                    let source_duration = inner.lock().position + length;
+                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, source_duration, prepared).await?;
                     start.capture = capture;
                     Some(plan)
                 }.await;
