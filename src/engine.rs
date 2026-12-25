@@ -47,6 +47,7 @@ struct Preload {
     item: Entry,
     task: tokio::task::JoinHandle<()>,
     promoted: tokio::sync::watch::Sender<bool>,
+    cached_once: bool,
 }
 
 // Earlier interruptions retain playback coordinates, never a decoder or PCM.
@@ -1081,10 +1082,14 @@ impl Engine {
         let mut old = std::mem::take(&mut self.upcoming);
         for (index, item) in next.into_iter().enumerate() {
             if let Some(i) = old.iter().position(|job| job.item.id == item.id) {
-                let job = old.swap_remove(i);
-                // A cancelled selection can re-enter lookahead after it was
-                // promoted but before the full-file copy ever started.
-                if !*job.promoted.borrow() {
+                let mut job = old.swap_remove(i);
+                // A cached copy can disappear during a rapid Next/Previous
+                // sequence. Refill that slot once it is missing, but do not
+                // restart a never-successful network lookup on every wake.
+                let cached = self.cache.file(&item.audio_key()).is_some();
+                let evicted = job.cached_once && !cached;
+                job.cached_once |= cached;
+                if !*job.promoted.borrow() && !evicted {
                     self.upcoming.push(job);
                     continue;
                 }
@@ -1098,6 +1103,7 @@ impl Engine {
             let settings = self.s.clone();
             let changed = self.changed.clone();
             let pending = item.clone();
+            let cached_once = cache.file(&item.audio_key()).is_some();
             let (promoted, priority) = tokio::sync::watch::channel(false);
             let task = tokio::spawn(async move {
                 if cache.file(&pending.audio_key()).is_some() {
@@ -1151,6 +1157,7 @@ impl Engine {
                 item,
                 task,
                 promoted,
+                cached_once,
             });
         }
         for job in old {
@@ -2065,7 +2072,7 @@ async fn run_playback(inner: Shared) {
             } else {
                 e.cache.prioritize(String::new());
                 e.cache.prime(Vec::new());
-                e.endings.clear();
+                e.endings.pause();
             }
             (!e.paused && e.current.is_some()).then_some(e.generation)
         };

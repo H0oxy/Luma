@@ -19,7 +19,7 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
 fn ffmpeg() -> Command {
@@ -811,9 +811,13 @@ impl Standby {
 
 impl Data {
     fn oldest_idle(&self) -> Option<usize> {
+        let idle = |c: &Cached| Arc::strong_count(&c.path) == 1;
+        // Prefer leaving the current lookahead's completed copies in the
+        // cache. Fall back to the ordinary eviction when space is tight.
         self.ready
             .iter()
-            .position(|c| Arc::strong_count(&c.path) == 1)
+            .position(|c| idle(c) && !self.next.iter().any(|n| n.key == c.key))
+            .or_else(|| self.ready.iter().position(idle))
     }
 
     fn store_copy(&mut self, copy: Cached) {
@@ -981,14 +985,39 @@ impl Cache {
 
     // Normalization finishes after file publication. A queued transition
     // must not occupy a decoder slot while waiting for the gain pass.
-    pub(crate) async fn wait_for_gain(&self, key: &str) {
-        loop {
-            let changed = self.downloaded.notified();
+    pub(crate) async fn ensure_cached_gain(self: &Arc<Self>, key: &str) -> bool {
+        for _ in 0..2 {
             if self.gain(key).is_some() {
-                return;
+                return true;
             }
-            changed.await;
+            let Some(copy) = self.file(key) else {
+                return false;
+            };
+            // Reuse the verified copy and coalesce equal gain jobs.
+            // If it was removed from the cache, do not download on behalf
+            // of a speculative planner.
+            self.fetch_inner(key.to_owned(), copy.track.clone(), copy.seconds, true, true);
+            drop(copy);
+            loop {
+                let changed = self.downloaded.notified();
+                let busy = {
+                    let data = self.data.lock();
+                    if data.gains[key].as_f64().is_some() {
+                        return true;
+                    }
+                    data.busy.get(key).is_some_and(|job| !job.is_finished())
+                };
+                if !busy {
+                    break;
+                }
+                // Failed FFmpeg measurement does not publish a gain.
+                tokio::select! {
+                    _ = changed => {},
+                    _ = sleep(Duration::from_millis(250)) => {},
+                }
+            }
         }
+        false
     }
 
     pub fn invalidate(&self, key: &str) {
@@ -1120,12 +1149,26 @@ impl Cache {
     }
 
     pub fn fetch(self: &Arc<Self>, key: String, track: Arc<Track>, expected: f64, normalize: bool) {
+        self.fetch_inner(key, track, expected, normalize, false);
+    }
+
+    fn fetch_inner(
+        self: &Arc<Self>,
+        key: String,
+        track: Arc<Track>,
+        expected: f64,
+        normalize: bool,
+        cached_only: bool,
+    ) {
         let mut d = self.data.lock();
         let cached = d
             .ready
             .iter()
             .find(|item| item.key == key)
             .map(|c| c.path.clone());
+        if cached_only && cached.is_none() {
+            return;
+        }
         let measure = normalize && d.gains[&key].is_null();
         if (cached.is_some() && !measure) || d.busy.get(&key).is_some_and(|job| !job.is_finished())
         {
@@ -1517,6 +1560,20 @@ mod tests {
             insert(id);
         }
         let playing = cache.file("0").unwrap();
+        {
+            // Check the eviction priority without opening a standby
+            // decoder for this deliberately empty test cache file.
+            let mut data = cache.data.lock();
+            data.next = vec![Next {
+                key: "1".into(),
+                position: 0.,
+                gain: None,
+                remote: None,
+                draining: false,
+            }];
+            assert_eq!(data.ready[data.oldest_idle().unwrap()].key, "2");
+            data.next.clear();
+        }
         insert(12);
         assert!(Arc::ptr_eq(&playing.path, &cache.file("0").unwrap().path));
         assert!(cache.file("1").is_none());

@@ -98,7 +98,10 @@ impl Engine {
     }
 
     pub(super) fn reference(&self, next: &Entry) -> Option<Reference> {
-        let old = self.current.as_ref()?;
+        self.reference_for(self.current.as_ref()?, next)
+    }
+
+    pub(super) fn reference_for(&self, old: &Entry, next: &Entry) -> Option<Reference> {
         let pid = match &old.origin {
             Origin::Playlist(pid) | Origin::Replay(Some(pid)) => pid,
             _ => return None,
@@ -153,6 +156,10 @@ impl Engine {
         {
             return cue(item, &row["mix_outro"]).max(self.cached_edge(item, false));
         }
+        self.mix_outro(item)
+    }
+
+    pub(super) fn mix_outro(&self, item: &Entry) -> f64 {
         cue(item, &item.meta["mix_outro"]).max(self.cached_edge(item, false))
     }
 
@@ -550,6 +557,35 @@ impl Engine {
                 status = "no_overlap";
             } else if self.paused {
                 status = "paused_pending";
+            } else if smart
+                && (!gapless(&self.s)
+                    || resume > 0.
+                    || next.is_some_and(|n| {
+                        n.heard > 0.
+                            || protect_request_intro(n, span)
+                            || old.audio_key() != old.key()
+                            || n.audio_key() != n.key()
+                            || self.pair_unavailable(old, n)
+                    }))
+            {
+                // A failed or inapplicable preview must not look like a
+                // calculation which is still running. The live planner
+                // will check the actual decoded frames at the handoff.
+                status = "awaiting_live";
+            } else if smart {
+                let keys = [
+                    old.audio_key(),
+                    next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key),
+                ];
+                reason = if keys.iter().any(|key| self.cache.file(key).is_none()) {
+                    "files"
+                } else if self.s["normalize"] == true
+                    && keys.iter().any(|key| self.cache.gain(key).is_none())
+                {
+                    "gain"
+                } else {
+                    ""
+                };
             }
         }
         let title_out = string(&old.meta, "title");

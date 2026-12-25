@@ -64,21 +64,31 @@ plus the mixed seconds, then show the next pair.
 
 ## Queue lookahead
 
-For smart crossfades, use the same predicted queue as the temporary
-ending scans. Consider adjacent pairs from the current song through the
-next three to five positions. Ignore requests, alternate recordings,
-repeats and resumed successors. Keep unchanged neighbors when editing
-the queue. Discard missing pairs on the next prediction and clear the
-whole set when paused or disabled.
+For smart crossfades, use the same predicted queue as media prefetch.
+Prepare adjacent ordered pairs from the current song through the next
+three to five positions (up to five pairs for six recordings). Ordinary
+ending scans still cover only the current and nearest successor. Include
+natural handoffs across all queue origins; skip alternate recordings,
+repeats, resumed successors and protected request edges. The future
+outgoing cue belongs to its own playlist row/profile, not the current
+song. Keep unchanged pairs when editing or advancing the queue. Keep at
+most three recently removed verified ready jobs for quick Next/Previous,
+along with the existing last confirmed live pair. A pause or imminent
+request cancels pending work, not completed decisions. Disabling smart
+or gapless mode clears the set.
 
-Wait for both completed local copies without starting network work or
-pinning a file while its neighbor downloads. Let initial playback and
-loudness measurement go first. A normalized pair waits for both gain
-notifications before acquiring the worker or a decoder slot. Read one
-window at a time through the
-existing background decoder budget. Only one pair can decode or render
-at a time. A cancelled blocking render keeps its worker permit until it
-returns and cannot publish to a replacement job.
+Wait for both completed local copies without new network work or
+pinning a file while its neighbor downloads. If a cached recording lacks
+its fixed gain, request the existing local loudness measurement; coalesce
+equal requests and retry a failed pass once. Wait for gains before
+acquiring the shared decoder budget and single pair worker. Ready inputs
+need no unconditional sleep. Read one window at a time. Only one pair
+can decode or render at a time, while ready cached edges can be prepared
+even if another edge is waiting for a file. A cancelled blocking render
+keeps its worker permit until it returns, and cannot publish to a
+replacement job. Keep upcoming cache files preferentially, and refill
+an evicted previously completed prefetch slot without retrying a never
+successful lookup on every wake.
 
 Each result keeps the plan, waveform and two PCM fingerprints. It
 retains no open decoder or source file. A retimed plan can keep up to
@@ -88,6 +98,10 @@ using the plan. Normal playback checks the actual decoder windows after
 EOF and keeps its normal transport and queue checks. Changed files, cues,
 gains, insufficient remaining audio or live normalization require the
 usual on-demand calculation. Playback never waits for a pending job.
+The panel distinguishes missing files, pending loudness and actual
+planning. If a plan failed for unchanged inputs or cannot currently be
+used, it reports a live calculation at the transition instead of an
+endless preparation message. Ready plans notify the panel immediately.
 
 ## Duration
 
@@ -115,6 +129,14 @@ pause, length limits, altered samples and partial buffers. The optional
 `cached_pair_is_ready_offline_and_expires_with_a_file` fixture uses
 FFmpeg, two local WAV recordings and a stopped loopback server to check
 both graph preparation and invalidation on file eviction.
+The six-copy offline fixture prepares five ordered edges in 1.09 s in
+an optimized local run with 16 s synthetic WAVs. It advances, goes back
+and pauses, checks the same prepared plan identities without reanalysis,
+and rejects only the edges touching an invalidated file. The result
+measures the preparation of already downloaded short fixtures, not a
+guarantee for long recordings or network downloads. A separate offline
+fixture verifies automatic measurement of missing normalized gains and
+an explicit live-calculation status after a failed plan.
 
 ## What the recording illustrates
 

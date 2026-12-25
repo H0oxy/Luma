@@ -1,5 +1,5 @@
 //! Prepare plans, not five pairs of open decoders. Each task follows one
-//! ordered edge of the current personal queue until either end changes.
+//! ordered edge of the predicted queue until either end changes.
 use super::*;
 use crate::{
     audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_preview_with_cues},
@@ -31,23 +31,51 @@ impl Pair {
         }
     }
 
-    fn gains(&self, cache: &Cache) -> Option<[f64; 2]> {
+    fn gain_options(&self, cache: &Cache) -> [Option<f64>; 2] {
         if self.normalize {
-            Some([cache.gain(&self.keys[0])?, cache.gain(&self.keys[1])?])
+            self.keys.each_ref().map(|key| cache.gain(key))
         } else {
-            Some([0.; 2])
+            [Some(0.); 2]
         }
     }
+
+    fn gains(&self, cache: &Cache) -> Option<[f64; 2]> {
+        let [a, b] = self.gain_options(cache);
+        Some([a?, b?])
+    }
+}
+
+fn files_match(files: &[Weak<crate::media::CacheFile>; 2], key: &Pair, cache: &Cache) -> bool {
+    key.keys.iter().zip(files).all(|(k, f)| {
+        cache
+            .file(k)
+            .is_some_and(|c| Arc::as_ptr(&c.path) == f.as_ptr())
+    })
 }
 
 impl PairInputs {
     fn valid(&self, key: &Pair, cache: &Cache) -> bool {
-        key.gains(cache) == Some(self.gains)
-            && key.keys.iter().zip(&self.files).all(|(k, f)| {
-                cache
-                    .file(k)
-                    .is_some_and(|c| Arc::as_ptr(&c.path) == f.as_ptr())
-            })
+        key.gains(cache) == Some(self.gains) && files_match(&self.files, key, cache)
+    }
+}
+
+// A failed loudness pass is a real attempted input too. Do not retry
+// on every UI update, but re-enable the edge when a file or gain changes.
+struct Attempt {
+    files: [Weak<crate::media::CacheFile>; 2],
+    gains: [Option<f64>; 2],
+}
+
+impl Attempt {
+    fn new(a: &Cached, b: &Cached, key: &Pair, cache: &Cache) -> Self {
+        Self {
+            files: [&a.path, &b.path].map(Arc::downgrade),
+            gains: key.gain_options(cache),
+        }
+    }
+
+    fn valid(&self, key: &Pair, cache: &Cache) -> bool {
+        self.gains == key.gain_options(cache) && files_match(&self.files, key, cache)
     }
 }
 
@@ -66,7 +94,7 @@ impl Ready {
 
 struct Job {
     key: Pair,
-    attempted: Arc<OnceLock<PairInputs>>,
+    attempted: Arc<OnceLock<Attempt>>,
     result: Arc<OnceLock<Ready>>,
     task: tokio::task::JoinHandle<()>,
     alive: Arc<()>,
@@ -110,6 +138,9 @@ struct Retained {
 
 pub(super) struct Pairs {
     jobs: Vec<Job>,
+    // A small verified history covers quick Next/Previous without pinning
+    // decoders or downloads. Pending, obsolete tasks are never retained.
+    recent: Vec<Job>,
     retained: Option<Retained>,
     previous: Option<(Pair, Ready)>,
     live: Option<(u64, [String; 2], Weak<()>)>,
@@ -120,6 +151,7 @@ impl Default for Pairs {
     fn default() -> Self {
         Self {
             jobs: Vec::new(),
+            recent: Vec::new(),
             retained: None,
             previous: None,
             live: None,
@@ -131,8 +163,14 @@ impl Default for Pairs {
 impl Pairs {
     pub(super) fn clear(&mut self) {
         self.jobs.clear();
+        self.recent.clear();
         self.retained = None;
         self.previous = None;
+        self.live = None;
+    }
+
+    pub(super) fn pause(&mut self) {
+        self.jobs.retain(|job| job.result.get().is_some());
         self.live = None;
     }
 }
@@ -168,10 +206,31 @@ impl Engine {
         {
             return Some(ready.prepared.clone());
         }
-        let ready = queue.jobs.iter().find(|job| job.key == key)?.result.get()?;
-        ready
-            .valid(&key, &self.cache)
-            .then(|| ready.prepared.clone())
+        queue.jobs.iter().chain(&queue.recent).find_map(|job| {
+            let ready = job.result.get()?;
+            (job.key == key && ready.valid(&key, &self.cache)).then(|| ready.prepared.clone())
+        })
+    }
+
+    pub(in crate::engine::playback) fn pair_unavailable(&self, old: &Entry, next: &Entry) -> bool {
+        let hints = CueHints {
+            intro: self.mix_intro(next),
+            outro: self.current_outro(),
+            reference: self.reference_for(old, next),
+            deep_entry: super::super::crossfade::deep_entry(old, next),
+            ..Default::default()
+        };
+        let key = Pair::new(&old.meta, &next.meta, hints, self.s["normalize"] == true);
+        self.prepared_mix(&old.meta, &next.meta, hints).is_some()
+            || self.endings.1.jobs.iter().any(|job| {
+                job.key == key
+                    && job.task.is_finished()
+                    && job.result.get().is_none()
+                    && job
+                        .attempted
+                        .get()
+                        .is_some_and(|attempt| attempt.valid(&key, &self.cache))
+            })
     }
 
     // A real fixed-gain playback plan is stronger evidence than the
@@ -240,11 +299,16 @@ impl Engine {
     }
 
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
-        if self.immediate().is_some()
-            || self.s["crossfade_gapless"] == false
+        if self.s["crossfade_gapless"] == false
             || self.s["crossfade_seconds"].as_u64().unwrap_or_default() == 0
         {
             self.endings.1.clear();
+            return;
+        }
+        if self.immediate().is_some() {
+            // The imminent request owns the network. Keep completed plans
+            // for the next prediction instead of discarding all of them.
+            self.endings.1.pause();
             return;
         }
         if self
@@ -257,32 +321,49 @@ impl Engine {
             self.endings.1.retained = None;
         }
         let mut previous = std::mem::take(&mut self.endings.1.jobs);
+        previous.append(&mut self.endings.1.recent);
         let Some(current) = self.current.as_ref() else {
             return;
         };
         let normalize = self.s["normalize"] == true;
-        for (from, b) in std::iter::once(current).zip(next.iter().take(1)) {
+        for (index, (from, b)) in std::iter::once(current)
+            .chain(next.iter())
+            .zip(next.iter().take(music::MAX_PREFETCH))
+            .enumerate()
+        {
+            let position = if index == 0 {
+                self.position
+            } else {
+                from.resume_at
+            };
             if [from, b].iter().any(|e| e.audio_key() != e.key())
                 || b.resume_at != 0.
                 || b.heard != 0.
                 // These handoffs cannot use a precomputed full edge plan.
                 || super::super::crossfade::protect_request_intro(b, self.display_duration(&b.meta,Some(b)).unwrap_or_default())
                 || from.is_request() && !matches!(from.origin, Origin::Test)
-                    && from.heard + (self.display_duration(&from.meta,Some(from)).unwrap_or_default() - self.position).max(0.) <= REFUND_BEFORE + 0.4
+                    && from.heard + (self.display_duration(&from.meta,Some(from)).unwrap_or_default() - position).max(0.) <= REFUND_BEFORE + 0.4
                 || from.audio_key() == b.audio_key()
             {
+                if index == 0 {
+                    self.endings.1.retained = None;
+                }
                 continue;
             }
             let hints = CueHints {
                 intro: self.mix_intro(b),
-                outro: self.current_outro(),
-                reference: self.reference(b),
+                outro: if index == 0 {
+                    self.current_outro()
+                } else {
+                    self.mix_outro(from)
+                },
+                reference: self.reference_for(from, b),
                 deep_entry: super::super::crossfade::deep_entry(from, b),
                 ..Default::default()
             };
             let key = Pair::new(&from.meta, &b.meta, hints, normalize);
             let queue = &mut self.endings.1;
-            if queue.retained.as_ref().is_some_and(|p| p.key != key) {
+            if index == 0 && queue.retained.as_ref().is_some_and(|p| p.key != key) {
                 queue.retained = None;
             }
             if queue
@@ -300,7 +381,7 @@ impl Engine {
                 .iter()
                 .position(|j| j.reusable(&key, &self.cache, self.paused))
             {
-                queue.jobs.push(previous.swap_remove(i));
+                queue.jobs.push(previous.remove(i));
                 continue;
             }
             if self.paused
@@ -318,14 +399,22 @@ impl Engine {
             let result = Arc::new(OnceLock::new());
             let attempted = Arc::new(OnceLock::new());
             let alive = Arc::new(());
-            let task = tokio::spawn(prepare_pair(
+            let work = prepare_pair(
                 self.cache.clone(),
                 queue.lane.clone(),
                 key.clone(),
                 attempted.clone(),
                 result.clone(),
                 Arc::downgrade(&alive),
-            ));
+                self.events.state_sender(),
+            );
+            let changed = self.changed.clone();
+            let task = tokio::spawn(async move {
+                work.await;
+                // Refresh the prediction after file/gain preparation has
+                // finished, including a terminal failure with known inputs.
+                changed.notify_one();
+            });
             queue.jobs.push(Job {
                 key,
                 attempted,
@@ -333,6 +422,22 @@ impl Engine {
                 task,
                 alive,
             });
+        }
+        // Recently removed ready edges are useful when the user jumps back
+        // or reorders the queue. They never hold cache files open. Bound
+        // retained audio (a retimed overlap may contain several MiB).
+        let queue = &mut self.endings.1;
+        queue.recent = previous
+            .into_iter()
+            .filter(|j| {
+                j.result.get().is_some_and(|r| r.valid(&j.key, &self.cache))
+                    && !queue.jobs.iter().any(|active| active.key == j.key)
+                    && j.key.normalize == normalize
+            })
+            .take(3)
+            .collect();
+        if next.is_empty() {
+            queue.retained = None;
         }
     }
 }
@@ -352,37 +457,55 @@ async fn prepare_pair(
     cache: Arc<Cache>,
     lane: Arc<Semaphore>,
     key: Pair,
-    attempted: Arc<OnceLock<PairInputs>>,
+    attempted: Arc<OnceLock<Attempt>>,
     result: Arc<OnceLock<Ready>>,
     alive: Weak<()>,
+    state: tokio::sync::watch::Sender<()>,
 ) {
-    // Drop file handles until both cache files and their gains are available.
-    // Wait for the shared decoder budget outside the local decode timeout.
-    // A long playlist scan is not a failed pair.
-    let cache = cache.as_ref();
-    let wait = |k| async move {
-        drop(cache.wait_for_file(k).await);
-        if key.normalize {
-            cache.wait_for_gain(k).await;
+    // Wait for the ordinary lookahead downloads; never open a network
+    // stream for a speculative pair. Cached files must also have gains
+    // when normalization is enabled (including after a quick seek/back).
+    let wait = |k: &str| {
+        let cache = cache.clone();
+        let normalize = key.normalize;
+        let k = k.to_owned();
+        async move {
+            drop(cache.wait_for_file(&k).await);
+            !normalize || cache.ensure_cached_gain(&k).await
         }
     };
     let (permit, inputs, a, b, slot) = loop {
-        tokio::join!(wait(&key.keys[0]), wait(&key.keys[1]));
-        sleep(Duration::from_millis(1100)).await;
+        let (left, right) = tokio::join!(wait(&key.keys[0]), wait(&key.keys[1]));
+        if !left || !right {
+            if let (Some(a), Some(b)) = (cache.file(&key.keys[0]), cache.file(&key.keys[1])) {
+                let attempt = Attempt::new(&a, &b, &key, &cache);
+                // A concurrent gain completion may have made this edge ready.
+                if attempt.gains.iter().any(Option::is_none) {
+                    let _ = attempted.set(attempt);
+                    return;
+                }
+            }
+            continue;
+        }
+        // All prerequisites are ready. No unconditional one-second debounce
+        // for cached successors; the single planner and analysis lane bound work.
         let permit = lane.clone().acquire_owned().await.unwrap();
         let slot = cache.analysis_slot().await;
         // A copy can have been evicted while awaiting the other file or
         // decoder slot. Release both permits and wait for the new copy.
         if let (Some(gains), Some(a), Some(b)) = (
-            key.gains(cache),
+            key.gains(&cache),
             cache.file(&key.keys[0]),
             cache.file(&key.keys[1]),
         ) {
             let inputs = PairInputs::new([&a.path, &b.path], gains);
+            let _ = attempted.set(Attempt {
+                files: inputs.files.clone(),
+                gains: inputs.gains.map(Some),
+            });
             break (permit, inputs, a, b, slot);
         }
     };
-    let _ = attempted.set(inputs.clone());
     let cue_file = b.path.clone();
     let decode = async {
         let left = read(a, inputs.gains[0], true).await?;
@@ -421,6 +544,9 @@ async fn prepare_pair(
             let _ = result.set(Ready {
                 prepared: Arc::new(prepared.with_inputs(Some(inputs))),
             });
+            // Push the new descriptor immediately, without a second
+            // decoder, browser poll or speculative playback wake.
+            let _ = state.send(());
         }
     })
     .await;

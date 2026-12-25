@@ -3676,6 +3676,16 @@ test("volume card switches to the actual next crossfade and ignores stale report
   assert.equal(graph.firstChild.firstChild.textContent,"A");
   assert.equal(graph.lastChild.firstChild.textContent,"B");
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+  state.active_transition={...state.active_transition,key:"A-B-files",reason:"files"};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/Ожидаем загрузку аудио/);
+  state.active_transition={...state.active_transition,key:"A-B-gain",reason:"gain"};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/Измеряем громкость треков/);
+  state.active_transition={...state.active_transition,key:"A-B-unavailable",status:"awaiting_live",reason:""};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/расчёт при переходе/);
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
   const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",bass_focus:true,
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
   state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true,plan_revision:"pair:1"};

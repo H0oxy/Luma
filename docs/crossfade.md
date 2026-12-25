@@ -30,12 +30,14 @@ no early completion or discarded frames. The same ramps can smooth a
 repeat, resume or other non-overlapping handoff. Both outputs receive
 the same envelope before ducking and individual volume controls.
 
-The player checks the current track and only the nearest next queue slot.
-Reuse numeric edge hints from the shared profile index; otherwise read up
-to 48 seconds from the end of the completed cache file at 8 kHz mono.
-Prepare at most one speculative stereo pair, on the existing worker lane.
-No extra media download is triggered for either check. Drop
-the temporary estimates and cancel pending reads on removal or pause.
+The player checks the current track and the nearest next queue slot
+for numeric ending hints from the shared profile index or up to 48 seconds
+of the completed cache file at 8 kHz mono. Smart preparation follows the
+existing 3-5-track media lookahead with up to five ordered stereo plans,
+one worker at a time; it retains a small verified recent-pair history.
+No extra media download is triggered for either check. Drop temporary
+estimates and cancel pending work on removal or pause; preserve valid
+ready pairs.
 Never request media for this check. A saved playlist outro or a quiet
 ending in the cache can extend the stereo buffer to 67 seconds. Both
 modes confirm the cut on stereo PCM. A second below both −46 dBFS and

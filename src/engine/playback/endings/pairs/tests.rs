@@ -16,7 +16,7 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     e.s["prefetch_count"] = json!(5);
     let mut next = e.lookahead();
     e.prepare_pairs(&next);
-    assert_eq!(e.endings.1.jobs.len(), 1);
+    assert_eq!(e.endings.1.jobs.len(), 5);
     let ids = |e: &Engine| {
         e.endings
             .1
@@ -28,25 +28,35 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     let old = ids(&e);
     next.swap(3, 4);
     e.prepare_pairs(&next);
-    assert_eq!(ids(&e), old);
+    assert_eq!(ids(&e)[..3], old[..3]);
+    assert!(ids(&e)[3..].iter().all(|id| !old.contains(id)));
+    let old = ids(&e);
     next.swap(0, 1);
     e.prepare_pairs(&next);
-    assert_ne!(ids(&e), old);
+    assert_eq!(ids(&e)[3..], old[3..]);
+    assert!(ids(&e)[..3].iter().all(|id| !old.contains(id)));
     let old = ids(&e);
     next[0].meta["mix_intro"] = json!(3.);
     e.prepare_pairs(&next);
-    assert_ne!(ids(&e), old);
+    assert_ne!(ids(&e)[0], old[0]);
+    assert_eq!(ids(&e)[1..], old[1..]);
+    let old = ids(&e);
+    next[0].meta["mix_outro"] = json!(4.);
+    e.prepare_pairs(&next);
+    assert_ne!(ids(&e)[1], old[1]);
+    assert_eq!(ids(&e)[0], old[0]);
+    assert_eq!(ids(&e)[2..], old[2..]);
     let old = ids(&e);
     next[0].origin = Origin::Test;
     e.prepare_pairs(&next);
     assert_eq!(ids(&e), old);
     e.s["normalize"] = json!(e.s["normalize"] != true);
     e.prepare_pairs(&next);
-    assert_ne!(ids(&e), old);
+    assert!(ids(&e).iter().all(|id| !old.contains(id)));
     next[0].origin = Origin::Order("short".into());
     next[0].meta["duration"] = json!(20.);
     e.prepare_pairs(&next);
-    assert!(ids(&e).is_empty());
+    assert_eq!(ids(&e).len(), 3); // exclude only edges around the protected request
     e.paused = true;
     e.prepare_pairs(&next);
     assert!(ids(&e).is_empty());
@@ -68,28 +78,31 @@ async fn live_pair_priority_suppresses_only_its_pending_edge_and_generation() {
     e.s["prefetch_count"] = json!(5);
     let next = e.lookahead();
     e.prepare_pairs(&next);
-    assert_eq!(e.endings.1.jobs.len(), 1);
+    let n = next.len();
+    assert_eq!(e.endings.1.jobs.len(), n);
     let pending = Arc::downgrade(&e.endings.1.jobs[0].alive);
+    let future = e.endings.1.jobs[1].task.id();
     let guard = e.prioritize_live_pair(&rows[0], &rows[1]);
-    assert!(e.endings.1.jobs.is_empty());
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
     assert_eq!(pending.strong_count(), 0);
     e.prepare_pairs(&next);
-    assert!(e.endings.1.jobs.is_empty());
+    assert_eq!(e.endings.1.jobs[0].task.id(), future);
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
 
     let mut changed = next.clone();
     changed.swap(0, 1);
     e.prepare_pairs(&changed);
-    assert_eq!(e.endings.1.jobs.len(), 1);
+    assert_eq!(e.endings.1.jobs.len(), n);
     e.prepare_pairs(&next);
-    assert!(e.endings.1.jobs.is_empty());
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
     drop(guard);
     e.prepare_pairs(&next);
-    assert_eq!(e.endings.1.jobs.len(), 1);
+    assert_eq!(e.endings.1.jobs.len(), n);
 
     let _guard = e.prioritize_live_pair(&rows[0], &rows[1]);
     e.generation += 1;
     e.prepare_pairs(&next);
-    assert_eq!(e.endings.1.jobs.len(), 1);
+    assert_eq!(e.endings.1.jobs.len(), n);
 }
 
 fn tone(hz: f32) -> Vec<u8> {
@@ -380,11 +393,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.prepare_pairs(&next[..1]);
     }
     assert!(warm().is_none());
-    sleep(Duration::from_millis(1300)).await;
-    for r in &rows {
-        let key = url_key(string(r, "url"));
-        cache.fetch(key, read_side(r).track, 16., true);
-    }
+    // No manual fetch: the pair itself requests missing gains for the
+    // already downloaded files (the server is offline).
     tokio::time::timeout(Duration::from_secs(25), async {
         while warm().is_none() {
             sleep(Duration::from_millis(50)).await;
@@ -437,6 +447,10 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
         assert_eq!(e.endings.1.jobs[0].task.id(), failed);
+        let successor = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(successor);
+        assert_eq!(e.active_transition(true)["status"], "awaiting_live");
+        e.orders.pop_back();
     }
     {
         let mut e = app.inner.lock();
@@ -489,5 +503,111 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
         assert_ne!(e.endings.1.jobs[0].task.id(), failed);
+    }
+}
+
+#[tokio::test]
+#[ignore = "Uses FFmpeg and loopback to verify five precomputed queue edges"]
+async fn five_cached_edges_survive_next_previous_and_pause() {
+    use axum::{Router, routing::get};
+    let files = Router::new().route(
+        "/{name}",
+        get(
+            |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                tone(330. + 70. * name.trim_end_matches(".wav").parse::<f32>().unwrap())
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, files).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let cache = app.inner.lock().cache.clone();
+    let rows = (0..6).map(|id| json!({"url":format!("http://{host}/{id}.wav"),"title":format!("song-{id}"),"duration":16})).collect::<Vec<_>>();
+    for r in &rows {
+        let url = string(r, "url");
+        let key = url_key(url);
+        let track = music::direct::probe(url, "").await.unwrap();
+        cache.fetch(key.clone(), Arc::new(track), 16., false);
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for r in &rows {
+            cache.wait_for_file(&url_key(string(r, "url"))).await;
+        }
+    })
+    .await
+    .unwrap();
+    serving.abort();
+    {
+        let mut e = app.inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(&pid, rows.clone());
+        e.take_next();
+        e.paused = false;
+        e.s["crossfade_seconds"] = json!(5);
+        e.s["normalize"] = json!(false);
+        e.s["prefetch_count"] = json!(5);
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert_eq!(e.endings.1.jobs.len(), 5);
+    }
+    let warm = |e: &Engine, i: usize| {
+        e.prepared_mix(
+            &rows[i],
+            &rows[i + 1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+        )
+    };
+    let started = std::time::Instant::now();
+    let prepared = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let ready = {
+                let e = app.inner.lock();
+                (0..5).map(|i| warm(&e, i)).collect::<Option<Vec<_>>>()
+            };
+            if let Some(ready) = ready {
+                break ready;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    println!("Five cached pairs ready offline in {:?}", started.elapsed());
+    {
+        let mut e = app.inner.lock();
+        e.finish(true);
+        e.take_next();
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[1], "url"));
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert!(Arc::ptr_eq(&warm(&e, 1).unwrap(), &prepared[1]));
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        e.position = 0.;
+        e.command(&json!({"cmd":"back"}));
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[0], "url"));
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        assert_eq!(e.active_transition(true)["status"], "prepared");
+        // Production pause keeps completed jobs and drops pending ones.
+        e.paused = true;
+        e.endings.pause();
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        e.paused = false;
+        e.prepare_pairs(&next);
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        assert!(Arc::ptr_eq(&warm(&e, 4).unwrap(), &prepared[4]));
+    }
+    cache.invalidate(&url_key(string(&rows[2], "url")));
+    {
+        let e = app.inner.lock();
+        assert!(warm(&e, 1).is_none());
+        assert!(warm(&e, 2).is_none());
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
     }
 }

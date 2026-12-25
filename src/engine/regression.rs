@@ -284,6 +284,7 @@ async fn nested_interruptions_resume_each_song_unless_its_position_was_cancelled
                     item,
                     task: tokio::spawn(async {}),
                     promoted: tokio::sync::watch::channel(false).0,
+                    cached_once: false,
                 });
                 e.command(&json!({"cmd":"pl_play","id":pid,"url":track(1)["url"]}));
                 assert_eq!(e.current.as_ref().unwrap().meta, track(1));

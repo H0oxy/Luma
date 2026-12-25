@@ -96,6 +96,10 @@ impl OrderEvents {
         self.state.subscribe()
     }
 
+    pub(crate) fn state_sender(&self) -> watch::Sender<()> {
+        self.state.clone()
+    }
+
     pub fn state_changed(&self) {
         let _ = self.state.send(());
     }

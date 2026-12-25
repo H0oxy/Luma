@@ -105,6 +105,7 @@ async fn second_click_releases_the_previous_priority_slot_without_consuming_the_
             item,
             task: tokio::spawn(std::future::pending()),
             promoted: tokio::sync::watch::channel(false).0,
+            cached_once: false,
         });
     }
     assert!(e.skip_live());
@@ -139,6 +140,7 @@ async fn priority_request_promotes_its_lookup_and_cancels_the_rest() {
                 item,
                 task: tokio::spawn(std::future::pending()),
                 promoted,
+                cached_once: false,
             });
             rx
         };
@@ -997,3 +999,34 @@ mod latency;
 mod regression;
 #[path = "switching.rs"]
 mod switching;
+
+#[tokio::test]
+async fn evicted_prefetch_is_reopened_but_a_never_ready_lookup_is_not_retried_on_each_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    e.lib.add(&pid, vec![track(1), track(2), track(3)]);
+    e.take_next();
+    e.paused = false;
+    e.s["prefetch_count"] = json!(3);
+    let next = e.lookahead();
+    for (i, item) in next.iter().take(2).cloned().enumerate() {
+        e.upcoming.push(Preload {
+            item,
+            task: tokio::spawn(async {}),
+            promoted: tokio::sync::watch::channel(false).0,
+            cached_once: i == 0,
+        });
+    }
+    let old = e.upcoming.iter().map(|j| j.task.id()).collect::<Vec<_>>();
+    e.prefetch_next();
+    assert_ne!(e.upcoming[0].task.id(), old[0]);
+    assert_eq!(e.upcoming[1].task.id(), old[1]);
+    let refreshed = e.upcoming[0].task.id();
+    e.prefetch_next();
+    assert_eq!(e.upcoming[0].task.id(), refreshed);
+    for job in e.upcoming.drain(..) {
+        job.task.abort();
+    }
+}

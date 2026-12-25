@@ -285,3 +285,9 @@ Numbers below refer to the December 20 audit of commit `6675d74`. See [Local lat
   Measure the Previous/Restart threshold from the audible entry.
 - **Verification:** Targeted engine policy, graph epoch and local
   cached-pair regression tests.
+
+## Crossfade preview waits after rapid queue navigation
+
+- **Cause:** pair lookahead was limited to the nearest edge; completed pairs removed by navigation were discarded, and a cached file without a gain could wait without a measurement job. A finished preload could also retain an evicted copy's slot.
+- **Fix:** [bounded multi-pair lookahead and recent verified plans](crossfade-preview.md#queue-lookahead), local gain recovery, and explicit waiting/fallback statuses. Playback never waits for speculative work.
+- **Verification:** the offline five-pair fixture preserves plan identities on Next/Previous and pause; the gain and eviction fixtures verify recovery and invalidation.

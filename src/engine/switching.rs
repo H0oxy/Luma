@@ -646,6 +646,7 @@ async fn manual_handoff_latency() {
                         item: next.clone(),
                         task: tokio::spawn(async {}),
                         promoted: tokio::sync::watch::channel(false).0,
+                        cached_once: false,
                     });
                     e.cache
                         .fetch(next.key(), next.track().unwrap().clone(), 3., false);
@@ -1190,7 +1191,8 @@ async fn five_cold_copies() {
         start.elapsed().as_millis()
     );
     assert!(peak >= 4, "expected overlapping transfers, got {peak}");
-    // Measure the five silent copies after the origin has gone offline.
+    // Only the nearest numeric ending scan is needed; queue-pair
+    // preparation preserves its own decoded windows.
     {
         let mut e = app.inner.lock();
         let current = e.entry(
@@ -1203,15 +1205,17 @@ async fn five_cold_copies() {
         e.prepare_endings(&next);
     }
     timeout(Duration::from_secs(8), async {
-        while !urls
-            .iter()
-            .all(|url| app.inner.lock().endings.seconds(&url_key(url)) >= 2.98)
-        {
+        while app.inner.lock().endings.seconds(&url_key(&urls[0])) < 2.98 {
             sleep(Duration::from_millis(20)).await;
         }
     })
     .await
     .unwrap();
+    assert!(
+        urls[1..]
+            .iter()
+            .all(|url| app.inner.lock().endings.seconds(&url_key(url)) == 0.)
+    );
 }
 
 // Both a premature EOF and a connection that stops sending bytes must

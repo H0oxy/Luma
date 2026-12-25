@@ -25,6 +25,11 @@ impl Endings {
         self.1.clear();
     }
 
+    pub(in crate::engine) fn pause(&mut self) {
+        self.0.clear();
+        self.1.pause();
+    }
+
     pub(in crate::engine) fn seconds(&self, key: &str) -> f64 {
         self.0
             .get(key)
