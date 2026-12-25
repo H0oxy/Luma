@@ -432,7 +432,7 @@ within a 25 s remaining segment of a 198 s recording.
 
 Require the full planned tail plus the existing half-second fingerprint
 margin, the original duration and incoming-scope limits, and unchanged
-queue, cues, cache file identities, fixed gains and actual PCM fingerprints.
+queue, cues, cache file identities, fixed gains and matching decoded sections.
 Read enough of the standby to check the original intro, overlap and gain
 recovery. If a seek crosses the join, or the real samples or live level
 contract differ, the normal shorter-segment planner remains the fallback.
@@ -441,8 +441,27 @@ The paid-listening threshold is still rechecked before a transition.
 A fixed-gain confirmed playback plan can replace its speculative cached
 pair in the existing job before seeking or pausing, using the original
 input stamp. A single queue-local retained plan also covers a live
-decoder whose files have not finished downloading. The actual PCM
-fingerprint must still match during handoff. The active graph
+decoder whose files have not finished downloading. The actual decoded sections must still match during handoff. The active graph
 uses the same plan revision across confirmed and preliminary states and
 reuses its one compact report in the panel. No per-seek planner or
 additional decoder is created.
+
+The preview and the timeline marker use the same prepared exit range,
+even while the live gain still makes the graph preliminary. When the
+listener explicitly seeks before that join and a measured local gain is
+now ready, the reopened decoder adopts that fixed gain. Pausing or
+continuous playback does not change the live gain contract.
+
+Exact section hashes remain the first check. Independent local decoder
+starts can produce small resampler differences, so the fixed-gain reopen
+path also checks distributed stereo waveform anchors: one common shift
+of at most 4 ms, similar energy, and tight local and mean error bounds.
+A retimed ending is regenerated from the actual decoded frames, never
+played from an approximate witness. A mismatched recording, changed
+level, or insufficient remaining material still requires a new plan.
+The fallback smart gapless planner uses the original source duration for
+its one-third budget, bounded by the available remaining PCM.
+
+The active graph includes a color-coded legend for its actual curves,
+plan status and overlap duration, and separate groups for blending,
+highlights, adjustments and track edges. The groups wrap on mobile.

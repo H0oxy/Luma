@@ -7,6 +7,7 @@ pub(crate) struct PreparedPair {
     pub(crate) plan: Plan,
     pub(crate) revision: u64,
     ends: [u64; 2],
+    anchors: [Vec<Anchor>; 2],
 }
 
 fn fingerprint(bytes: &[u8]) -> u64 {
@@ -15,22 +16,157 @@ fn fingerprint(bytes: &[u8]) -> u64 {
     hash.finish()
 }
 
+// Independent seek/resampler starts can differ by a few decoded samples.
+// Keep a small, gain-sensitive waveform witness, never the full source PCM.
+const SHIFT: usize = RATE / 250; // 4 ms, below the beat alignment tolerance
+const BOX: usize = 8;
+const POINTS: usize = 96;
+const WINDOW: usize = BOX * POINTS;
+const ANCHORS: usize = 16;
+
+struct Anchor {
+    at: usize,
+    points: Vec<[i16; 2]>,
+    energy: f64,
+    informative: bool,
+}
+
+fn averaged(frame: &[[u8; FRAME]]) -> [i16; 2] {
+    let mut total = [0i32; 2];
+    for &[a, b, c, d] in frame {
+        total[0] += i32::from(i16::from_le_bytes([a, b]));
+        total[1] += i32::from(i16::from_le_bytes([c, d]));
+    }
+    total.map(|v| (v / BOX as i32) as i16)
+}
+
+fn anchors(bytes: &[u8]) -> Vec<Anchor> {
+    let pcm = bytes.as_chunks::<FRAME>().0;
+    let Some(span) = pcm.len().checked_sub(WINDOW + 2 * SHIFT + 4) else {
+        return Vec::new();
+    };
+    (0..ANCHORS)
+        .map(|i| {
+            let at = SHIFT + 2 + i * span / (ANCHORS - 1);
+            let points: Vec<_> = pcm[at..at + WINDOW]
+                .chunks_exact(BOX)
+                .map(averaged)
+                .collect();
+            let energy = points
+                .iter()
+                .flat_map(|p| p.iter())
+                .map(|&v| f64::from(v).powi(2))
+                .sum::<f64>();
+            let movement = points
+                .windows(2)
+                .flat_map(|p| {
+                    (0..2).map(move |ch| (f64::from(p[1][ch]) - f64::from(p[0][ch])).powi(2))
+                })
+                .sum::<f64>();
+            let informative =
+                energy > (2 * POINTS) as f64 * 100. * 100. && movement > 0.0004 * energy;
+            Anchor {
+                at,
+                points,
+                energy,
+                informative,
+            }
+        })
+        .collect()
+}
+
+// Require waveform agreement and almost the same level. A common shift is
+// searched only once, then every distributed anchor must agree near it.
+fn error(anchor: &Anchor, pcm: &[[u8; FRAME]], shift: isize) -> Option<(f64, f64)> {
+    let start = anchor.at.checked_add_signed(shift)?;
+    let samples = pcm.get(start..start + WINDOW)?;
+    let mut delta = 0.;
+    let mut energy = 0.;
+    for (&a, b) in anchor
+        .points
+        .iter()
+        .zip(samples.chunks_exact(BOX).map(averaged))
+    {
+        for (x, y) in a.into_iter().zip(b) {
+            let y = f64::from(y);
+            delta += (f64::from(x) - y).powi(2);
+            energy += y * y;
+        }
+    }
+    Some((delta / (anchor.energy + energy).max(1.), energy))
+}
+
+fn equivalent(anchors: &[Anchor], bytes: &[u8]) -> bool {
+    let pcm = bytes.as_chunks::<FRAME>().0;
+    if anchors.iter().filter(|a| a.informative).count() < 3 {
+        return false;
+    }
+    let strongest = anchors
+        .iter()
+        .filter(|a| a.informative)
+        .max_by(|a, b| a.energy.total_cmp(&b.energy))
+        .unwrap();
+    let Some((shift, best)) = (-(SHIFT as isize)..=SHIFT as isize)
+        .filter_map(|s| error(strongest, pcm, s).map(|(v, _)| (s, v)))
+        .min_by(|a, b| a.1.total_cmp(&b.1))
+    else {
+        return false;
+    };
+    if best > 0.003 {
+        return false;
+    }
+    let mut total_error = 0.;
+    let mut measured = 0;
+    for anchor in anchors {
+        let quiet_floor = (2 * POINTS) as f64 * 100. * 100.;
+        let best = (-2..=2)
+            .filter_map(|offset| error(anchor, pcm, shift + offset))
+            .filter(|&(_, power)| {
+                if anchor.energy > quiet_floor {
+                    (0.90..=1.10).contains(&(power / anchor.energy))
+                } else {
+                    power <= anchor.energy.max(quiet_floor) * 1.25
+                }
+            })
+            .map(|(delta, _)| delta)
+            .min_by(f64::total_cmp);
+        let Some(delta) = best else { return false };
+        if anchor.energy > quiet_floor {
+            // A fractional resampler delay can disproportionately affect a
+            // sharp transient. Require both a tight local and mean bound.
+            if delta > 0.006 {
+                return false;
+            }
+            total_error += delta;
+            measured += 1;
+        }
+    }
+    measured >= 3 && total_error <= measured as f64 * 0.003
+}
+
 impl PreparedPair {
     pub(crate) fn new(plan: Plan, tail: &[u8], head: &[u8]) -> Option<Self> {
-        let ends = Self::check(&plan, tail, head)?;
+        let sections = Self::sections(&plan, tail, head)?;
+        let ends = sections.map(fingerprint);
+        let anchors = sections.map(anchors);
         let revision = TransitionGraph::next_revision();
         Some(Self {
             plan,
             revision,
             ends,
+            anchors,
         })
     }
 
-    fn check(plan: &Plan, tail: &[u8], head: &[u8]) -> Option<[u64; 2]> {
+    fn sections<'a>(plan: &Plan, tail: &'a [u8], head: &'a [u8]) -> Option<[&'a [u8]; 2]> {
         // Include the complete discarded sections and gain recovery.
         let at = tail.len().checked_sub((plan.target() + RATE / 2) * FRAME)?;
         let end = (plan.leading + plan.frames + plan.recovery) * FRAME;
-        Some([fingerprint(&tail[at..]), fingerprint(head.get(..end)?)])
+        Some([&tail[at..], head.get(..end)?])
+    }
+
+    fn check(plan: &Plan, tail: &[u8], head: &[u8]) -> Option<[u64; 2]> {
+        Some(Self::sections(plan, tail, head)?.map(fingerprint))
     }
 
     // A display-only projection of the existing plan. No PCM clone or DSP.
@@ -82,7 +218,27 @@ impl PreparedPair {
         )?;
         let length = (duration * RATE as f64).round() as usize;
         let max = (duration.min(incoming) / 3. * RATE as f64) as usize;
-        self.reuse(tail, head, max, length)
+        if let Some(plan) = self.reuse(tail, head, max, length) {
+            return Some(plan);
+        }
+        // Only the seek/reopen path may validate a tiny resampler delay.
+        // The known pair, duration, available frames and gain stamp were
+        // checked by the caller; a replacement recording still fails here.
+        let sections = Self::sections(&self.plan, tail, head)?;
+        if !sections.iter().enumerate().all(|(i, bytes)| {
+            fingerprint(bytes) == self.ends[i] || equivalent(&self.anchors[i], bytes)
+        }) {
+            return None;
+        }
+        let mut plan = self.plan.clone();
+        if let Some((source, pcm)) = &mut plan.retimed {
+            // Never play saved PCM from a slightly shifted decoder. Apply
+            // the already chosen source/target ratio to these actual frames.
+            let end = tail.len().checked_sub(plan.trailing * FRAME)?;
+            let start = end.checked_sub(*source * FRAME)?;
+            *pcm = super::stretch::stretch(tail[start..end].as_chunks::<FRAME>().0, plan.frames);
+        }
+        Some(plan)
     }
 
     pub(crate) fn required_head_seconds(&self) -> f64 {
@@ -160,6 +316,196 @@ mod tests {
                 .reuse_after_seek(&changed, &head, duration, 180.)
                 .is_none()
         );
+    }
+
+    #[test]
+    fn decoder_seek_delay_keeps_the_same_plan_but_different_audio_does_not() {
+        let wave = |seed: u32, length: usize| {
+            let mut rng = seed;
+            let mut low = [0i32; 2];
+            let mut out = Vec::with_capacity(length * FRAME);
+            for _ in 0..length {
+                for v in &mut low {
+                    rng = rng.wrapping_mul(1664525).wrapping_add(1013904223);
+                    *v = (*v * 3 + (rng >> 16) as i16 as i32) / 4;
+                    out.extend((*v as i16).to_le_bytes());
+                }
+            }
+            out
+        };
+        let duration = 198.;
+        let mut plan = Plan::plain((11.7 * RATE as f64) as usize).unwrap();
+        plan.trailing = (1.4 * RATE as f64) as usize;
+        plan.info["join"] = (duration - plan.target() as f64 / RATE as f64).into();
+        let tail = wave(17, 29 * RATE);
+        let head = wave(61, 21 * RATE);
+        let ready = PreparedPair::new(plan, &tail, &head).unwrap();
+        let shifted = |bytes: &[u8], n: usize| {
+            let mut v = vec![0; n * FRAME];
+            v.extend_from_slice(&bytes[..bytes.len() - n * FRAME]);
+            v
+        };
+        let after = shifted(&tail[4 * RATE * FRAME..], 23);
+        let incoming = shifted(&head, 13);
+        assert!(
+            ready
+                .reuse(&after, &incoming, 18 * RATE, 198 * RATE)
+                .is_none()
+        );
+        let reused = ready
+            .reuse_after_seek(&after, &incoming, duration, 180.)
+            .expect("same recording and tiny decoder phase offset");
+        assert_eq!(reused.frames, ready.plan.frames);
+        assert_eq!(reused.curve, ready.plan.curve);
+        let wrong = wave(84, 25 * RATE);
+        assert!(
+            ready
+                .reuse_after_seek(&wrong, &incoming, duration, 180.)
+                .is_none()
+        );
+        let too_late = shifted(&tail[4 * RATE * FRAME..], SHIFT + 20);
+        assert!(
+            ready
+                .reuse_after_seek(&too_late, &head, duration, 180.)
+                .is_none()
+        );
+        let loud: Vec<_> = after
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .flat_map(|&v| ((i16::from_le_bytes(v) as f32 * 0.7) as i16).to_le_bytes())
+            .collect();
+        assert!(
+            ready
+                .reuse_after_seek(&loud, &head, duration, 180.)
+                .is_none()
+        );
+    }
+
+    // Optional real-decoder regression on the owner's existing MP3 library.
+    // No source writes, playback, network or audio output.
+    #[test]
+    #[ignore = "Set LUMA_SEEK_LIBRARY and LUMA_SEEK_PAIRS to local numbered MP3 files"]
+    fn local_decoder_seek_keeps_prepared_exit() {
+        use std::{path::Path, process::Command, time::Instant};
+        fn hidden(name: &str) -> Command {
+            let mut cmd = Command::new(name);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd
+        }
+        let dir = std::env::var_os("LUMA_SEEK_LIBRARY").unwrap();
+        let pairs = std::env::var("LUMA_SEEK_PAIRS").unwrap();
+        let files = std::fs::read_dir(dir)
+            .unwrap()
+            .filter_map(Result::ok)
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "mp3"))
+            .collect::<Vec<_>>();
+        let find = |n: &str| {
+            files
+                .iter()
+                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(n))
+                .unwrap()
+        };
+        let dur = |p: &Path| {
+            let out = hidden("ffprobe")
+                .args([
+                    "-v",
+                    "error",
+                    "-show_entries",
+                    "format=duration",
+                    "-of",
+                    "csv=p=0",
+                ])
+                .arg(p)
+                .output()
+                .unwrap();
+            assert!(out.status.success());
+            String::from_utf8_lossy(&out.stdout)
+                .trim()
+                .parse::<f64>()
+                .unwrap()
+        };
+        let pcm = |p: &Path, seek: f64, len: f64| {
+            let out = hidden("ffmpeg")
+                .args([
+                    "-v",
+                    "error",
+                    "-filter_threads",
+                    "1",
+                    "-threads",
+                    "1",
+                    "-protocol_whitelist",
+                    "file",
+                    "-ss",
+                    &format!("{seek:.6}"),
+                    "-i",
+                ])
+                .arg(p)
+                .args([
+                    "-t",
+                    &len.to_string(),
+                    "-vn",
+                    "-af",
+                    "volume=-3.00dB",
+                    "-f",
+                    "s16le",
+                    "-ac",
+                    "2",
+                    "-ar",
+                    "44100",
+                    "pipe:1",
+                ])
+                .output()
+                .unwrap();
+            assert!(
+                out.status.success(),
+                "{}: {}",
+                p.display(),
+                String::from_utf8_lossy(&out.stderr)
+            );
+            out.stdout
+        };
+        for pair in pairs.split(',') {
+            let (x, y) = pair.split_once('-').unwrap();
+            let (a, b) = (find(x), find(y));
+            let (da, db) = (dur(a), dur(b));
+            let start = (da - 46.).max(0.);
+            let tail = pcm(a, start, 48.);
+            let head = pcm(b, 0., 41.);
+            let duration = start + tail.len() as f64 / (FRAME * RATE) as f64;
+            let hints = super::super::CueHints {
+                incoming_seconds: db,
+                ..Default::default()
+            };
+            let plan =
+                super::super::render_preview(&tail, &head, duration, hints, [None, None]).unwrap();
+            let target = plan.target() as f64 / RATE as f64;
+            let pair_saved = PreparedPair::new(plan, &tail, &head).unwrap();
+            // The user seeks very near the end but still before the join.
+            let seek = (duration - (target + 2.).max(25.) + 0.013).max(start + 0.1);
+            let after = pcm(a, seek, 48.);
+            let actual_duration = seek + after.len() as f64 / (FRAME * RATE) as f64;
+            let timer = Instant::now();
+            let actual = pair_saved.reuse_after_seek(&after, &head, actual_duration, db);
+            println!(
+                "{pair}: seek {:.2}, target {:.2}, duration {:.4}->{:.4}, reused {}, compare {:?}",
+                seek,
+                target,
+                duration,
+                actual_duration,
+                actual.is_some(),
+                timer.elapsed()
+            );
+            let actual = actual.expect("same cached recording, still ahead of join");
+            assert_eq!(actual.frames, pair_saved.plan.frames);
+            assert_eq!(actual.curve, pair_saved.plan.curve);
+            assert_eq!(actual.trailing, pair_saved.plan.trailing);
+        }
     }
 
     #[test]

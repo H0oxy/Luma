@@ -194,11 +194,19 @@ impl Playback {
             {
                 return Some((plan, Some(prepared)));
             }
+            // The one-third music budget belongs to the source recording,
+            // not the shortened segment after a user seek. Buffer checks
+            // still forbid consuming any frames that are not available.
+            let source_length = if smart && !hints.preserve_edges && source_duration.is_finite() {
+                length.max((source_duration * RATE as f64).round() as usize)
+            } else {
+                length
+            };
             let plan = Plan::prepare(
                 &tail,
                 &head,
                 max,
-                length,
+                source_length,
                 smart,
                 hints,
                 (outgoing, incoming),

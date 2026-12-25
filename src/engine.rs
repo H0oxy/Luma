@@ -1502,6 +1502,7 @@ impl Engine {
                     };
                     let entry_mix = self.entry_mix;
                     self.remember_live_mix();
+                    self.adopt_prepared_gain_on_seek(pos);
                     self.interrupt(pos);
                     self.entry_mix = entry_mix;
                 }

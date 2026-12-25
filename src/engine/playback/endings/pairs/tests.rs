@@ -258,6 +258,33 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     })
     .await
     .unwrap();
+    {
+        let mut e = app.inner.lock();
+        let next = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(next);
+        // A live streaming gain can still be active while the background
+        // cache has already computed a full normalized plan. Both views
+        // must advertise the same provisional timing.
+        let old = e.current.as_mut().unwrap();
+        old.gain = Some(0.);
+        old.live_gain = Some(crate::audio::LiveGain::default());
+        let before = e.active_transition(true);
+        assert_eq!(before["status"], "prepared");
+        let (range, state) = e.forecast_exit().unwrap();
+        assert_eq!(state, "prepared");
+        assert_eq!(Some(range.0), before["join"].as_f64());
+        // Explicit seek before the join opens the same cached fixed-gain
+        // recording instead of unnecessarily inheriting the original live meter.
+        e.command(&json!({"cmd":"seek","t":range.0-1.}));
+        let old = e.current.as_ref().unwrap();
+        assert!(old.live_gain.is_none());
+        assert_eq!(old.gain, cache.gain(&old.audio_key()));
+        let after = e.active_transition(true);
+        assert_eq!(after["plan_revision"], before["plan_revision"]);
+        assert_eq!(after["preview"]["envelope"], before["preview"]["envelope"]);
+        assert_eq!(e.forecast_exit().unwrap().0, range);
+        e.orders.pop_back();
+    }
     // Model a completed worker that found no usable transition. Keep it
     // terminal for the same file identities, not forever across eviction.
     let failed = {

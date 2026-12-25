@@ -208,3 +208,24 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
   #mixer-head .icon{min-width:44px;min-height:44px}
   #active-transition-panel{margin-bottom:12px;padding:4px 0 8px;border-block:1px solid var(--line)}
 }
+
+/* Compact legend and mix details shared by the live card and settings. */
+.mix-report{display:grid;gap:8px;margin:9px 0 5px;min-width:0;font-size:12px;line-height:1.4;color:var(--mute)}
+.mix-legend{display:flex;flex-wrap:wrap;gap:5px 13px;padding:2px 0}
+.mix-legend-item{display:inline-flex;align-items:center;gap:6px;white-space:nowrap}
+.mix-swatch{display:block;width:17px;border-top:2px solid currentColor;border-radius:2px;flex-shrink:0}
+.mix-swatch.volume{color:#7bcbff}.mix-swatch.bass{color:#f6c650}
+.mix-swatch.mids{color:#9ee3c0}.mix-swatch.highs{color:#bcabfa}
+.mix-swatch.filter{color:#ff9ee3;border-top-style:dashed}
+.mix-report-status{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:9px;background:#ffffff06;border:1px solid var(--line);color:var(--lilac)}
+.mix-status-label{display:flex;align-items:center;gap:7px;font-weight:650;min-width:0}
+.mix-status-label::before{content:"";width:6px;height:6px;flex-shrink:0;border-radius:50%;background:currentColor}
+.mix-report-status.live,.mix-report-status.mixing{color:#9ee3c0}
+.mix-report-status.paused,.mix-report-status.mixing_paused{color:#f6c650}
+.mix-report-duration{font-variant-numeric:tabular-nums;white-space:nowrap;font-size:13px}
+.mix-report-group{display:grid;gap:4px;padding-top:1px;min-width:0}
+.mix-report-label{font-size:10px;font-weight:650;text-transform:uppercase;letter-spacing:.045em;color:var(--mute)}
+.mix-report-items{display:flex;flex-wrap:wrap;gap:4px;min-width:0}
+.mix-report-item{box-sizing:border-box;padding:3px 7px;border-radius:6px;background:#ffffff07;color:inherit;overflow-wrap:anywhere;max-width:100%}
+.mix-report-group.highlights .mix-report-item{color:#9ee3c0;background:#9ee3c00a}
+@media(max-width:390px){.mix-report{gap:7px;font-size:11px}.mix-legend{gap:5px 9px}.mix-report-item{padding:3px 5px}}

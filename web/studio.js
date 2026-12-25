@@ -218,10 +218,6 @@ const Studio = (() => {
         report.balance_db.toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" дБ"," dB"):"";
     return {curve,tail,eq,filter,effect,loop,trim,balance};
   }
-  function transitionParts(report,time){
-    const parts=processing(report,time);
-    return parts.curve?Object.values(parts).filter(Boolean).join(" · "):"";
-  }
   function transitionNodes(report, kind="last"){
     const samples=report?.envelope;
     const recorded=Array.isArray(samples)&&samples.length>1&&samples.every(row=>
@@ -247,7 +243,7 @@ const Studio = (() => {
     }[report?.style];
     const ratio=report?.tempo_ratio;
     const tempo=Number.isFinite(ratio)&&ratio>0&&Math.abs(ratio-1)>=.0005
-      ? L(" · темп на выходе "," · outgoing tempo ")+(ratio-1).toLocaleString(PanelI18n.lang,
+      ? L("темп на выходе ","outgoing tempo ")+(ratio-1).toLocaleString(PanelI18n.lang,
         {style:"percent",maximumFractionDigits:1,signDisplay:"exceptZero"}) : "";
     const bass=report.bass===true;
     plot(canvas,report,recorded,bass);
@@ -258,9 +254,8 @@ const Studio = (() => {
     canvas.setAttribute("aria-label",legend);
     const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
     const level=Number.isFinite(report.level_db)&&report.recovery_seconds>0
-      ? L(" · вход "," · entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
+      ? L("вход ","entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
         {maximumFractionDigits:1,signDisplay:"exceptZero"})+L(" дБ · возврат за "," dB · restored over ")+time(report.recovery_seconds) : "";
-    const processing=transitionParts(report,time)||style;
     const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
       report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
       report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
@@ -269,12 +264,37 @@ const Studio = (() => {
       kind==="paused"?L("\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Plan on pause"):
       kind==="live"?L("Подтверждённый план","Confirmed plan"):
       kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
-    const note=legend+" "+heading+" · "+time(report.seconds)+
-      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.spectral_mix==="bass"?L(" · \u0433\u043b\u0443\u0431\u043e\u043a\u043e\u0435 \u0440\u0430\u0437\u0434\u0435\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430"," · deeper bass isolation"):"")+(report.bass_focus===true?L(" \u00b7 \u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430"," \u00b7 defined bass handoff"):"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
-      (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
-        :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
-      (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
-        :report.intro>=.05 ? L(" · начало −"," · intro −")+time(report.intro):"");
+    // Keep the legend in sync with the lines actually drawn on the canvas.
+    const swatch=(name,color)=>h("span",{class:"mix-legend-item"},
+      h("i",{class:"mix-swatch "+color,"aria-hidden":"true"}),h("span",{text:name}));
+    const legendNodes=h("div",{class:"mix-legend"},
+      swatch(L("Громкость","Volume"),"volume"),
+      bass?swatch(L("Бас","Bass"),"bass"):null,
+      bands?swatch(L("Середина","Mids"),"mids"):null,
+      bands?swatch(L("Верхи","Highs"),"highs"):null,
+      filter?swatch(L("Сила фильтра","Filter strength"),"filter"):null);
+    const row=(name,values,tone="")=>{
+      const items=values.filter(Boolean);
+      return items.length?h("div",{class:"mix-report-group "+tone},h("span",{class:"mix-report-label",text:name}),
+        h("div",{class:"mix-report-items"},...items.map(value=>h("span",{class:"mix-report-item",text:value})))):null;
+    };
+    const plan=processing(report,time);
+    const reportNodes=h("div",{class:"mix-report"},
+      legendNodes,
+      h("div",{class:"mix-report-status "+kind},
+        h("span",{class:"mix-status-label",text:heading}),
+        h("b",{class:"mix-report-duration",text:time(report.seconds)})),
+      row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
+      row(L("Особенности","Highlights"),[
+        report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
+        report.bass_focus===true?L("чёткая смена баса","defined bass handoff"):"",
+        report.matched?L("ритм совпал","beats aligned"):""],"highlights"),
+      row(L("Коррекция","Adjustments"),[plan.trim,plan.balance,tempo,level]),
+      row(L("Границы","Track edges"),[
+        report.rhythmic_exit?L("выход по ритму до затухания, конец −","beat exit before fade, outro −")+time(report.outro):
+          report.outro>=.05?L("конец −","outro −")+time(report.outro):"",
+        report.musical_entry?L("вход по ритму с ","rhythmic entry at ")+time(report.intro):
+          report.intro>=.05?L("начало −","intro −")+time(report.intro):""]));
     const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
     let picture=canvas;
     if(kind!=="last"){
@@ -284,7 +304,7 @@ const Studio = (() => {
       graphCursor={line,timeLabel,revision:S?.active_transition?.plan_revision,progress:0,lastTime:""};
     }
     return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),picture,
-      song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),hint(note)];
+      song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),reportNodes];
   }
 
   // Only the active card asks for a full report. Track changes replace the

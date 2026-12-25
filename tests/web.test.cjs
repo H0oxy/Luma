@@ -1321,6 +1321,11 @@ test("chat vote threshold, follower ages and point access save independently",as
   assert.match(chat.children[1].textContent,/войдите в Twitch заново/);
 });
 
+function mixReportText(node){
+  if(node.classList.contains("mix-report-label")) return "";
+  return node.children.length?node.children.map(mixReportText).filter(Boolean).join(" \u00b7 "):(node.textContent||"");
+}
+
 async function transitionPanel(preview,lang="ru"){
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],lang,transition_rev:preview?.rev??0},
     "/api/cmd":{ok:true,preview}};
@@ -1426,8 +1431,8 @@ test("the last transition keeps its recorded curves and a shared amplitude scale
   assert.equal(host.children.length,7);
   assert.equal(host.firstChild.firstChild.firstChild.checked,false);
   assert.deepEqual(graph(),recorded);
-  assert.doesNotMatch(host.children[6].textContent,/жёлтая|пунктир|темп/i);
-  assert.match(host.children[6].textContent,/ранний вход на затухании · конец −0,8\sс · начало −1,3\sс/);
+  assert.doesNotMatch(mixReportText(host.children[6]),/Бас|Сила фильтра|темп/i);
+  assert.match(mixReportText(host.children[6]),/ранний вход на затухании · конец −0,8\sс · начало −1,3\sс/);
 });
 
 test("the transition graph keeps all six recorded channels when Smart crossfade changes",async()=>{
@@ -1439,14 +1444,14 @@ test("the transition graph keeps all six recorded channels when Smart crossfade 
     const y=448*(i<3?.264:.736);
     assert.deepEqual(recorded[i].path,envelope.map(row=>y+448*(.18-.36*row[column])));
   }
-  const legend=host.children[6].textContent;
-  assert.match(legend,/жёлтая — бас, пунктир — сила фильтра/);
+  const legend=mixReportText(host.children[6]);
+  assert.match(legend,/Бас.*Сила фильтра/);
   assert.match(legend,/перекрытие с ВЧ-фильтрами/);
   assert.match(legend,/темп на выходе -6,7\s*%/);
   const smart=host.children[2].firstChild.firstChild;
   smart.checked=true;smart.onchange();
   assert.deepEqual(graph(),recorded);
-  assert.equal(host.children[6].textContent,legend);
+  assert.equal(mixReportText(host.children[6]),legend);
 });
 
 test("a boosted entrance shares the gain scale but leaves filters at full height",async()=>{
@@ -1456,7 +1461,7 @@ test("a boosted entrance shares the gain scale but leaves filters at full height
   assert.ok(Math.abs(lines[1].path[0]-448*.264)<1e-6);
   assert.ok(Math.abs(lines[4].path[2]-448*(.736-.18))<1e-6);
   assert.ok(Math.abs(lines[5].path[0]-448*(.736-.18))<1e-6);
-  assert.match(host.lastChild.textContent,/НЧ-фильтром на входе и ВЧ-фильтром на выходе.*вход \+6\sдБ · возврат за 8\sс/);
+  assert.match(mixReportText(host.lastChild),/НЧ-фильтром на входе и ВЧ-фильтром на выходе.*вход \+6\sдБ · возврат за 8\sс/);
 });
 
 test("the vocal handoff reports the actual overlap and both cuts",async()=>{
@@ -1464,61 +1469,82 @@ test("the vocal handoff reports the actual overlap and both cuts",async()=>{
     envelope:[[1,0,1,0,0,1],[.6,.9,.4,.7,.2,0],[0,1,0,1,1,0]]};
   const {host,graph}=await transitionPanel(preview);
   assert.equal(graph().length,6);
-  assert.match(host.lastChild.textContent,/3,8\sс · затухание до вокала · конец −5\sс · начало −9\sс/);
-  assert.doesNotMatch(host.lastChild.textContent,/ритм совпал|возврат/);
+  assert.match(mixReportText(host.lastChild),/3,8\sс · затухание до вокала · конец −5\sс · начало −9\sс/);
+  assert.doesNotMatch(mixReportText(host.lastChild),/ритм совпал|возврат/);
   const en=await transitionPanel(preview,"en");
-  assert.match(en.host.lastChild.textContent,/fade before the vocal/);
+  assert.match(mixReportText(en.host.lastChild),/fade before the vocal/);
 });
 
 test("the latest mix explains processing and distinguishes the soft release from a hard stop",async()=>{
   const report={style:"lead",seconds:4.56,tail_seconds:.76,vocal_after:3.8,volume_mode:"lead",eq_mode:"lead",
     filter_mode:"low_in_high_out",bass:true,envelope:[[1,0,1,0,0,1],[0,1,0,1,1,0]]};
   const {host}=await transitionPanel(report);
-  assert.match(host.lastChild.textContent,/тихий хвост после входа вокала 0,8\sс.*смена баса до вокала.*НЧ-фильтр на входе, ВЧ на выходе/);
-  assert.doesNotMatch(host.lastChild.textContent,/затухание до вокала|луп|эхо/);
+  assert.match(mixReportText(host.lastChild),/тихий хвост после входа вокала 0,8\sс.*смена баса до вокала.*НЧ-фильтр на входе, ВЧ на выходе/);
+  assert.doesNotMatch(mixReportText(host.lastChild),/затухание до вокала|луп|эхо/);
   const fx={...report,style:"smooth",volume_mode:"build",eq_mode:"three_band",filter_mode:null,tail_seconds:null,effect:"echo_three_quarter_fade"};
   const english=await transitionPanel({...fx,contour_db:2.37},"en");
-  assert.match(english.host.lastChild.textContent,/build and quick exit · three-band fade · echo ¾ with fade/);
-  assert.match(english.host.lastChild.textContent,/combined gain adjustment up to 2\.4\sdB/);
+  assert.match(mixReportText(english.host.lastChild),/build and quick exit · three-band fade · echo ¾ with fade/);
+  assert.match(mixReportText(english.host.lastChild),/combined gain adjustment up to 2\.4\sdB/);
   const carry=await transitionPanel({...fx,volume_mode:"carry",eq_mode:"late",effect:null});
-  assert.match(carry.host.lastChild.textContent,/первый трек поддерживает тихое вступление · смена баса ближе к концу/);
+  assert.match(mixReportText(carry.host.lastChild),/первый трек поддерживает тихое вступление · смена баса ближе к концу/);
   const drums={...fx,style:"drums",volume_mode:"drums",eq_mode:"late",filter_mode:"high_both",effect:null};
-  assert.match((await transitionPanel(drums)).host.lastChild.textContent,/плавная смена по ударам барабана · смена баса ближе к концу/);
-  assert.match((await transitionPanel(drums,"en")).host.lastChild.textContent,/drum-aligned crossfade/);
+  assert.match(mixReportText((await transitionPanel(drums)).host.lastChild),/плавная смена по ударам барабана · смена баса ближе к концу/);
+  assert.match(mixReportText((await transitionPanel(drums,"en")).host.lastChild),/drum-aligned crossfade/);
   const phrase={...drums,style:"phrase",volume_mode:"phrase"};
   const balanced={...fx,balance_db:3.74};
   const faded={...phrase,rhythmic_exit:true,outro:10.27};
-  assert.match((await transitionPanel(faded)).host.lastChild.textContent,/выход по ритму до затухания, конец −10,3\sс/);
-  assert.match((await transitionPanel(faded,"en")).host.lastChild.textContent,/beat exit before fade, outro −10\.3\ss/);
-  assert.match((await transitionPanel(balanced)).host.lastChild.textContent,/раздельная коррекция до 3,7\sдБ/);
-  assert.match((await transitionPanel(balanced,"en")).host.lastChild.textContent,/individual gain adjustment up to 3\.7\sdB/);
-  assert.match((await transitionPanel(phrase)).host.lastChild.textContent,/длинное сведение по ритму/);
+  assert.match(mixReportText((await transitionPanel(faded)).host.lastChild),/выход по ритму до затухания, конец −10,3\sс/);
+  assert.match(mixReportText((await transitionPanel(faded,"en")).host.lastChild),/beat exit before fade, outro −10\.3\ss/);
+  assert.match(mixReportText((await transitionPanel(balanced)).host.lastChild),/раздельная коррекция до 3,7\sдБ/);
+  assert.match(mixReportText((await transitionPanel(balanced,"en")).host.lastChild),/individual gain adjustment up to 3\.7\sdB/);
+  assert.match(mixReportText((await transitionPanel(phrase)).host.lastChild),/длинное сведение по ритму/);
   const entry={...fx,intro:10.07,musical_entry:true};
-  assert.match((await transitionPanel(entry)).host.lastChild.textContent,/вход по ритму с 10,1\sс/);
-  assert.match((await transitionPanel(entry,"en")).host.lastChild.textContent,/rhythmic entry at 10\.1\ss/);
+  assert.match(mixReportText((await transitionPanel(entry)).host.lastChild),/вход по ритму с 10,1\sс/);
+  assert.match(mixReportText((await transitionPanel(entry,"en")).host.lastChild),/rhythmic entry at 10\.1\ss/);
   const loop=await transitionPanel({...fx,effect:null,loop_beats:4,filter_mode:"high_in_low_out"});
-  assert.match(loop.host.lastChild.textContent,/трёхполосное затухание · ВЧ-фильтр на входе, НЧ на выходе · луп на 4 доли/);
+  assert.match(mixReportText(loop.host.lastChild),/трёхполосное затухание · ВЧ-фильтр на входе, НЧ на выходе · луп на 4 доли/);
   const unknown=await transitionPanel({...fx,effect:"delay_fake",volume_mode:"constructor",loop_beats:5,contour_db:"oops"});
-  assert.doesNotMatch(unknown.host.lastChild.textContent,/функция|function|delay_fake|луп|undefined|коррекция/);
+  assert.doesNotMatch(mixReportText(unknown.host.lastChild),/функция|function|delay_fake|луп|undefined|коррекция/);
 });
 
 test("the spectral graph shows separate mid and high curves",async()=>{
   const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",
     envelope:[[1,0,1,0,0,0,1,0,1,0],[1,1,0,1,0,0,.7,.7,.5,.5],[0,1,0,1,0,0,0,1,0,1]]};
   const {host}=await transitionPanel(report,"en");
-  assert.match(host.lastChild.textContent,/mint shows mids, lilac shows highs/);
-  assert.match(host.lastChild.textContent,/spectral blend/);
+  assert.match(mixReportText(host.lastChild),/Mids.*Highs/);
+  assert.match(mixReportText(host.lastChild),/spectral blend/);
+});
+
+test("mix report groups actual colored curves, status and metrics",async()=>{
+  const report={seconds:6.8,bass:true,matched:true,bass_focus:true,spectral_mix:"bass",volume_mode:"smooth",
+    eq_mode:"middle",filter_mode:"low_both",tempo_ratio:1.037,outro:4.1,
+    envelope:[[1,0,1,0,0,1,1,0,1,0],[0,1,0,1,1,0,0,1,0,1]]};
+  const {host}=await transitionPanel(report);
+  const card=host.lastChild, legend=card.children[0], status=card.children[1];
+  assert.ok(card.classList.contains("mix-report"));
+  assert.deepEqual(legend.children.map(item=>item.lastChild.textContent),["\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c","\u0411\u0430\u0441","\u0421\u0435\u0440\u0435\u0434\u0438\u043d\u0430","\u0412\u0435\u0440\u0445\u0438","\u0421\u0438\u043b\u0430 \u0444\u0438\u043b\u044c\u0442\u0440\u0430"]);
+  for(const [index,color] of ["volume","bass","mids","highs","filter"].entries()){
+    assert.ok(legend.children[index].firstChild.classList.contains(color));
+    assert.equal(legend.children[index].firstChild.getAttribute("aria-hidden"),"true");
+  }
+  assert.equal(status.firstChild.textContent,"\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0439 \u043f\u0435\u0440\u0435\u0445\u043e\u0434");
+  assert.match(status.lastChild.textContent,/6,8\s\u0441/);
+  assert.deepEqual(card.children.slice(2).map(group=>group.firstChild.textContent),["\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435","\u041e\u0441\u043e\u0431\u0435\u043d\u043d\u043e\u0441\u0442\u0438","\u041a\u043e\u0440\u0440\u0435\u043a\u0446\u0438\u044f","\u0413\u0440\u0430\u043d\u0438\u0446\u044b"]);
+  assert.match(mixReportText(card),/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430.*\u0440\u0438\u0442\u043c \u0441\u043e\u0432\u043f\u0430\u043b.*\u0442\u0435\u043c\u043f \u043d\u0430 \u0432\u044b\u0445\u043e\u0434\u0435 \+3,7\s*%.*\u043a\u043e\u043d\u0435\u0446 \u22124,1\s\u0441/);
+  const minimal=await transitionPanel({seconds:3,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]},"en");
+  assert.deepEqual(minimal.host.lastChild.firstChild.children.map(item=>item.lastChild.textContent),["Volume"]);
+  assert.equal(minimal.host.lastChild.children.length,2);
 });
 
 test("a one-sided filter only draws on its track, with translated style and tempo",async()=>{
   const envelope=[[1,0,1,0,0,0],[0,1,0,1,.9,0]];
   const {host,graph}=await transitionPanel({style:"build",bass:false,seconds:4,tempo_ratio:1.04,envelope},"en");
   assert.deepEqual(graph().map(l=>l.dashed),[false,true,false]);
-  assert.match(host.children[6].textContent,/filter strength.*build and low-pass exit.*outgoing tempo \+4%/);
-  assert.doesNotMatch(host.children[6].textContent,/bass/);
+  assert.match(mixReportText(host.children[6]),/Filter strength.*build and low-pass exit.*outgoing tempo \+4%/);
+  assert.doesNotMatch(mixReportText(host.children[6]),/bass/);
   const low=await transitionPanel({style:"lowpass",bass:true,seconds:4,tempo_ratio:1,envelope});
-  assert.match(low.host.children[6].textContent,/перекрытие с НЧ-фильтрами/);
-  assert.doesNotMatch(low.host.children[6].textContent,/темп/);
+  assert.match(mixReportText(low.host.children[6]),/перекрытие с НЧ-фильтрами/);
+  assert.doesNotMatch(mixReportText(low.host.children[6]),/темп/);
 });
 
 test("smart mode has one switch and never fabricates a graph before the first mix",async()=>{
@@ -3646,19 +3672,19 @@ test("volume card switches to the actual next crossfade and ignores stale report
   await tick();await wait();
   assert.equal(graph.children[0].firstChild.textContent,"A");
   assert.equal(graph.children[2].firstChild.textContent,"B");
-  assert.match(graph.lastChild.textContent,/\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430/);
-  assert.match(graph.lastChild.textContent,/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430/);
-  assert.match(graph.lastChild.textContent,/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
+  assert.match(mixReportText(graph.lastChild),/\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430/);
+  assert.match(mixReportText(graph.lastChild),/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430/);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
   const requests=posts.filter(p=>p.cmd==="active_transition").length;
   state.active_transition={...state.active_transition,key:"A-B-live",status:"live"};
   data["/api/cmd"]={ok:false,error:"unexpected graph request"};
   await tick();await wait();
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
-  assert.match(graph.lastChild.textContent,/\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434/);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434/);
   state.active_transition={...state.active_transition,key:"A-B-paused",status:"paused"};
   await tick();await wait();
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
-  assert.match(graph.lastChild.textContent,/\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435/);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435/);
   state.active_transition={...state.active_transition,key:"A-B-seek",status:"prepared"};
   await tick();await wait();
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);

@@ -258,7 +258,15 @@ impl Engine {
             .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
         let span = known_span.unwrap_or_default();
-        let budget = segment.min(known_span.unwrap_or(segment)) / 3.;
+        let budget = if smart
+            && gapless(&self.s)
+            && resume == 0.
+            && next.is_none_or(|n| n.heard == 0. && !protect_request_intro(n, span))
+        {
+            (duration.min(known_span.unwrap_or(duration)) / 3.).min(segment)
+        } else {
+            segment.min(known_span.unwrap_or(segment)) / 3.
+        };
         let overlap = limit.min(budget).min(paid_budget);
         let minimum = if smart { 0.4 } else { 0.05 };
         if let Some(next) = next {
@@ -269,17 +277,11 @@ impl Engine {
                     return Some(((duration - target, duration, cut), "prepared"));
                 }
             }
-            if old.live_gain.is_none()
-                && next.live_gain.is_none()
-                && let Some((_, range)) = self.prepared_for_display(
-                    old,
-                    next,
-                    duration,
-                    segment,
-                    span,
-                    resume,
-                    paid_budget,
-                )
+            // The graph already displays this prepared plan even when a
+            // live gain may require revalidation. Its provisional marker
+            // must describe the very same range, not a generic maximum.
+            if let Some((_, range)) =
+                self.prepared_for_display(old, next, duration, segment, span, resume, paid_budget)
             {
                 return Some((range, "prepared"));
             }
@@ -293,6 +295,48 @@ impl Engine {
         // Until stereo PCM confirms the cut, only advertise an upper bound
         // on overlap, not a fictional exact intro/outro cut.
         Some(((duration - overlap, duration, 0.), "estimate"))
+    }
+
+    pub(in crate::engine) fn adopt_prepared_gain_on_seek(&mut self, pos: f64) {
+        let Some(old) = &self.current else { return };
+        if self.s["normalize"] != true || old.live_gain.is_none() {
+            return;
+        }
+        let key = old.audio_key();
+        let Some(file) = self.cache.file(&key) else {
+            return;
+        };
+        let Some(gain) = self.cache.gain(&key) else {
+            return;
+        };
+        let Some((row, Some(next), resume)) = self.display_next() else {
+            return;
+        };
+        if next.live_gain.is_some() {
+            return;
+        }
+        let duration = file.seconds;
+        let segment = (duration - pos).max(0.);
+        let span = self
+            .display_duration(row, Some(next))
+            .map(|d| (d - resume).max(0.))
+            .unwrap_or_default();
+        let paid_budget = if old.is_request() && !matches!(old.origin, Origin::Test) {
+            (old.heard + self.playback.heard() + segment - REFUND_BEFORE).max(0.)
+        } else {
+            f64::INFINITY
+        };
+        if self
+            .prepared_for_display(old, next, duration, segment, span, resume, paid_budget)
+            .is_some()
+        {
+            // Only at a user seek, not during uninterrupted playback or
+            // pause/resume. The cached gain is now available and matches
+            // the verified preview, and the same local file is reopened.
+            let old = self.current.as_mut().unwrap();
+            old.gain = Some(gain);
+            old.live_gain = None;
+        }
     }
 
     fn prepared_for_display(
@@ -1103,7 +1147,10 @@ pub(super) async fn drain(
                     let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
                     let mark = if preserve_edges || start.key != item.audio_key() { 0. } else { inner.lock().mix_intro(item) };
                     let span = incoming_span(inner, &mut start, mark, smart, limit).await;
-                    let budget = length.min(span) / 3.;
+                    let source_duration = inner.lock().position + length;
+                    let budget = if smart && !preserve_edges && source_duration.is_finite() {
+                        (source_duration.min(span) / 3.).min(length)
+                    } else { length.min(span) / 3. };
                     let duration = limit.min(budget);
                     let minimum = if smart { 0.4 } else { 0.05 };
                     let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
@@ -1153,7 +1200,6 @@ pub(super) async fn drain(
                         tap.feed(bytes);
                     }
                     let window = if smart { budget } else { duration };
-                    let source_duration = inner.lock().position + length;
                     let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, source_duration, prepared).await?;
                     start.capture = capture;
                     Some(plan)
