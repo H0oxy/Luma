@@ -10,6 +10,8 @@ pub(crate) struct CueHints {
     pub reference: Option<super::super::Reference>,
     // Set for a resume or when quiet-edge trimming is disabled.
     pub preserve_edges: bool,
+    // Only verified local personal pairs may explore later musical sections.
+    pub deep_entry: bool,
 }
 
 impl CueHints {

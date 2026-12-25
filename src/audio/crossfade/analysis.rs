@@ -13,6 +13,7 @@ pub(crate) mod preview;
 mod pulse;
 pub(super) mod release;
 mod structure;
+pub(crate) use structure::cues::CueIndex;
 
 const HOP: usize = RATE / 100; // 10 ms
 

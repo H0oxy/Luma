@@ -154,9 +154,14 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         assert_eq!(e.endings.1.jobs[0].task.id(), job);
     }
     let warm = || {
-        app.inner
-            .lock()
-            .prepared_mix(&rows[0], &rows[1], CueHints::default())
+        app.inner.lock().prepared_mix(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+        )
     };
     let ready = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
@@ -301,10 +306,25 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     let unverified = Arc::new(PreparedPair::new(ready.plan.clone(), &a, &b).unwrap());
     {
         let mut e = app.inner.lock();
-        e.remember_pair(&rows[0], &rows[1], CueHints::default(), unverified.clone());
+        e.remember_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            unverified.clone(),
+        );
         assert!(Arc::ptr_eq(
-            &e.prepared_mix(&rows[0], &rows[1], CueHints::default())
-                .unwrap(),
+            &e.prepared_mix(
+                &rows[0],
+                &rows[1],
+                CueHints {
+                    deep_entry: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
             &unverified
         ));
         assert!(
@@ -324,7 +344,15 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     );
     {
         let mut e = app.inner.lock();
-        e.remember_pair(&rows[0], &rows[1], CueHints::default(), verified.clone());
+        e.remember_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            verified.clone(),
+        );
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
     }
@@ -333,7 +361,14 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     assert!(
         app.inner
             .lock()
-            .prepared_mix(&rows[1], &rows[0], CueHints::default())
+            .prepared_mix(
+                &rows[1],
+                &rows[0],
+                CueHints {
+                    deep_entry: true,
+                    ..Default::default()
+                }
+            )
             .is_none()
     );
     // Normalization can finish long after the two files are present.
@@ -384,6 +419,7 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         assert_eq!(e.forecast_exit().unwrap().0, range);
         e.orders.pop_back();
     }
+    let replay_pair = warm().unwrap();
     // Model a completed worker that found no usable transition. Keep it
     // terminal for the same file identities, not forever across eviction.
     let failed = {
@@ -401,6 +437,50 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
         assert_eq!(e.endings.1.jobs[0].task.id(), failed);
+    }
+    {
+        let mut e = app.inner.lock();
+        // A successful live mix pins one stamped pair, not its decoders.
+        e.remember_previous_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            replay_pair.clone(),
+        );
+        e.finish(true);
+        e.take_next();
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[1], "url"));
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        e.position = 5.;
+        e.entry_mix = Some((0., 8., 5.));
+        e.current.as_mut().unwrap().heard = 1.;
+        e.command(&json!({"cmd":"back"}));
+        let next = e.lookahead();
+        assert_eq!(next[0].resume_at, 0.);
+        assert_eq!(next[0].heard, 0.);
+        e.prepare_pairs(&next[..1]);
+        assert!(
+            e.endings.1.jobs.is_empty(),
+            "the previous verified pair was recalculated"
+        );
+        let graph = e.active_transition(true);
+        assert_eq!(graph["status"], "prepared");
+        assert_eq!(
+            graph["plan_revision"],
+            format!("pair:{}", replay_pair.revision)
+        );
+        assert_eq!(
+            graph["preview"]["envelope"],
+            replay_pair.plan.info["envelope"]
+        );
+        assert_eq!(
+            e.forecast_exit().unwrap().0.0,
+            replay_pair.plan.info["join"].as_f64().unwrap()
+        );
     }
     cache.invalidate(&url_key(string(&rows[1], "url")));
     assert!(warm().is_none());

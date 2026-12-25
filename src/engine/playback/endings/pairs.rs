@@ -2,7 +2,7 @@
 //! ordered edge of the current personal queue until either end changes.
 use super::*;
 use crate::{
-    audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_preview},
+    audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_preview_with_cues},
     media::Cached,
 };
 use std::sync::Weak;
@@ -15,6 +15,7 @@ struct Pair {
     outro: f64,
     reference: Option<Reference>,
     normalize: bool,
+    deep_entry: bool,
 }
 
 impl Pair {
@@ -26,6 +27,7 @@ impl Pair {
             outro: mark(hints.outro),
             reference: hints.reference,
             normalize,
+            deep_entry: hints.deep_entry,
         }
     }
 
@@ -109,6 +111,7 @@ struct Retained {
 pub(super) struct Pairs {
     jobs: Vec<Job>,
     retained: Option<Retained>,
+    previous: Option<(Pair, Ready)>,
     live: Option<(u64, [String; 2], Weak<()>)>,
     lane: Arc<Semaphore>,
 }
@@ -118,6 +121,7 @@ impl Default for Pairs {
         Self {
             jobs: Vec::new(),
             retained: None,
+            previous: None,
             live: None,
             lane: Arc::new(Semaphore::new(1)),
         }
@@ -128,6 +132,7 @@ impl Pairs {
     pub(super) fn clear(&mut self) {
         self.jobs.clear();
         self.retained = None;
+        self.previous = None;
         self.live = None;
     }
 }
@@ -154,6 +159,14 @@ impl Engine {
                 .is_none_or(|i| i.valid(&key, &self.cache))
         {
             return Some(saved.prepared.clone());
+        }
+        // A Previous operation changes the track epoch. Unlike a retained
+        // in-flight stream, the one prior verified recording pair survives it.
+        if let Some((saved, ready)) = &queue.previous
+            && *saved == key
+            && ready.valid(&key, &self.cache)
+        {
+            return Some(ready.prepared.clone());
         }
         let ready = queue.jobs.iter().find(|job| job.key == key)?.result.get()?;
         ready
@@ -193,6 +206,22 @@ impl Engine {
             job.task.abort();
             job.alive = Arc::new(());
             job.result = Arc::new(OnceLock::from(Ready { prepared }));
+        }
+    }
+
+    // Keep only the last confirmed, stamped handoff across track epochs.
+    // An unverified stream must still be scoped to its playback occurrence.
+    pub(in crate::engine) fn remember_previous_pair(
+        &mut self,
+        a: &Value,
+        b: &Value,
+        hints: CueHints,
+        prepared: Arc<PreparedPair>,
+    ) {
+        let key = Pair::new(a, b, hints, self.s["normalize"] == true);
+        let ready = Ready { prepared };
+        if ready.valid(&key, &self.cache) {
+            self.endings.1.previous = Some((key, ready));
         }
     }
 
@@ -248,12 +277,21 @@ impl Engine {
                 intro: self.mix_intro(b),
                 outro: self.current_outro(),
                 reference: self.reference(b),
+                deep_entry: super::super::crossfade::deep_entry(from, b),
                 ..Default::default()
             };
             let key = Pair::new(&from.meta, &b.meta, hints, normalize);
             let queue = &mut self.endings.1;
             if queue.retained.as_ref().is_some_and(|p| p.key != key) {
                 queue.retained = None;
+            }
+            if queue
+                .previous
+                .as_ref()
+                .is_some_and(|(saved, ready)| *saved == key && ready.valid(&key, &self.cache))
+            {
+                // No speculative worker is needed for the previous pair.
+                continue;
             }
             if queue.jobs.iter().any(|j| j.key == key) {
                 continue;
@@ -345,6 +383,7 @@ async fn prepare_pair(
         }
     };
     let _ = attempted.set(inputs.clone());
+    let cue_file = b.path.clone();
     let decode = async {
         let left = read(a, inputs.gains[0], true).await?;
         let right = read(b, inputs.gains[1], false).await?;
@@ -361,6 +400,7 @@ async fn prepare_pair(
         outro: key.outro,
         incoming_seconds: span,
         reference: key.reference,
+        deep_entry: key.deep_entry,
         ..Default::default()
     };
     // An in-flight blocking render cannot be aborted. Keep the one-worker
@@ -370,7 +410,11 @@ async fn prepare_pair(
         if alive.strong_count() == 0 {
             return;
         }
-        if let Some(plan) = render_preview(&tail, &head, duration, hints, [None, None])
+        let cues = (hints.deep_entry && hints.reference.is_none() && span >= 45.)
+            .then(|| cue_file.cue_index(&head, inputs.gains[1]))
+            .flatten();
+        if let Some(plan) =
+            render_preview_with_cues(&tail, &head, duration, hints, [None, None], cues.as_deref())
             && let Some(prepared) = PreparedPair::new(plan, &tail, &head)
             && alive.strong_count() > 0
         {

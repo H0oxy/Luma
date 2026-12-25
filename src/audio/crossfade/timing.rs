@@ -147,6 +147,27 @@ fn incomplete_overlap_leaves_the_playing_buffer_intact() {
 }
 
 #[test]
+fn late_musical_entry_does_not_consume_the_incoming_intro() {
+    let mut plan = Plan::plain(2 * RATE).unwrap();
+    plan.leading = 8 * RATE;
+    plan.info["cue_at"] = 8.0.into();
+    let mut old = Buffers::default();
+    let mut new = Buffers::default();
+    old.pcm.resize((2 * RATE - RATE / 25 - 1) * FRAME, 0);
+    let mut head = VecDeque::from(vec![1; 12 * RATE * FRAME]);
+    let before = old.pcm.len();
+    let incoming = head.len();
+    assert!(
+        plan.transfer_checked(&mut old, &mut new, &mut head, false)
+            .is_none()
+    );
+    assert_eq!(old.pcm.len(), before);
+    assert_eq!(head.len(), incoming);
+    assert!(new.pcm.is_empty());
+    assert_eq!(plan.leading, 8 * RATE);
+}
+
+#[test]
 fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
     let mut plan = Plan::plain(RATE).unwrap();
     plan.info["dj_strategy"] = "phrase".into();

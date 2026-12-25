@@ -36,7 +36,7 @@ impl Window {
 // Infer a *possible* four-beat bar from repeated accent evidence, not from
 // the first detected hit. A uniform beat or two equally strong phases is
 // deliberately unmetered; we must not claim a musical downbeat there.
-fn bar_phase(r: &Rhythm) -> Option<usize> {
+pub(super) fn bar_phase(r: &Rhythm) -> Option<usize> {
     let origin = *r.hits.first()? as f64;
     let mut sum = [0f32; 4];
     let mut count = [0; 4];
@@ -58,7 +58,7 @@ fn bar_phase(r: &Rhythm) -> Option<usize> {
     (mean[order[0]] > 1.18 * mean[order[1]].max(0.05)).then_some(order[0])
 }
 
-fn phase(r: &Rhythm, at: f64, bar: Option<usize>) -> Option<usize> {
+pub(super) fn phase(r: &Rhythm, at: f64, bar: Option<usize>) -> Option<usize> {
     let n = ((at - *r.hits.first()? as f64) / r.beat).round() as i64;
     Some((n - bar? as i64).rem_euclid(4) as usize)
 }
@@ -362,9 +362,29 @@ fn harmony(old: &[Option<Pitch>], new: &[Option<Pitch>], end: usize, w: Window) 
     (supported >= 3 && supported * 2 >= count).then(|| cost * count as f32 / supported as f32)
 }
 
+// Compare tonal tension over the exact source windows of a new entry.
+// Unknown pitch is not evidence that a different cue is harmonically better.
+pub(in crate::audio::crossfade) fn cue_harmony(
+    plan: &Plan,
+    tail: &[u8],
+    head: &[u8],
+) -> Option<f32> {
+    let source = plan.source_frames();
+    let end = tail.len().checked_sub(plan.trailing * FRAME)?;
+    let begin = end.checked_sub(source * FRAME)?;
+    let old = pitches(tail.get(begin..end)?.as_chunks::<FRAME>().0);
+    let new = pitches(
+        head.get(plan.leading * FRAME..(plan.leading + plan.frames) * FRAME)?
+            .as_chunks::<FRAME>()
+            .0,
+    );
+    harmony(&old, &new, source, Window::from_plan(plan))
+        .map(|cost| cost / (plan.frames / BLOCK).max(1) as f32)
+}
+
 // Confirm that the actual stretched PCM still shares attacks with
 // the incoming recording. Tempo metadata alone cannot mark a match.
-fn verified_sync(plan: &mut Plan, old: &Edge<'_>, incoming: &Rhythm) -> Option<f32> {
+pub(super) fn verified_sync(plan: &mut Plan, old: &Edge<'_>, incoming: &Rhythm) -> Option<f32> {
     let source = plan.source_frames();
     let bytes: &[u8] = if let Some((_, pcm)) = &mut plan.retimed {
         pcm.make_contiguous()

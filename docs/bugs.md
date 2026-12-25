@@ -268,3 +268,20 @@ Numbers below refer to the December 20 audit of commit `6675d74`. See [Local lat
 - **Fix** A direct file on an allowed host can continue from its probe for up to one second on an unfiltered start at offset zero. Use sequential HTTP for the initial WAV read. Retain normal seeking on resume. Merge simultaneous identical catalogue checks. A repeat can use a matching eligible signed stream for 30 seconds on the same route while the cache is incomplete. Keep the five-minute limit for completed files. Each order still has its own queue position, final policy check and redemption decision. Reuse compiled rules while their source patterns match.
 - **Fix** The panel subscribes to `/api/updates`. The widget receives state, levels and order notices on `/api/orders?updates=true`. Clock refreshes and fallback polling handle stale or lost connections.
 - **Verification** See [Track transition measurements](latency.md#track-transitions-in-074). Tests cover two device clocks, direction changes in the queue, late gain measurements, a stalled cache request, release after idle, rejection of a stale response and independent decisions after a shared lookup.
+
+## Previous track loses the crossfade plan
+
+- **Symptom:** After returning to the previous song, its successor's
+  transition is missing or changes. A trimmed entrance can also make a
+  newly started track look more than three seconds old.
+- **Cause:** Previous requeued an interrupted personal song with its old
+  resume position and listening counters, disabling a fresh natural
+  overlap. The previously confirmed graph was scoped to the old track
+  epoch.
+- **Fix:** Restart a personal successor from zero with new gain state,
+  preserve viewer-request listening credit and resume position, retain
+  one verified previous recording pair with the same cache identities,
+  gain and marks, and scope the actual mix graph to its playback epoch.
+  Measure the Previous/Restart threshold from the audible entry.
+- **Verification:** Targeted engine policy, graph epoch and local
+  cached-pair regression tests.

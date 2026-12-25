@@ -23,7 +23,7 @@ impl PairInputs {
         }
     }
 
-    fn same(&self, actual: &Self) -> bool {
+    pub(crate) fn same(&self, actual: &Self) -> bool {
         self.gains == actual.gains
             && self
                 .files
@@ -564,6 +564,43 @@ mod tests {
             };
             let plan =
                 super::super::render_preview(&tail, &head, duration, hints, [None, None]).unwrap();
+            let plan = if std::env::var_os("LUMA_CUE_SCAN").is_some() {
+                let started = Instant::now();
+                let index = super::super::CueIndex::new(&head);
+                let indexed = started.elapsed();
+                let selected = super::super::render_preview_with_cues(
+                    &tail,
+                    &head,
+                    duration,
+                    super::super::CueHints {
+                        deep_entry: true,
+                        ..hints
+                    },
+                    [None, None],
+                    index.as_ref(),
+                )
+                .unwrap();
+                println!(
+                    "{pair}: cue index {}, index {:?}, old entry {:.2}, new entry {:.2}, cue {}, total {:?}",
+                    index.is_some(),
+                    indexed,
+                    plan.offset(),
+                    selected.offset(),
+                    selected.info["cue_at"],
+                    started.elapsed()
+                );
+                assert!(selected.trailing <= plan.trailing || selected.info["cue_at"].is_null());
+                if !selected.info["cue_at"].is_null() {
+                    let at = selected.info["cue_at"].as_f64().unwrap();
+                    assert!(
+                        at >= selected.offset()
+                            && at <= selected.offset() + selected.frames as f64 / RATE as f64
+                    );
+                }
+                selected
+            } else {
+                plan
+            };
             let target = plan.target() as f64 / RATE as f64;
             let pair_saved = PreparedPair::new(plan, &tail, &head).unwrap();
             // The user seeks very near the end but still before the join.

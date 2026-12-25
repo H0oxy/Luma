@@ -1507,6 +1507,16 @@ test("the latest mix explains processing and distinguishes the soft release from
   assert.doesNotMatch(mixReportText(unknown.host.lastChild),/функция|function|delay_fake|луп|undefined|коррекция/);
 });
 
+test("musical cue distinguishes pickup offset from the actual drop",async()=>{
+  const report={seconds:4,bass:true,matched:true,intro:18,entry_section:"drop",cue_at:20,
+    musical_entry:true,envelope:[[1,0,1,0,0,0],[.7,.7,.5,.5,0,0],[0,1,0,1,0,0]]};
+  const {host}=await transitionPanel(report,"en");
+  assert.match(mixReportText(host.lastChild),/Musical cue/);
+  assert.match(mixReportText(host.lastChild),/Start 0:18\.0.*Drop \/ bass entrance.*0:20\.0/);
+  const stale=await transitionPanel({...report,cue_at:25},"en");
+  assert.doesNotMatch(mixReportText(stale.host.lastChild),/Musical cue|Drop \/ bass entrance/);
+});
+
 test("the spectral graph shows separate mid and high curves",async()=>{
   const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",
     envelope:[[1,0,1,0,0,0,1,0,1,0],[1,1,0,1,0,0,.7,.7,.5,.5],[0,1,0,1,0,0,0,1,0,1]]};

@@ -84,6 +84,12 @@ const Studio = (() => {
       hint(L("При одном выходе громкость меняется для всех. Luma измеряет уровень микрофона локально и не сохраняет голос.","A shared output affects everyone. Luma measures the microphone level locally without recording your voice.")));
     duckLabel(S?.ducking_status || prefs.ducking_status);
   }
+  function cueProgress(report){
+    if(!Number.isFinite(report?.cue_at)||!Number.isFinite(report.intro)||
+      !Number.isFinite(report.seconds)||report.seconds<=0)return null;
+    const t=(report.cue_at-report.intro)/report.seconds;
+    return t>=0&&t<=1?t:null;
+  }
   function plot(canvas,report,envelope,bass) {
     const ctx=canvas.getContext?.("2d");
     if(!ctx)return;
@@ -119,6 +125,11 @@ const Studio = (() => {
         line("#ff9ee3",4);
         ctx.setLineDash([]);
       }
+    }
+    const cue=cueProgress(report);
+    if(cue!==null){
+      ctx.fillStyle="#d8ffbc";
+      for(let y=8;y<height-8;y+=16)ctx.fillRect(left+cue*W-1,y,2,9);
     }
   }
   let fadeKey="", fadeNodes=[];
@@ -251,7 +262,8 @@ const Studio = (() => {
       (bass?L(", жёлтая — бас",", yellow shows bass"):"")+
       (bands?L(", \u043c\u044f\u0442\u043d\u0430\u044f - \u0441\u0435\u0440\u0435\u0434\u0438\u043d\u0430, \u0441\u0438\u0440\u0435\u043d\u0435\u0432\u0430\u044f - \u0432\u0435\u0440\u0445\u0438",", mint shows mids, lilac shows highs"):"")+
       (filter?L(", пунктир — сила фильтра",", dashes show filter strength"):"")+".";
-    canvas.setAttribute("aria-label",legend);
+    canvas.setAttribute("aria-label",legend+(cueProgress(report)!==null
+      ? L(" \u0421\u0432\u0435\u0442\u043b\u043e-\u0437\u0435\u043b\u0451\u043d\u044b\u0439 \u043f\u0443\u043d\u043a\u0442\u0438\u0440 \u2014 \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430."," Light green dashes mark the musical cue."):""));
     const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
     const level=Number.isFinite(report.level_db)&&report.recovery_seconds>0
       ? L("вход ","entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
@@ -267,12 +279,18 @@ const Studio = (() => {
     // Keep the legend in sync with the lines actually drawn on the canvas.
     const swatch=(name,color)=>h("span",{class:"mix-legend-item"},
       h("i",{class:"mix-swatch "+color,"aria-hidden":"true"}),h("span",{text:name}));
+    const cue=cueProgress(report);
+    const cueKind=report.entry_section==="drop"?L("\u0414\u0440\u043e\u043f / \u0432\u0441\u0442\u0443\u043f\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430","Drop / bass entrance"):
+      report.entry_section==="lead_cue"?L("\u0412\u0435\u0440\u043e\u044f\u0442\u043d\u044b\u0439 \u0432\u0445\u043e\u0434 \u0432\u043e\u043a\u0430\u043b\u0430","Likely vocal entrance"):
+      L("\u041d\u043e\u0432\u0430\u044f \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0444\u0440\u0430\u0437\u0430","Musical phrase");
+    const timestamp=v=>{const t=Math.round(v*10);return Math.floor(t/600)+":"+((t%600)/10).toFixed(1).padStart(4,"0");};
     const legendNodes=h("div",{class:"mix-legend"},
       swatch(L("Громкость","Volume"),"volume"),
       bass?swatch(L("Бас","Bass"),"bass"):null,
       bands?swatch(L("Середина","Mids"),"mids"):null,
       bands?swatch(L("Верхи","Highs"),"highs"):null,
-      filter?swatch(L("Сила фильтра","Filter strength"),"filter"):null);
+      filter?swatch(L("Сила фильтра","Filter strength"),"filter"):null,
+      cue!==null?swatch(L("\u041c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430","Musical cue"),"cue"):null);
     const row=(name,values,tone="")=>{
       const items=values.filter(Boolean);
       return items.length?h("div",{class:"mix-report-group "+tone},h("span",{class:"mix-report-label",text:name}),
@@ -284,6 +302,9 @@ const Studio = (() => {
       h("div",{class:"mix-report-status "+kind},
         h("span",{class:"mix-status-label",text:heading}),
         h("b",{class:"mix-report-duration",text:time(report.seconds)})),
+      cue!==null?row(L("\u0412\u0445\u043e\u0434 \u0432 \u0442\u0440\u0435\u043a","Musical entry"),[
+        L("\u0421\u0442\u0430\u0440\u0442 ","Start ")+timestamp(report.intro),
+        cueKind+" · "+timestamp(report.cue_at)],"highlights"):null,
       row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
       row(L("Особенности","Highlights"),[
         report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
@@ -293,7 +314,7 @@ const Studio = (() => {
       row(L("Границы","Track edges"),[
         report.rhythmic_exit?L("выход по ритму до затухания, конец −","beat exit before fade, outro −")+time(report.outro):
           report.outro>=.05?L("конец −","outro −")+time(report.outro):"",
-        report.musical_entry?L("вход по ритму с ","rhythmic entry at ")+time(report.intro):
+        cue!==null?"":report.musical_entry?L("вход по ритму с ","rhythmic entry at ")+time(report.intro):
           report.intro>=.05?L("начало −","intro −")+time(report.intro):""]));
     const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
     let picture=canvas;

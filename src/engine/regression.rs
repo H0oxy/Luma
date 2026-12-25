@@ -899,7 +899,7 @@ async fn tighter_limits_refund_a_queued_priority_order_before_interrupting_the_p
         e.lib.add(&pid, vec![track(1)]);
         e.take_next();
         let url = "http://127.0.0.1:9/song.wav";
-        let song = local(&mut e, Origin::Replay, url.into());
+        let song = local(&mut e, Origin::Replay(None), url.into());
         e.received("one", "viewer", url);
         e.commit_order(
             "one".into(),

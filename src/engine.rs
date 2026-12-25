@@ -80,7 +80,7 @@ enum Origin {
     Donation(Donation),
     Manual,
     Test,
-    Replay,
+    Replay(Option<String>),
 }
 
 #[derive(Clone)]
@@ -129,7 +129,7 @@ impl Entry {
             Origin::Manual => "manual",
             Origin::Test => "test",
             Origin::Playlist(_) => "playlist",
-            Origin::Replay => "replay",
+            Origin::Replay(_) => "replay",
         }
     }
     fn view(&self) -> Value {
@@ -934,7 +934,7 @@ impl Engine {
             && self
                 .current
                 .as_ref()
-                .is_some_and(|e| matches!(e.origin, Origin::Playlist(_) | Origin::Replay))
+                .is_some_and(|e| matches!(e.origin, Origin::Playlist(_) | Origin::Replay(_)))
     }
 
     fn immediate(&self) -> Option<&Entry> {
@@ -1229,7 +1229,7 @@ impl Engine {
                 crate::i18n::text("пропущен стримером", "skipped by the streamer")
             },
         );
-        if !matches!(e.origin, Origin::Replay) {
+        if !matches!(e.origin, Origin::Replay(_)) {
             if self.previous.len() >= interact::MAX_AVOID {
                 self.previous.pop_front();
             }
@@ -1278,13 +1278,27 @@ impl Engine {
             }
         }
     }
-    fn requeue(&mut self, at: f64) {
+    fn requeue(&mut self, at: f64, restart_personal: bool) {
         self.close_airtime_segment();
         if let Some(mut e) = self.current.take() {
-            e.heard += self.playback.heard();
+            // Previous deliberately starts the interrupted personal song
+            // again from its beginning. Preserve viewer listening credit and
+            // resume points, which are not interchangeable with replay history.
+            let restart =
+                restart_personal && matches!(e.origin, Origin::Manual | Origin::Playlist(_));
+            if restart {
+                e.heard = 0.;
+                e.resume_at = 0.;
+                e.gain = None;
+                e.live_gain = None;
+            } else {
+                e.heard += self.playback.heard();
+            }
             match &e.origin {
                 Origin::Order(_) | Origin::Donation(_) | Origin::Manual | Origin::Test => {
-                    e.resume_at = self.position + self.playback.resume_position();
+                    if !restart {
+                        e.resume_at = self.position + self.playback.resume_position();
+                    }
                     let at = if e.is_request() {
                         0
                     } else {
@@ -1317,7 +1331,7 @@ impl Engine {
                         }
                     }
                 }
-                Origin::Replay => {}
+                Origin::Replay(_) => {}
             }
         }
     }
@@ -1368,13 +1382,14 @@ impl Engine {
         true
     }
     fn play_selected(&mut self, next: Entry) {
-        self.requeue(self.elapsed());
+        self.requeue(self.elapsed(), false);
         self.paused = false;
         let at = next.resume_at;
         self.select_entry(next, at);
     }
     fn back(&mut self) {
-        if self.current.is_some() && (self.elapsed() > 3. || self.previous.is_empty()) {
+        let played_from_entry = self.elapsed() - self.entry_mix.map_or(0., |(_, _, cut)| cut);
+        if self.current.is_some() && (played_from_entry > 3. || self.previous.is_empty()) {
             if self.playback.live()
                 && let Some(mut item) = self.current.clone()
             {
@@ -1384,7 +1399,11 @@ impl Engine {
                 self.interrupt(0.);
             }
         } else if let Some(mut item) = self.previous.back().cloned() {
-            item.origin = Origin::Replay;
+            item.origin = Origin::Replay(match item.origin {
+                Origin::Playlist(pid) => Some(pid),
+                _ => None,
+            });
+            item.heard = 0.;
             item.received = None;
             item.gain = None;
             item.live_gain = None;
@@ -1395,7 +1414,7 @@ impl Engine {
                 return;
             }
             self.previous.pop_back();
-            self.requeue(0.);
+            self.requeue(0., true);
             self.paused = false;
             self.select_entry(item, 0.);
         }
@@ -1419,7 +1438,7 @@ impl Engine {
             self.current.as_ref().map(|e| &e.origin),
             Some(Origin::Order(_) | Origin::Donation(_) | Origin::Manual | Origin::Test)
         ) {
-            self.requeue(0.);
+            self.requeue(0., false);
         } else {
             self.finish_current(false);
         }

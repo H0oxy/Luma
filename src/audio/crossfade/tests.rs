@@ -69,7 +69,7 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
     p.buffers.lock().frames = (RATE * 10) as u64;
     p.buffers.lock().pcm.extend(vec![0; 5 * RATE * FRAME]);
     let head = vec![0; 5 * RATE * FRAME];
-    let plan = p
+    let (plan, _) = p
         .plan_fade(
             &head,
             5.,

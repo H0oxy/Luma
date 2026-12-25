@@ -36,6 +36,22 @@ fn blocks(kind: Pattern, count: usize, level: i16) -> Vec<u8> {
 }
 
 #[test]
+fn an_earlier_prominent_lead_guards_the_discarded_prefix() {
+    let head = [
+        blocks(Pattern::Wide, 200, 2000),
+        blocks(Pattern::Variable, 130, 5000),
+    ]
+    .concat();
+    let edge = Edge::new(&head, true, 0).unwrap();
+    assert!((150..=200).contains(&protected_prefix(&edge)));
+    let wide = blocks(Pattern::Wide, 400, 2500);
+    assert_eq!(
+        protected_prefix(&Edge::new(&wide, true, 0).unwrap()),
+        usize::MAX
+    );
+}
+
+#[test]
 fn intermittent_noise_hits_and_unbroken_tones_are_not_a_voice() {
     let find = |bytes: &[u8]| entrance(&Edge::new(bytes, true, 5 * RATE).unwrap(), 500);
     let wide = blocks(Pattern::Wide, 240, 2400);

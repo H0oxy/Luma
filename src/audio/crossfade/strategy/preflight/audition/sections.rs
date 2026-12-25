@@ -127,6 +127,40 @@ fn rate(
     head: &[u8],
     levels: &Levels,
 ) -> Option<f32> {
+    if later.info.get("cue_at").is_some() {
+        // These candidates already have their final DSP, including protected
+        // lead/low-band handoff. Require a real improvement, not a longer cut.
+        let new = Trial::measure(later, tail, head, levels);
+        let lock = !matched && later.info["matched"] == true;
+        let saved = (masking(&old.stems) - masking(&new.stems)).clamp(0., 2.);
+        let score = new.score - 0.5 * saved;
+        #[cfg(test)]
+        if std::env::var_os("LUMA_CUE_TRACE").is_some() {
+            eprintln!(
+                "cue comparison: score {:.3}->{:.3}, adjusted {:.3}; peak {:.0}->{:.0}; collision {:.3}->{:.3}; steps {:?}->{:?}; jump {:.3}->{:.3}; lock {}",
+                old.score,
+                new.score,
+                score,
+                old.stems.peak,
+                new.stems.peak,
+                old.collision,
+                new.collision,
+                old.steps,
+                new.steps,
+                old.jump,
+                new.jump,
+                lock
+            );
+        }
+        return (new.stems.peak <= old.stems.peak.max(31000.)
+            && new.collision <= old.collision + 0.02
+            && new.steps[0] <= old.steps[0] + 0.75
+            && new.steps[1] <= old.steps[1] + 0.65
+            && new.jump <= old.jump + 0.12
+            && (score + 0.12 < old.score
+                || lock && score <= old.score + 0.10 && new.jump <= old.jump + 0.08))
+            .then_some(score);
+    }
     let original = (later.info["entry_section"] != "rise").then(|| later.clone());
     Render::new(later, tail, head, levels).contour(later);
     let mut new = Trial::measure(later, tail, head, levels);

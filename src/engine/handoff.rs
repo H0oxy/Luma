@@ -195,7 +195,7 @@ impl Engine {
                 if ended {
                     self.finish_current(true);
                 } else {
-                    self.requeue(0.);
+                    self.requeue(0., true);
                 }
                 self.select_entry(item, 0.);
             }

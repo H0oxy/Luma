@@ -140,3 +140,62 @@ three-band path (2.77 to 0.30 seconds-equivalent of shared bass, and
 pairs was approximately 0 to 78 ms, once per prepared pair. These
 are numeric comparisons, not a listening test or a claim that the
 reference's exact mixes have been reproduced.
+
+## Musical entry landmarks
+
+A verified local personal-to-personal pair can compare the ordinary
+prepared plan against later structural entry candidates. The existing
+41-second background decoder window already supplies the context; the
+normal 29-second live standby allocation is unchanged. The cache file
+owns one compact 10 ms feature and landmark index at its exact fixed
+gain, including a negative result. Eviction or a changed gain invalidates
+the index; it stores no audio beyond the existing media cache.
+
+Look for sustained bass/energy entrances, supported bar boundaries and
+a possible lead entrance. Independently check up to three overlapping
+local pulse windows, so a change of metre in an opening cannot become
+a fictitious global rhythm. Keep only the strongest eight landmarks, use
+four-, eight- or sixteen-beat pickup windows, compare incoming and outgoing
+accent patterns and verify alignment against the actual stretched PCM.
+The decoder starts before the selected landmark; the low-band handoff
+can meet the drop while the existing lead envelope protects a likely vocal
+entrance. These are signal heuristics, not lyric or stem recognition.
+A landmark can also be reached from the existing entrance without
+skipping any extra music. Only a repeating opening with no earlier
+prominent centre lead may be shortened, and at most 24 seconds or one sixth of the incoming recording.
+Keep the outgoing end of the incumbent, protect the one-third overlap
+budget, and reject insufficient context or a worse mixed result. When both tonal
+windows contain reliable pitch evidence, reject a substantially more
+dissonant candidate as well.
+Rank cheaply and attempt at most four timing candidates, rendering at
+most two. When the evidence is weak or the rendered comparison does not
+improve, keep the already prepared automatic transition. No new setting.
+
+The prepared result carries the original source entry and musical cue
+timestamps on the same timeline; the active graph draws the cue and
+labels the reason separately from the actual playback start. A natural
+handoff may read beyond the ordinary standby limit only for a matching
+verified local plan, using the existing decoder. A materially late
+musical handoff is abandoned rather than skipping the opening into a
+misaligned transition. Requests, resumed tracks, explicit references
+and disabled gapless retain the existing protected policy; no additional
+musical cuts are introduced for viewer requests.
+
+Verification uses generated pulses and the optional existing local
+decoder regression (`LUMA_CUE_SCAN=1` with `LUMA_SEEK_LIBRARY` and
+`LUMA_SEEK_PAIRS`). Only numeric timings and selected cue locations are
+printed, not audio.
+
+On the generated 41-second prefix, the incumbent began at 0:00. The
+extended plan began at 0:22, aligned its bass handoff to the measured
+0:26 drop, retained the incumbent's ending, and reused the same cue after
+a seek. The early-drop fixture retains its original start. A separate
+fixture checks a local tempo change and one checks prior lead protection.
+
+In the final debug run on local pairs 0015-0016 and 0023-0024 of the
+supplied Random-Songs-500 folder, the incoming cue index took 135 and
+214 ms respectively. Both retained the existing plan rather than
+accept a weaker musical cut, and reuse after a seek took approximately
+12 ms per pair. Earlier checks of three other local pairs also retained
+the incumbent. This is a conservative signal-based comparison, not a
+claim that the newly selected cue is audible on every recording.

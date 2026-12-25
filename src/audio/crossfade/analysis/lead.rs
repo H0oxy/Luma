@@ -90,6 +90,24 @@ fn voiced(edge: &Edge<'_>, at: usize) -> bool {
     support[0] >= 3 && support[1] >= 3 && changing >= 4
 }
 
+// A possible lead already audible in the discarded prefix is reason to
+// retain it, even when the more specific entrance detector cannot label it.
+pub(super) fn protected_prefix(edge: &Edge<'_>) -> usize {
+    bands(edge, edge.levels.len())
+        .chunks(50)
+        .enumerate()
+        .find(|(i, part)| {
+            part.len() >= 30
+                && part
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, b)| b.prominent(edge.levels[*i * 50 + *j]))
+                    .count()
+                    >= 25
+        })
+        .map_or(usize::MAX, |(i, _)| i * 50)
+}
+
 pub(super) fn entrance(edge: &Edge<'_>, limit: usize) -> Option<usize> {
     // Demand support throughout the following second, allowing short
     // gaps between words. A bass hit or isolated snare is insufficient.

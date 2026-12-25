@@ -1,5 +1,6 @@
 //! Render a playlist transition without opening a device or moving the queue.
 //! Both sources are interleaved stereo s16le at the device rate.
+pub(crate) use super::analysis::CueIndex;
 use super::{
     Buffers, CueHints, FRAME, HEAD_SECONDS, LiveGain, MAX_SECONDS, MUSICAL_MAX_SECONDS, Plan, RATE,
     TAIL_SECONDS, head_bytes,
@@ -7,12 +8,24 @@ use super::{
 use crate::audio::normalize::Level;
 use serde_json::{Value, json};
 
+#[cfg(test)]
 pub(crate) fn render_preview(
+    tail: &[u8],
+    head: &[u8],
+    duration: f64,
+    hints: CueHints,
+    live: [Option<&LiveGain>; 2],
+) -> Option<Plan> {
+    render_preview_with_cues(tail, head, duration, hints, live, None)
+}
+
+pub(crate) fn render_preview_with_cues(
     tail: &[u8],
     head: &[u8],
     duration: f64,
     mut hints: CueHints,
     live: [Option<&LiveGain>; 2],
+    cues: Option<&CueIndex>,
 ) -> Option<Plan> {
     if !duration.is_finite()
         || duration <= 0.
@@ -65,6 +78,46 @@ pub(crate) fn render_preview(
         hints,
         (out.clone(), input.clone()),
     )?;
+    // Explore the longer verified local prefix only in background preparation.
+    // The usual lookahead still owns the incumbent and every cold/live fallback.
+    if hints.deep_entry
+        && !hints.preserve_edges
+        && hints.reference.is_none()
+        && live.iter().all(Option::is_none)
+        && plan.info.get("vocal_after").is_none()
+        && plan.info.get("loop_beats").is_none()
+        && let Some(cues) = cues
+    {
+        let levels = (None, None);
+        let max = (limit * RATE as f64) as usize;
+        let candidates = cues.candidates(&plan, tail, head, max, length, hints.incoming_seconds);
+        let has_candidates = !candidates.is_empty();
+        let base_harmony = has_candidates
+            .then(|| super::analysis::dj::cue_harmony(&plan, tail, head))
+            .flatten();
+        let candidates = candidates.into_iter().filter_map(|mut p| {
+            super::strategy::arrange(&mut p, tail, head);
+            super::dynamics::adapt(&mut p, tail, head, None, None);
+            if p.info.get("vocal_after").is_none() {
+                super::strategy::focus_bass(&mut p, tail, head, &levels);
+                super::strategy::spectral_mix(&mut p, tail, head, &levels);
+            }
+            p.record_envelope();
+            if base_harmony.is_some_and(|before| {
+                super::analysis::dj::cue_harmony(&p, tail, head)
+                    .is_some_and(|after| after > before + 0.06)
+            }) {
+                return None;
+            }
+            Some(p)
+        });
+        if has_candidates
+            && let Some(selected) =
+                super::strategy::best_pickup(&plan, candidates, tail, head, &levels)
+        {
+            plan = selected;
+        }
+    }
     // Drawing consumes a copy of the tempo-corrected tail. Keep the
     // original plan for the main player's exact first mixed frame.
     plan.info = render(plan.clone(), tail, head, length)?;

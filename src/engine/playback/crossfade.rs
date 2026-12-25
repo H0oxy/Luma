@@ -99,7 +99,11 @@ impl Engine {
 
     pub(super) fn reference(&self, next: &Entry) -> Option<Reference> {
         let old = self.current.as_ref()?;
-        let (Origin::Playlist(pid), Origin::Playlist(target)) = (&old.origin, &next.origin) else {
+        let pid = match &old.origin {
+            Origin::Playlist(pid) | Origin::Replay(Some(pid)) => pid,
+            _ => return None,
+        };
+        let Origin::Playlist(target) = &next.origin else {
             return None;
         };
         if pid != target
@@ -142,7 +146,7 @@ impl Engine {
         let Some(item) = &self.current else { return 0. };
         // A playlist can be measured or restored during this very song.
         // Read the same row as the dock without scanning a large list.
-        if let Origin::Playlist(pid) = &item.origin
+        if let Origin::Playlist(pid) | Origin::Replay(Some(pid)) = &item.origin
             && let Some(p) = self.lib.get(pid)
             && let Some(i) = p.pos.checked_sub(1)
             && let Some(row) = p.tracks.get(i).filter(|r| r["url"] == item.url())
@@ -169,17 +173,27 @@ impl Engine {
                 let (p, i) = self.lib.peek()?;
                 let row = p.tracks.get(i)?;
                 let url = string(row, "url");
-                let next = self.upcoming.iter().map(|job| &job.item).find(|item| {
-                    matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
-                        && item.url() == url
+                let saved = self.resume.as_ref().filter(|(item, _)| {
+                    item.url() == url
+                        && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
                 });
-                let resume = self
-                    .resume
-                    .as_ref()
-                    .filter(|(item, _)| {
-                        item.url() == url
-                            && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                // Previous can return a fresh playlist successor before the
+                // standby list refreshes. The saved entry already owns that row.
+                let next = self
+                    .upcoming
+                    .iter()
+                    .map(|job| &job.item)
+                    .find(|item| {
+                        matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                            && item.url() == url
+                            && saved.is_none_or(|(s, _)| {
+                                item.id == s.id
+                                    && item.resume_at == s.resume_at
+                                    && item.heard == s.heard
+                            })
                     })
+                    .or_else(|| saved.map(|(item, _)| item));
+                let resume = saved
                     .map(|(_, at)| *at)
                     .or_else(|| {
                         self.earlier
@@ -380,6 +394,7 @@ impl Engine {
             intro: self.mix_intro(next),
             outro: self.current_outro(),
             reference: self.reference(next),
+            deep_entry: deep_entry(old, next),
             incoming_seconds: span,
             ..Default::default()
         };
@@ -398,6 +413,7 @@ impl Engine {
         // its first mixed frame. The actual pair stays visible until the
         // last mixed frame instead of prematurely showing the next pair.
         if self.last_mix["eid_in"].as_u64() == Some(old.id)
+            && self.last_mix["track_epoch"].as_u64() == Some(self.track_epoch)
             && self.last_mix["envelope"].is_array()
             && let Some((elapsed, span, advance)) = self.playback.mix_clock()
         {
@@ -623,7 +639,7 @@ impl Engine {
             })
             .unwrap_or_default();
         let current_reference = self.current.as_ref().and_then(|old| {
-            (matches!(&old.origin, Origin::Playlist(pid) if pid == &p.id)
+            (matches!(&old.origin, Origin::Playlist(pid) | Origin::Replay(Some(pid)) if pid == &p.id)
                 && smart(&self.s)
                 && p.smart_mix()
                 && old.audio_key() == old.key()
@@ -794,6 +810,13 @@ pub(super) fn protect_request_intro(item: &Entry, duration: f64) -> bool {
     item.is_request()
         && !matches!(item.origin, Origin::Test)
         && duration < REFUND_BEFORE + crate::audio::crossfade::TAIL_SECONDS + 1.
+}
+
+// New content-skipping candidates are restricted to personal recordings.
+pub(super) fn deep_entry(old: &Entry, next: &Entry) -> bool {
+    [old, next]
+        .iter()
+        .all(|e| !matches!(e.origin, Origin::Order(_) | Origin::Donation(_)))
 }
 
 fn head_seconds(smart: bool, duration: f64, budget: f64, expected: f64, intro: f64) -> f64 {
@@ -1153,8 +1176,8 @@ pub(super) async fn drain(
             _ = &mut changed => continue,
             Some(plan) = async {
                 let attempt = async {
-                    if planned.is_some() {
-                        return planned;
+                    if let Some(plan) = planned {
+                        return Some((plan, None));
                     }
                     // At EOF the decoder, not catalogue metadata, determines
                     // how much audio remains. On the stream route count only
@@ -1184,6 +1207,7 @@ pub(super) async fn drain(
                         outro: if preserve_edges {0.} else {inner.lock().current_outro()},
                         incoming_seconds: span,
                         preserve_edges,
+                        deep_entry: inner.lock().current.as_ref().is_some_and(|old| deep_entry(old, item)),
                     };
                     let fixed = smart && !preserve_edges && start.live_gain.is_none();
                     let inputs = outgoing_file.zip(start.pcm.cache_file())
@@ -1201,26 +1225,21 @@ pub(super) async fn drain(
                     if duration < minimum && prepared.is_none() {
                         return None;
                     }
-                    let bytes = if start.expected > 0. {
+                    // Only an already verified local pair can ask for more
+                    // than the ordinary standby decoder's 29 s head limit.
+                    let deep_window = |pair: Option<&Arc<crate::audio::crossfade::PreparedPair>>| {
+                        let pair = pair?;
+                        let stamp = pair.inputs.as_ref()?;
+                        (pair.required_head_seconds() > 29.
+                            && inputs.as_ref().is_some_and(|actual| stamp.same(actual)))
+                            .then(|| (pair.required_head_seconds().ceil() as u32 + 1).min(41))
+                    };
+                    if start.expected > 0. && deep_window(prepared.as_ref()).is_none() {
                         let head = head_seconds(smart, duration, budget, span, mark)
                             .max(reference.map_or(0., Reference::head))
                             // head_bytes already adds a second of context.
                             .max(prepared.as_ref().map_or(0., |p| (p.required_head_seconds() - 0.99).max(0.)));
-                        start.pcm.head(head, mark).await?
-                    } else {
-                        start.pcm.buffered_head()
-                    };
-                    if !playback.can_overlap() {
-                        return None;
-                    }
-                    // Downsample the intro before plan_fade waits for the device cursor.
-                    // Keep the original capture empty: Next or EOF can still take this
-                    // decoder and feed the same bytes through normal playback.
-                    let mut capture = start.capture.as_ref().and_then(|_| {
-                        inner.lock().profiles.capture(&start.key, start.expected)
-                    });
-                    if let Some(tap) = &mut capture {
-                        tap.feed(bytes);
+                        start.pcm.head(head, mark).await?;
                     }
                     let window = if smart { budget } else { duration };
                     let _priority = if smart {
@@ -1231,9 +1250,27 @@ pub(super) async fn drain(
                         let a = e.current.as_ref()?.meta.clone();
                         Some(e.prioritize_live_pair(&a, &item.meta))
                     } else { None };
-                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, FadeContext { source_duration, max_target_seconds: paid_budget, inputs, prepared }).await?;
+                    if let Some(seconds) = deep_window(prepared.as_ref())
+                        && start.pcm.buffered_head().len() < crate::audio::pcm_bytes(f64::from(seconds))
+                    {
+                        start.pcm.mix_window(seconds).await?;
+                    }
+                    if !playback.can_overlap() {
+                        return None;
+                    }
+                    let bytes = start.pcm.buffered_head();
+                    // Downsample the intro before plan_fade waits for the device cursor.
+                    // Keep the original capture empty: Next or EOF can still take this
+                    // decoder and feed the same bytes through normal playback.
+                    let mut capture = start.capture.as_ref().and_then(|_| {
+                        inner.lock().profiles.capture(&start.key, start.expected)
+                    });
+                    if let Some(tap) = &mut capture {
+                        tap.feed(bytes);
+                    }
+                    let (plan, saved) = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, FadeContext { source_duration, max_target_seconds: paid_budget, inputs, prepared }).await?;
                     start.capture = capture;
-                    Some(plan)
+                    Some((plan, saved.map(|pair| (pair, hints))))
                 }.await;
                 if attempt.is_none() { soften(); }
                 attempt
@@ -1255,7 +1292,7 @@ pub(super) async fn drain(
                 && same(item, &next)
                 && policy(&next, &start.track, start.expected, &e.s).is_ok()
             {
-                let Some(mut plan) = plan else {
+                let Some((mut plan, saved)) = plan else {
                     if start.capture.is_some() {
                         start.capture = e.profiles.capture(&start.key, start.expected);
                     }
@@ -1288,15 +1325,22 @@ pub(super) async fn drain(
                             info["seconds"] = json!(seconds);
                             let previous = e.current.as_ref().unwrap();
                             info["title_out"] = json!(string(&previous.meta, "title"));
-                            if let Origin::Playlist(pid) = &previous.origin {
+                            if let Origin::Playlist(pid) | Origin::Replay(Some(pid)) =
+                                &previous.origin
+                            {
                                 info["playlist_out"] = json!(pid);
                                 info["url_out"] = json!(previous.url());
                             }
                             info["title_in"] = json!(string(&next.meta, "title"));
+                            if let Some((pair, hints)) = saved {
+                                let old = previous.meta.clone();
+                                e.remember_previous_pair(&old, &next.meta, hints, pair);
+                            }
                             e.advance_mix(next);
                             // A preview of a different pair may still be open. Bind
                             // the live graph to this exact playback occurrence.
                             info["eid_in"] = json!(e.current.as_ref().unwrap().id);
+                            info["track_epoch"] = json!(e.track_epoch);
                             e.last_mix = info;
                             e.current.as_mut().unwrap().ready = item.ready.clone();
                             e.playback = incoming;
@@ -1829,7 +1873,7 @@ fn active_graph_uses_actual_fade_clock_until_overlap_ends() {
     e.select_entry(incoming, 1.);
     e.paused = false;
     e.orders.push_back(next);
-    e.last_mix = json!({"eid_in":e.current.as_ref().unwrap().id,"rev":7,"plan_revision":"pair:17","title_out":"A","title_in":"B",
+    e.last_mix = json!({"eid_in":e.current.as_ref().unwrap().id,"track_epoch":e.track_epoch,"rev":7,"plan_revision":"pair:17","title_out":"A","title_in":"B",
         "seconds":4.,"envelope":[[1.,0.,1.,0.,0.,0.],[0.,1.,0.,1.,0.,0.]]});
     e.playback.mock_mix_clock(1., 4., 0.02);
     let first = e.active_transition(false);
@@ -1858,6 +1902,14 @@ fn active_graph_uses_actual_fade_clock_until_overlap_ends() {
     assert_eq!(after["title_out"], "B");
     assert_eq!(after["title_in"], "C");
     assert!(after.get("cursor").is_none());
+    // Requeueing can keep the same entry id, but an old natural graph
+    // must not attach to a later manual fade or restored playback.
+    let resumed = e.current.as_ref().unwrap().clone();
+    e.select_entry(resumed, 0.);
+    e.playback.mock_mix_clock(1., 4., 0.02);
+    let new_occurrence = e.active_transition(false);
+    assert_eq!(new_occurrence["title_out"], "B");
+    assert!(new_occurrence.get("cursor").is_none());
 }
 
 #[test]

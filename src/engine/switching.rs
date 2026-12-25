@@ -747,7 +747,7 @@ async fn burst_handoffs() {
                 e.s["volume_stream"] = json!(0.);
                 e.s["normalize"] = json!(false);
                 e.s["switch_fade_manual"] = json!(false);
-                let song = regression::local(&mut e, Origin::Replay, urls[0].clone());
+                let song = regression::local(&mut e, Origin::Replay(None), urls[0].clone());
                 e.select_entry(song, 0.);
                 for url in &urls[1..] {
                     let next = regression::local(&mut e, Origin::Manual, url.clone());
@@ -1066,7 +1066,7 @@ async fn an_order_opening_at_the_end_of_a_song_keeps_its_connection() {
             e.s["volume_stream"] = json!(0.);
             e.s["music_sites"] = json!(["127.0.0.1"]);
             e.s["orders_first"] = json!(true);
-            let song = regression::local(&mut e, Origin::Replay, a.clone());
+            let song = regression::local(&mut e, Origin::Replay(None), a.clone());
             e.select_entry(song, 2.4);
         }
         let worker = tokio::spawn(run(app.inner.clone()));

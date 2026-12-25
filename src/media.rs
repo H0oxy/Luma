@@ -693,9 +693,27 @@ const FILE_BYTES: usize = 128 * 1024 * 1024;
 pub struct CacheFile {
     path: TempPath,
     bytes: OwnedSemaphorePermit,
+    cue_index: Mutex<Option<(f64, Option<Arc<audio::crossfade::CueIndex>>)>>,
 }
 
 impl CacheFile {
+    // The caller has verified the local extent and fixed decoder gain.
+    // Do not hold a lock while measuring PCM on a blocking worker.
+    pub(crate) fn cue_index(
+        &self,
+        head: &[u8],
+        gain: f64,
+    ) -> Option<Arc<audio::crossfade::CueIndex>> {
+        if let Some((saved, cues)) = self.cue_index.lock().as_ref()
+            && *saved == gain
+        {
+            return cues.clone();
+        }
+        let cues = audio::crossfade::CueIndex::new(head).map(Arc::new);
+        *self.cue_index.lock() = Some((gain, cues.clone()));
+        cues
+    }
+
     pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
         std::fs::File::open(&self.path)
     }
@@ -1226,6 +1244,7 @@ async fn download_stream(
     let mut entry = CacheFile {
         path,
         bytes: cache.reserve(0)?,
+        cue_index: Default::default(),
     };
     let mut file = tokio::fs::File::from_std(file);
     let mut cmd = ffmpeg();
@@ -1486,6 +1505,7 @@ mod tests {
                         .unwrap()
                         .into_temp_path(),
                     bytes: cache.reserve(1).unwrap(),
+                    cue_index: Default::default(),
                 }),
                 track: track(key.clone(), 2),
                 key,
@@ -1524,6 +1544,7 @@ mod tests {
             let path = Arc::new(CacheFile {
                 path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
                 bytes: cache.reserve(4).unwrap(),
+                cue_index: Default::default(),
             });
             cache.data.lock().ready.push_back(Cached {
                 key: key.into(),
@@ -1561,6 +1582,7 @@ mod tests {
             path: Arc::new(CacheFile {
                 path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
                 bytes: cache.reserve(0).unwrap(),
+                cue_index: Default::default(),
             }),
             track: track("song".into(), 0),
             seconds: 67.2,
@@ -1779,6 +1801,7 @@ mod tests {
             path: Arc::new(CacheFile {
                 path: file,
                 bytes: cache.reserve(0).unwrap(),
+                cue_index: Default::default(),
             }),
             track: track("song".into(), 1),
             seconds: 1.,

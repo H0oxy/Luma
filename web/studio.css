@@ -217,6 +217,7 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 .mix-swatch.volume{color:#7bcbff}.mix-swatch.bass{color:#f6c650}
 .mix-swatch.mids{color:#9ee3c0}.mix-swatch.highs{color:#bcabfa}
 .mix-swatch.filter{color:#ff9ee3;border-top-style:dashed}
+.mix-swatch.cue{color:#d8ffbc;border-top-style:dotted}
 .mix-report-status{display:flex;align-items:center;justify-content:space-between;gap:8px;padding:7px 9px;border-radius:9px;background:#ffffff06;border:1px solid var(--line);color:var(--lilac)}
 .mix-status-label{display:flex;align-items:center;gap:7px;font-weight:650;min-width:0}
 .mix-status-label::before{content:"";width:6px;height:6px;flex-shrink:0;border-radius:50%;background:currentColor}

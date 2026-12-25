@@ -396,6 +396,62 @@ fn interrupted_playlist_resumes_and_controls_invalidate_decoder() {
 }
 
 #[test]
+fn previous_after_intro_trim_restarts_personal_successor_but_keeps_paid_credit() {
+    for kind in ["playlist", "manual", "paid"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        e.s["orders_first"] = json!(false);
+        let pid = e.lib.active.clone();
+        if kind == "playlist" {
+            e.lib.add(&pid, vec![track(1), track(2)]);
+        }
+        let old_origin = if kind == "playlist" {
+            Origin::Playlist(pid.clone())
+        } else {
+            Origin::Manual
+        };
+        let current_origin = match kind {
+            "playlist" => Origin::Playlist(pid.clone()),
+            "paid" => Origin::Order("paid".into()),
+            _ => Origin::Manual,
+        };
+        let old = e.entry(old_origin, track(1), String::new());
+        let mut current = e.entry(current_origin, track(2), String::new());
+        current.heard = 1.5;
+        current.gain = Some(0.);
+        current.live_gain = Some(crate::audio::LiveGain::default());
+        let id = current.id;
+        e.previous.push_back(old);
+        // Intro trimming starts the source at 6s, but the listener has
+        // only just entered this recording. Previous is not Restart.
+        e.select_entry(current, 6.);
+        e.entry_mix = Some((0., 10., 6.));
+        e.paused = false;
+        e.command(&json!({"cmd":"back"}));
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&track(1), "url"));
+        assert_eq!(e.current.as_ref().unwrap().heard, 0.);
+        assert_eq!(e.position, 0.);
+        let replay = &e.current.as_ref().unwrap().origin;
+        assert!(
+            matches!(replay, Origin::Replay(p) if p.as_ref() == (kind == "playlist").then_some(&pid))
+        );
+        let next = e.lookahead().into_iter().next().unwrap();
+        assert_eq!(next.id, id);
+        if kind == "paid" {
+            assert_eq!(next.resume_at, 6.);
+            assert_eq!(next.heard, 1.5);
+            assert!(next.live_gain.is_some());
+        } else {
+            assert_eq!(next.resume_at, 0.);
+            assert_eq!(next.heard, 0.);
+            assert!(next.gain.is_none());
+            assert!(next.live_gain.is_none());
+        }
+    }
+}
+
+#[test]
 fn youtube_verification_keeps_the_current_song_for_retry_or_skip() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());

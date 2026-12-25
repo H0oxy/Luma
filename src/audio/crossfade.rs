@@ -17,7 +17,9 @@ mod prepared;
 pub(crate) use prepared::{PairInputs, PreparedPair};
 mod preview_pair;
 mod reference;
+#[cfg(test)]
 pub(crate) use preview_pair::render_preview;
+pub(crate) use preview_pair::{CueIndex, render_preview_with_cues};
 pub(crate) use reference::Reference;
 #[cfg(test)]
 mod render_pair;
@@ -163,7 +165,7 @@ impl Playback {
         incoming: Option<&LiveGain>,
         hints: CueHints,
         context: FadeContext,
-    ) -> Option<Plan> {
+    ) -> Option<(Plan, Option<Arc<PreparedPair>>)> {
         let FadeContext {
             source_duration,
             max_target_seconds,
@@ -226,7 +228,7 @@ impl Playback {
             let bounded_tail = &tail[tail.len().saturating_sub(max_target.saturating_mul(FRAME))..];
             let plan = Plan::prepare(
                 bounded_tail,
-                &head,
+                &head[..head.len().min(head_bytes(TAIL_SECONDS))],
                 max,
                 source_length,
                 smart,
@@ -267,9 +269,13 @@ impl Playback {
         };
         // Reuse the displayed report when these exact curves begin playing.
         plan.info["plan_revision"] = format!("pair:{}", graph.revision).into();
-        self.wait_fade_graph(plan.exit_window(), Some(graph), saved.map(|p| (p, hints)))
-            .await;
-        Some(plan)
+        self.wait_fade_graph(
+            plan.exit_window(),
+            Some(graph),
+            saved.clone().map(|p| (p, hints)),
+        )
+        .await;
+        Some((plan, saved))
     }
 
     pub(crate) fn planned_pair(&self) -> Option<(Arc<PreparedPair>, CueHints)> {
@@ -645,6 +651,10 @@ impl Plan {
     ) -> Option<(usize, f64)> {
         let remaining = (old.pcm.len() / FRAME).checked_sub(self.trailing)?;
         let late = self.source_frames().checked_sub(remaining)?;
+        // A musical entrance is authorized only as part of the planned mix.
+        if late > RATE / 25 && self.info.get("cue_at").is_some() {
+            return None;
+        }
         let available = (head.len() / FRAME).checked_sub(self.leading)?;
         // A stretched tail starts with 40 ms of the exact source. Beyond
         // that we cannot splice into it without a jump in the waveform.
@@ -723,6 +733,7 @@ impl Plan {
                 "separation_db",
                 "rhythmic_exit",
                 "musical_entry",
+                "cue_at",
                 "entry_section",
                 "section_db",
                 "dj_strategy",

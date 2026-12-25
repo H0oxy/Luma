@@ -4,7 +4,7 @@ use super::{Engine, Json, Server, Value, error, json, response, restarted, text}
 use crate::{
     audio::{
         LiveGain,
-        crossfade::{CueHints, Plan, Reference, render_preview},
+        crossfade::{CueHints, Plan, Reference, render_preview_with_cues},
         pcm_bytes, pcm_time,
     },
     engine::AutoSource,
@@ -189,6 +189,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
             b,
             CueHints {
                 preserve_edges: pair.settings["crossfade_gapless"] == false,
+                deep_entry: true,
                 reference: Reference::pair(a, b),
                 intro: b["mix_intro"].as_f64().unwrap_or_default(),
                 outro: a["mix_outro"].as_f64().unwrap_or_default(),
@@ -279,6 +280,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         let mut left = left;
         let hints = CueHints {
             preserve_edges: pair.settings["crossfade_gapless"] == false,
+            deep_entry: true,
             reference: Reference::pair(a, b),
             intro: b["mix_intro"].as_f64().unwrap_or_default(),
             outro: a["mix_outro"].as_f64().unwrap_or_default(),
@@ -301,12 +303,29 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
                 .and_then(|p| p.for_click(tail, head, left.source.expected, hints.incoming_seconds))
                 .and_then(|p| p.complete_preview(tail, head, left.source.expected))
                 .or_else(|| {
-                    render_preview(
+                    let cues = if hints.deep_entry
+                        && !hints.preserve_edges
+                        && hints.reference.is_none()
+                        && hints.incoming_seconds >= 45.
+                        && left.source.local.is_some()
+                        && left.live_gain.is_none()
+                        && right.live_gain.is_none()
+                    {
+                        right
+                            .source
+                            .local
+                            .as_ref()
+                            .and_then(|f| f.cue_index(head, right.source.gain))
+                    } else {
+                        None
+                    };
+                    render_preview_with_cues(
                         tail,
                         head,
                         left.source.expected,
                         hints,
                         [left.live_gain.as_ref(), right.live_gain.as_ref()],
+                        cues.as_deref(),
                     )
                 })?;
             let cut = plan.info["join"].as_f64()? - plan.info["before"].as_f64()?;
