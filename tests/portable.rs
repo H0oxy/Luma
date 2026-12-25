@@ -518,6 +518,37 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     let response =
         cmd(json!({"cmd":"seek","instance":instance,"eid":first["now"]["eid"],"t":0.})).await?;
     ensure!(response["ok"] == true, "{response}");
+    let after_seek = timeout(Duration::from_secs(8), async {
+        loop {
+            let s = state().await?;
+            let next = &s["active_transition"];
+            if s["now"]["playing"] == true
+                && s["now"]["session"] != first["now"]["session"]
+                && title_is(&s["now"]["title"], "a")
+                && next["ready"] == true
+                && next["status"] == "live"
+            {
+                return Ok::<Value, anyhow::Error>(s);
+            }
+            sleep(Duration::from_millis(100)).await;
+        }
+    })
+    .await
+    .context("saved plan did not return after seek")??;
+    ensure!(
+        after_seek["active_transition"]["plan_revision"] == descriptor["plan_revision"],
+        "same pair was recalculated: {} -> {}",
+        descriptor,
+        after_seek["active_transition"]
+    );
+    let after_graph = cmd(json!({"cmd":"active_transition","instance":instance,
+        "key":after_seek["active_transition"]["key"]}))
+    .await?;
+    ensure!(
+        after_graph["transition"]["preview"]["envelope"]
+            == graph["transition"]["preview"]["envelope"],
+        "the retained envelope changed"
+    );
     let second = wait_graph("b", "a").await?;
     ensure!(
         second["now"]["transition"]["entry"].is_array(),

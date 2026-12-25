@@ -100,8 +100,19 @@ impl Drop for Job {
     }
 }
 
+// One confirmed live pair, even while its downloads are still in
+// progress. The exact ending and incoming PCM are checked again when
+// replayed; a known cache identity/gain stamp must also remain valid.
+struct Retained {
+    key: Pair,
+    epoch: u64,
+    inputs: Option<Inputs>,
+    prepared: Arc<PreparedPair>,
+}
+
 pub(super) struct Pairs {
     jobs: Vec<Job>,
+    retained: Option<Retained>,
     lane: Arc<Semaphore>,
 }
 
@@ -109,6 +120,7 @@ impl Default for Pairs {
     fn default() -> Self {
         Self {
             jobs: Vec::new(),
+            retained: None,
             lane: Arc::new(Semaphore::new(1)),
         }
     }
@@ -117,6 +129,7 @@ impl Default for Pairs {
 impl Pairs {
     pub(super) fn clear(&mut self) {
         self.jobs.clear();
+        self.retained = None;
     }
 }
 
@@ -127,12 +140,22 @@ impl Engine {
         b: &Value,
         hints: CueHints,
     ) -> Option<Arc<PreparedPair>> {
-        let jobs = &self.endings.1.jobs;
-        if jobs.is_empty() || hints.preserve_edges {
+        if hints.preserve_edges {
             return None;
         }
         let key = Pair::new(a, b, hints, self.s["normalize"] == true);
-        let ready = jobs.iter().find(|job| job.key == key)?.result.get()?;
+        let queue = &self.endings.1;
+        if let Some(saved) = &queue.retained
+            && saved.epoch == self.track_epoch
+            && saved.key == key
+            && saved
+                .inputs
+                .as_ref()
+                .is_none_or(|i| i.valid(&key, &self.cache))
+        {
+            return Some(saved.prepared.clone());
+        }
+        let ready = queue.jobs.iter().find(|job| job.key == key)?.result.get()?;
         ready
             .valid(&key, &self.cache)
             .then(|| ready.prepared.clone())
@@ -149,22 +172,28 @@ impl Engine {
         prepared: Arc<PreparedPair>,
     ) {
         let key = Pair::new(a, b, hints, self.s["normalize"] == true);
-        let Some(job) = self.endings.1.jobs.iter_mut().find(|job| job.key == key) else {
-            return;
-        };
-        let Some(inputs) = job
-            .result
-            .get()
-            .map(|r| r.inputs.clone())
-            .or_else(|| job.attempted.get().cloned())
-        else {
-            return;
-        };
-        if !inputs.valid(&key, &self.cache) {
+        let queue = &mut self.endings.1;
+        let job = queue.jobs.iter_mut().find(|j| j.key == key);
+        let inputs = job.as_ref().and_then(|j| {
+            j.result
+                .get()
+                .map(|r| r.inputs.clone())
+                .or_else(|| j.attempted.get().cloned())
+        });
+        // A replaced file or gain requires normal recalculation.
+        if inputs.as_ref().is_some_and(|i| !i.valid(&key, &self.cache)) {
             return;
         }
-        job.task.abort();
-        job.result = Arc::new(OnceLock::from(Ready { inputs, prepared }));
+        queue.retained = Some(Retained {
+            key,
+            epoch: self.track_epoch,
+            inputs: inputs.clone(),
+            prepared: prepared.clone(),
+        });
+        if let Some((job, inputs)) = job.zip(inputs) {
+            job.task.abort();
+            job.result = Arc::new(OnceLock::from(Ready { inputs, prepared }));
+        }
     }
 
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
@@ -174,6 +203,15 @@ impl Engine {
         {
             self.endings.1.clear();
             return;
+        }
+        if self
+            .endings
+            .1
+            .retained
+            .as_ref()
+            .is_some_and(|p| p.epoch != self.track_epoch)
+        {
+            self.endings.1.retained = None;
         }
         let mut previous = std::mem::take(&mut self.endings.1.jobs);
         let Some(current) = self.current.as_ref() else {
@@ -200,6 +238,9 @@ impl Engine {
             };
             let key = Pair::new(&from.meta, &b.meta, hints, normalize);
             let queue = &mut self.endings.1;
+            if queue.retained.as_ref().is_some_and(|p| p.key != key) {
+                queue.retained = None;
+            }
             if queue.jobs.iter().any(|j| j.key == key) {
                 continue;
             }

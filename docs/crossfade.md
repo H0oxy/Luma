@@ -433,7 +433,10 @@ contract differ, the normal shorter-segment planner remains the fallback.
 The paid-listening threshold is still rechecked before a transition.
 
 A fixed-gain confirmed playback plan can replace its speculative cached
-pair in the existing job before seeking or pausing, using the original input stamp. The active graph
+pair in the existing job before seeking or pausing, using the original
+input stamp. A single queue-local retained plan also covers a live
+decoder whose files have not finished downloading. The actual PCM
+fingerprint must still match during handoff. The active graph
 uses the same plan revision across confirmed and preliminary states and
 reuses its one compact report in the panel. No per-seek planner or
 additional decoder is created.
