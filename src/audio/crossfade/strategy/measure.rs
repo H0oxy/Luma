@@ -62,7 +62,7 @@ impl Energy {
 
 #[derive(Default)]
 pub(super) struct Bands {
-    low: [f32; 2],
+    pub(super) low: [f32; 2],
     top: [f32; 2],
 }
 

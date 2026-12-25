@@ -1502,6 +1502,14 @@ test("the latest mix explains processing and distinguishes the soft release from
   assert.doesNotMatch(unknown.host.lastChild.textContent,/функция|function|delay_fake|луп|undefined|коррекция/);
 });
 
+test("the spectral graph shows separate mid and high curves",async()=>{
+  const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",
+    envelope:[[1,0,1,0,0,0,1,0,1,0],[1,1,0,1,0,0,.7,.7,.5,.5],[0,1,0,1,0,0,0,1,0,1]]};
+  const {host}=await transitionPanel(report,"en");
+  assert.match(host.lastChild.textContent,/mint shows mids, lilac shows highs/);
+  assert.match(host.lastChild.textContent,/spectral blend/);
+});
+
 test("a one-sided filter only draws on its track, with translated style and tempo",async()=>{
   const envelope=[[1,0,1,0,0,0],[0,1,0,1,.9,0]];
   const {host,graph}=await transitionPanel({style:"build",bass:false,seconds:4,tempo_ratio:1.04,envelope},"en");

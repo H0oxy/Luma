@@ -7,7 +7,9 @@ use crate::audio::crossfade::blend::{Filter, Sweep};
 
 mod center;
 mod sections;
+mod spectral;
 pub(in crate::audio::crossfade) use sections::best_pickup;
+pub(in crate::audio::crossfade) use spectral::spectral_mix;
 #[cfg(test)]
 mod tests;
 mod tone;
@@ -17,6 +19,8 @@ struct Stems {
     bands: [Bands; 2],
     energy: [Energy; 2],
     blocks: Vec<[Energy; 2]>,
+    mixed_low: Vec<f32>,
+    low_sum: f32,
     frames: usize,
     peak: f32,
 }
@@ -26,12 +30,15 @@ impl Stems {
         self.bands[0].accumulate(a, &mut self.energy[0]);
         self.bands[1].accumulate(b, &mut self.energy[1]);
         for ch in 0..2 {
+            self.low_sum += (self.bands[0].low[ch] + self.bands[1].low[ch]).powi(2);
             self.peak = self.peak.max((a[ch] + b[ch]).abs());
         }
         self.frames += 1;
         if self.frames == HOP {
             self.blocks
                 .push(std::mem::take(&mut self.energy).map(|v| v.mean(HOP)));
+            self.mixed_low
+                .push(std::mem::take(&mut self.low_sum) / (2 * HOP) as f32);
             self.frames = 0;
         }
     }
@@ -300,11 +307,7 @@ fn bass_dip(stems: &Stems, pivot: f32) -> f32 {
     }
     let energy = |range: std::ops::Range<usize>| {
         let len = range.len() as f32;
-        stems.blocks[range]
-            .iter()
-            .map(|[a, b]| a.low + b.low)
-            .sum::<f32>()
-            / len
+        stems.mixed_low[range].iter().copied().sum::<f32>() / len
     };
     let before = energy(at - 12..at - 6);
     let after = energy(at + 6..at + 12);

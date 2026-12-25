@@ -11,7 +11,7 @@ invalidated pair, or disabled gapless trimming retains the existing path.
 
 - Infer a possible four-beat bar only from repeated, distinguishable accent
   patterns. Uniform pulses and ambiguous bar phases remain unmetered.
-  Using two independently measured grids, rank overlaps near 4, 8 and 16
+  Using two independently measured grids, rank overlaps near 4, 8, 16 and (when both bar phases are supported) 32
   beats. A single coincident transient is insufficient. Verify the resulting
   PCM after any pitch-preserving stretch: at least three corresponding
   attacks, spanning a third of the overlap, with two thirds of the measured
@@ -78,3 +78,65 @@ In a generated two-tone/bass fixture, the weighted shared-low measure
 fell from 2.07 to 0.92 seconds-equivalent; the level cost rose from 0.03
 to 0.15, within the comparison guards. This measures a synthetic fixture,
 not listening preference across all music.
+
+## Spectral handoffs
+
+The reference recording illustrates 2-, 4- and 8-bar overlaps with
+a narrow central bass exchange. Broad volume faders can remain open
+while low-pass/high-pass sweeps carry the change. It also contains
+large natural level drops; the player must not copy those blindly.
+
+After normal timing and bass selection, compare the selected overlap
+against a filter-led arrangement with near-unity faders and a real
+three-band arrangement. Use the already verified incoming attack for
+a 75-220 ms low-band transfer, then cross the mids and highs over
+longer, independent intervals. Without a verified beat, compare only a
+gentle three-band candidate on the existing cue, using 380 ms for bass;
+do not claim a tempo match. A restrained candidate keeps the existing faders and filters if the
+full arrangement is unsuitable. Its complementary 170 Hz two-pole
+high-pass improves isolation of the inactive bass rather than relying
+on the old single-pole split. Retain the previous plan on protected
+vocals, explicit references, loops, unstable input, or insufficient PCM.
+The final dry samples and incoming gain recovery remain unchanged.
+
+Compare the actual stereo render. Evaluate bass overlap, the summed
+stereo low-band dip, listening-band loudness steps, upper-band foreground
+movement, competing midrange and peak. A potentially useful candidate
+can share one bounded local power correction across both parts, using
+the already measured reference as the target; re-render it before
+acceptance. This is automatic and adds no device-thread analysis,
+new decoder, queue entry or mode switch. The graph shows the applied
+mids and highs when those independent controls are active.
+
+The ordinary automatic planning ceiling stays at 12 seconds. The
+musical search alone may use up to 18 seconds from the already buffered
+PCM for a 32-beat candidate with a downbeat supported on both sides.
+A longer candidate still has to pass post-stretch attack verification
+and the actual render quality guards. Do not expand download or
+decoder reserve just to search a longer transition. The final plan,
+including the selected bands, is retained by the existing prepared-pair
+cache and is eligible for the same seek reuse.
+
+The optional local library test reads the existing MP3 files and computes
+the same integrated loudness gain and decoder filter as the fixed-gain
+player. It compares the previous and current planner on the same pair,
+prints only numeric metrics and does not play or modify source files.
+Set the folder and numbered pair list using `LUMA_SPECTRAL_LIBRARY` and
+`LUMA_SPECTRAL_PAIRS`, and run
+`cargo test --locked --release --bin luma spectral_local_library -- --ignored --nocapture --test-threads=1`.
+Decoder child windows remain hidden on Windows.
+
+Final comparison (2026-12-25, optimized build, local normalized MP3s):
+14 pairs from the two supplied playlists passed the source-frame, peak
+and level-step guards. The narrower bass-only arrangement won on one
+pair (0047 to 0048 in the reference playlist): weighted competing bass
+fell from 0.79 to 0.66 seconds-equivalent and the level cost moved from
+1.59 to 1.62 dB. The other 13 kept the previous plan; the full filter-led
+and three-band candidates were not accepted on those particular local
+recordings. The generated independent-band fixture selected the full
+three-band path (2.77 to 0.30 seconds-equivalent of shared bass, and
+2.79 to 1.61 seconds-equivalent of overlapping midrange; level cost
+0.02 to 0.13 dB). The measured additional planning time on these local
+pairs was approximately 0 to 78 ms, once per prepared pair. These
+are numeric comparisons, not a listening test or a claim that the
+reference's exact mixes have been reproduced.

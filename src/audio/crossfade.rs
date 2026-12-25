@@ -32,6 +32,7 @@ mod tests;
 mod timing;
 
 pub(crate) const MAX_SECONDS: u32 = 12;
+pub(crate) const MUSICAL_MAX_SECONDS: u32 = 18;
 
 #[derive(Clone)]
 pub(crate) struct TransitionGraph {
@@ -161,7 +162,12 @@ impl Playback {
         // Wait asynchronously before cloning PCM; a new generation shares
         // the same permit, so rapid edits cannot stack live workers.
         let slot = self.planning_slot().await;
-        let max = (seconds.min(f64::from(MAX_SECONDS)) * RATE as f64) as usize;
+        let ceiling = if smart && !hints.preserve_edges {
+            MUSICAL_MAX_SECONDS
+        } else {
+            MAX_SECONDS
+        };
+        let max = (seconds.min(f64::from(ceiling)) * RATE as f64) as usize;
         let (tail, length, outgoing) = {
             let b = self.buffers.lock();
             if !b.pcm.len().is_multiple_of(FRAME) {
@@ -318,9 +324,25 @@ impl Plan {
         ),
     ) -> Option<Self> {
         if !smart || hints.preserve_edges {
-            return Self::prepare_base(tail, head, max, length, smart, hints, levels);
+            return Self::prepare_base(
+                tail,
+                head,
+                max.min(MAX_SECONDS as usize * RATE),
+                length,
+                smart,
+                hints,
+                levels,
+            );
         }
-        let mut plan = Self::prepare_base(tail, head, max, length, smart, hints, levels.clone())?;
+        let mut plan = Self::prepare_base(
+            tail,
+            head,
+            max.min(MAX_SECONDS as usize * RATE),
+            length,
+            smart,
+            hints,
+            levels.clone(),
+        )?;
         if let Some(other) = analysis::dj::choose(
             &plan,
             tail,
@@ -333,6 +355,7 @@ impl Plan {
             plan = other;
         }
         strategy::focus_bass(&mut plan, tail, head, &levels);
+        strategy::spectral_mix(&mut plan, tail, head, &levels);
         plan.record_envelope();
         Some(plan)
     }
@@ -652,6 +675,7 @@ impl Plan {
                 "dj_improvement",
                 "dj_sync_error_ms",
                 "bass_focus",
+                "spectral_mix",
                 "pivot",
                 "bass_width",
             ] {
@@ -816,11 +840,24 @@ impl Fade {
                 let l = outgoing[ch] as f32;
                 let r = incoming[ch] as f32;
                 // 150 Hz single-pole splits, independent for each song.
-                low[0][ch] += 0.021145 * (l - low[0][ch]);
-                low[1][ch] += 0.021145 * (r - low[1][ch]);
+                if let Some(split) = &mut processing.bass {
+                    low[0][ch] = split.low(0, ch, l);
+                    low[1][ch] = split.low(1, ch, r);
+                } else {
+                    low[0][ch] += 0.021145 * (l - low[0][ch]);
+                    low[1][ch] += 0.021145 * (r - low[1][ch]);
+                }
                 let mut pair = [a * l - x * low[0][ch], b * r - y * low[1][ch]];
                 if let Some(band) = &mut processing.treble {
-                    band.apply(&mut pair, [l, r], [a, b], ch, at, frac);
+                    band.apply(
+                        &mut pair,
+                        [l, r],
+                        [low[0][ch], low[1][ch]],
+                        [a, b],
+                        ch,
+                        at,
+                        frac,
+                    );
                 }
                 if let Some(filter) = sweep {
                     pair = filter.process(pair, ch, at, frac);

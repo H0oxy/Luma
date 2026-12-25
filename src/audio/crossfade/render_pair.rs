@@ -52,6 +52,7 @@ fn render_local_pair() {
         .max(hints.reference.map_or(0., |r| r.head()))
         .max((hints.intro + window).min(hints.incoming_seconds - 1.25));
     let head = &second[..head_bytes(head_seconds).min(second.len())];
+    let max = (lookahead.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize;
     let mut plan = Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
         .expect("no automatic transition");
     let join = length - plan.target();

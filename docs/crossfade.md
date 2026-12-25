@@ -106,7 +106,8 @@ analysis started can defer the new behavior to the following transition.
 ## Timing and levels
 
 The buffered audio, a third of each track's remaining length and a
-12-second ceiling bound the overlap. Analysis runs off the audio thread
+12-second ordinary ceiling bound the overlap. A verified 32-beat musical
+candidate may use up to 18 seconds of already available PCM. Analysis runs off the audio thread
 on decoded stereo PCM at 44.1 kHz.
 
 - Use 10 ms RMS blocks. Trim sustained near-silence of at least 150 ms

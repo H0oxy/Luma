@@ -920,7 +920,20 @@ impl Plan {
     }
 
     pub(super) fn record_envelope(&mut self) {
-        self.info["envelope"] = super::blend::envelope(&self.curve, self.sweep.as_ref());
+        let mut envelope = super::blend::envelope(&self.curve, self.sweep.as_ref());
+        if let Some(treble) = &self.processing.treble {
+            let n = self.curve.len() - 1;
+            let rows = envelope.as_array_mut().unwrap();
+            let count = rows.len() - 1;
+            for (i, row) in rows.iter_mut().enumerate() {
+                let at = (i * n + count / 2) / count;
+                let [a, b, ..] = self.curve[at];
+                if let Some(gains) = treble.band_gains(at, [a, b]) {
+                    row.as_array_mut().unwrap().extend(gains.map(Value::from));
+                }
+            }
+        }
+        self.info["envelope"] = envelope;
     }
 
     pub(super) fn source_frames(&self) -> usize {

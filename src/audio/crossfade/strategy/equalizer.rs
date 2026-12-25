@@ -3,9 +3,28 @@
 use super::{Passage, Plan, RATE, ratio, smooth};
 use crate::audio::crossfade::blend::{Filter, Sweep};
 
+// Complementary split: a 170 Hz second-order Butterworth high-pass
+// removes more of the inactive track's sub than the original one pole.
+// A zero cut remains exactly dry (raw - 0 * low).
+#[derive(Clone, Default)]
+pub(in crate::audio::crossfade) struct BassSplit {
+    state: [[[f32; 2]; 2]; 2],
+}
+
+impl BassSplit {
+    pub(in crate::audio::crossfade) fn low(&mut self, side: usize, ch: usize, input: f32) -> f32 {
+        let state = &mut self.state[side][ch];
+        let high = 0.98301905 * input + state[0];
+        state[0] = -1.9660381 * input + 1.9657497 * high + state[1];
+        state[1] = 0.98301905 * input - 0.9663265 * high;
+        input - high
+    }
+}
+
 #[derive(Clone, Default)]
 pub(in crate::audio::crossfade) struct Treble {
     points: Vec<[f32; 2]>,
+    mid: Vec<[f32; 2]>,
     state: [[f32; 2]; 2],
 }
 
@@ -28,10 +47,59 @@ impl Treble {
         }
     }
 
+    // Independent mid and high-band attenuation under near-unity faders.
+    pub(in crate::audio::crossfade) fn spectral(
+        n: usize,
+        hit: f32,
+        period: f32,
+        strength: f32,
+    ) -> Self {
+        let cuts = |x: f32| {
+            let (new, old) = (x.clamp(0., 1.) * std::f32::consts::FRAC_PI_2).sin_cos();
+            [strength * (1. - old.max(0.)), strength * (1. - new)]
+        };
+        let width = (4. * period).clamp(0.85, 1.);
+        let left = (hit - width * 0.5).max(0.);
+        let right = (hit + width * 0.5).min(1.);
+        let mut points = Vec::with_capacity(n + 1);
+        let mut mid = Vec::with_capacity(n + 1);
+        for i in 0..=n {
+            let t = i as f32 / n as f32;
+            points.push(cuts(t));
+            let middle = if t < hit {
+                0.5 * (t - left) / (hit - left)
+            } else {
+                0.5 + 0.5 * (t - hit) / (right - hit)
+            };
+            mid.push(cuts(middle));
+        }
+        Self {
+            points,
+            mid,
+            ..Default::default()
+        }
+    }
+
+    pub(in crate::audio::crossfade) fn band_gains(
+        &self,
+        at: usize,
+        gain: [f32; 2],
+    ) -> Option<[f32; 4]> {
+        let mid = self.mid.get(at)?;
+        let top = self.points[at];
+        Some([
+            gain[0] * (1. - mid[0]),
+            gain[1] * (1. - mid[1]),
+            gain[0] * (1. - top[0]),
+            gain[1] * (1. - top[1]),
+        ])
+    }
+
     pub(in crate::audio::crossfade) fn apply(
         &mut self,
         pair: &mut [f32; 2],
         raw: [f32; 2],
+        bass: [f32; 2],
         gain: [f32; 2],
         ch: usize,
         at: usize,
@@ -42,6 +110,10 @@ impl Treble {
             *low += 0.3478 * (raw[side] - *low);
             let weight = self.points[at][side] * (1. - frac) + self.points[at + 1][side] * frac;
             pair[side] -= gain[side] * weight * (raw[side] - *low);
+            if !self.mid.is_empty() {
+                let weight = self.mid[at][side] * (1. - frac) + self.mid[at + 1][side] * frac;
+                pair[side] -= gain[side] * weight * (*low - bass[side]);
+            }
         }
     }
 }

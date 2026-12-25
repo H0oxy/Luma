@@ -42,7 +42,8 @@ Each preparation has a 30-second timeout.
 
 The graph contains 640 columns per source from aligned audio before
 gain and EQ. Integrate both channels in three bands. Blue shows gain,
-yellow shows bass and violet shows filter amount. Both sides share a
+yellow shows bass and violet dashes show filter amount. For independent
+three-band control, mint shows midrange gain and lilac shows high-band gain. Both sides share a
 scale. The shaded margins compress time around the central overlap.
 Only graph data reaches the panel. The device clock places the cursor.
 At a handoff, fetch `transition_preview` on a new transition revision.
@@ -70,7 +71,7 @@ returns and cannot publish to a replacement job.
 
 Each result keeps the plan, waveform and two PCM fingerprints. It
 retains no open decoder or source file. A retimed plan can keep up to
-12 seconds of processed stereo audio. The graph can use this result
+18 seconds of processed stereo audio for a verified long musical candidate. The graph can use this result
 directly. A click reopens both sources and verifies the samples before
 using the plan. Normal playback checks the actual decoder windows after
 EOF and keeps its normal transport and queue checks. Changed files, cues,

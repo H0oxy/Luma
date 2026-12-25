@@ -12,18 +12,20 @@ mod repeat;
 mod tests;
 mod volume;
 pub(super) use preflight::{
-    audition, best_dj, best_pickup, focus_bass, prefer_entry, prefer_exit, prefer_reference, refine,
+    audition, best_dj, best_pickup, focus_bass, prefer_entry, prefer_exit, prefer_reference,
+    refine, spectral_mix,
 };
 
 #[derive(Clone, Default)]
 pub(super) struct Processing {
     pub treble: Option<equalizer::Treble>,
+    pub bass: Option<equalizer::BassSplit>,
     pub effect: Option<Box<effects::Processor>>,
 }
 
 impl Processing {
     pub(super) fn active(&self) -> bool {
-        self.treble.is_some() || self.effect.is_some()
+        self.treble.is_some() || self.bass.is_some() || self.effect.is_some()
     }
 }
 

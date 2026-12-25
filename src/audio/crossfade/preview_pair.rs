@@ -1,8 +1,8 @@
 //! Render a playlist transition without opening a device or moving the queue.
 //! Both sources are interleaved stereo s16le at the device rate.
 use super::{
-    Buffers, CueHints, FRAME, HEAD_SECONDS, LiveGain, MAX_SECONDS, Plan, RATE, TAIL_SECONDS,
-    head_bytes,
+    Buffers, CueHints, FRAME, HEAD_SECONDS, LiveGain, MAX_SECONDS, MUSICAL_MAX_SECONDS, Plan, RATE,
+    TAIL_SECONDS, head_bytes,
 };
 use crate::audio::normalize::Level;
 use serde_json::{Value, json};
@@ -59,7 +59,7 @@ pub(crate) fn render_preview(
     let mut plan = Plan::prepare(
         tail,
         &head[..head_bytes(lookahead).min(head.len())],
-        (limit * RATE as f64) as usize,
+        (budget.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize,
         length,
         true,
         hints,

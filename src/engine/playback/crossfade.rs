@@ -212,7 +212,11 @@ impl Engine {
         }
         let (row, next, resume) = self.display_next()?;
         let smart = smart(&self.s);
-        let limit = seconds(old, &self.s);
+        let limit = if smart && gapless(&self.s) {
+            f64::from(crate::audio::crossfade::MUSICAL_MAX_SECONDS)
+        } else {
+            seconds(old, &self.s)
+        };
         let fallback = || {
             // A non-overlapping release may be used for a short request or
             // a repeat of the same recording. Do not promise a blend.
@@ -1354,7 +1358,8 @@ fn forecast_and_entry_survive_seek_and_only_follow_the_real_next_candidate() {
     e.orders.extend([b, c]);
     e.entry_mix = Some((0., 4.5, 1.));
     let before = e.snapshot()["now"]["transition"].clone();
-    assert_eq!(before["exit"], json!([168., 180., 0.]));
+    // Before confirmation, the marker represents the extended musical upper bound.
+    assert_eq!(before["exit"], json!([162., 180., 0.]));
     assert_eq!(before["exit_state"], "estimate");
     let started = std::time::Instant::now();
     for _ in 0..1000 {

@@ -174,9 +174,17 @@ impl Pair<'_> {
         } else {
             1.
         };
-        let mut best = [None; 3];
+        let mut best = [None; 4];
         let end = self.end * HOP;
-        let count = if synced { [4., 8., 16.] } else { [2.5, 4., 5.] };
+        let count: &[f64] = if synced {
+            if self.bars.iter().all(Option::is_some) {
+                &[4., 8., 16., 32.]
+            } else {
+                &[4., 8., 16.]
+            }
+        } else {
+            &[2.5, 4., 5.]
+        };
         // At most the hits in the bounded PCM edges, never all songs.
         for &y in &self.b.hits {
             if y * HOP > max * 3 / 4 {
@@ -217,7 +225,7 @@ impl Pair<'_> {
                 } else {
                     frames as f64 / RATE as f64
                 };
-                let k = (0..3)
+                let k = (0..count.len())
                     .min_by(|&i, &j| {
                         (units - count[i])
                             .abs()
@@ -225,6 +233,17 @@ impl Pair<'_> {
                     })
                     .unwrap();
                 if (units - count[k]).abs() > if synced { 1.1 } else { 0.65 } {
+                    continue;
+                }
+                // Only a genuinely metered eight-bar candidate can exceed
+                // the ordinary twelve-second ceiling; keep recovery context.
+                if source.max(frames) > crate::audio::crossfade::MAX_SECONDS as usize * RATE
+                    && (count[k] != 32.
+                        || !synced
+                        || frames + RATE > available
+                        || phase(self.a, x as f64, self.bars[0]) != Some(0)
+                        || phase(self.b, y as f64, self.bars[1]) != Some(0))
+                {
                     continue;
                 }
                 let mut score = ((units - count[k]).abs() * 0.12) as f32;
@@ -446,10 +465,23 @@ pub(in crate::audio::crossfade) fn choose(
     }
     // No pitch scan outside the union of possible overlaps. In the
     // outgoing PCM round the first block backwards, preserving its clock.
-    let scan = max.max(base.source_frames());
+    let scan = windows
+        .iter()
+        .map(|(_, w)| w.source)
+        .max()
+        .unwrap_or(0)
+        .max(base.source_frames())
+        .saturating_add(2 * HOP);
     let pitch_start = old.pcm.len().saturating_sub(scan).div_euclid(BLOCK) * BLOCK;
     let old_pitch = pitches(&old.pcm[pitch_start..]);
-    let new_pitch = pitches(&new.pcm[..new.pcm.len().min(max.max(base.frames))]);
+    let scan_in = windows
+        .iter()
+        .map(|(_, w)| w.frames)
+        .max()
+        .unwrap_or(0)
+        .max(base.frames)
+        .saturating_add(2 * HOP);
+    let new_pitch = pitches(&new.pcm[..new.pcm.len().min(scan_in)]);
     let pitch_end = old.pcm.len() - pitch_start;
     let base_window = Window::from_plan(base);
     let base_harmony = harmony(&old_pitch, &new_pitch, pitch_end, base_window);
@@ -532,6 +564,9 @@ pub(in crate::audio::crossfade) fn choose(
                             let frames = (source as f64 / speed).round() as usize;
                             if source.min(frames) >= 2 * RATE
                                 && source.max(frames) <= max
+                                && (source.max(frames)
+                                    <= crate::audio::crossfade::MAX_SECONDS as usize * RATE
+                                    || w.beats == 32)
                                 && source <= old.pcm.len()
                                 && frames + RATE / 5 <= new.pcm.len()
                             {
@@ -688,7 +723,7 @@ mod tests {
             };
             let windows = pair.windows(12 * RATE, 20 * RATE);
             assert!(!windows.is_empty(), "{bpm}");
-            assert!(windows.len() <= 3);
+            assert!(windows.len() <= 4);
             for (_, w) in windows {
                 assert_eq!(w.synced, synced);
                 assert!(w.frames.max(w.source) <= 12 * RATE);
@@ -700,6 +735,40 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn extended_eight_bar_candidate_requires_two_downbeat_grids_and_ready_pcm() {
+        let a = grid(50., 0, 60, true);
+        let b = grid(50., 0, 40, true);
+        let mut pair = Pair {
+            a: &a,
+            b: &b,
+            end: 2800,
+            bars: [bar_phase(&a), bar_phase(&b)],
+        };
+        let windows = pair.windows(18 * RATE, 21 * RATE);
+        assert!(
+            windows
+                .iter()
+                .any(|(_, w)| w.beats == 32 && w.frames > 12 * RATE && w.frames <= 18 * RATE)
+        );
+        assert!(
+            pair.windows(12 * RATE, 21 * RATE)
+                .iter()
+                .all(|(_, w)| w.frames <= 12 * RATE)
+        );
+        assert!(
+            pair.windows(18 * RATE, 15 * RATE)
+                .iter()
+                .all(|(_, w)| w.frames <= 12 * RATE)
+        );
+        pair.bars[1] = None;
+        assert!(
+            pair.windows(18 * RATE, 21 * RATE)
+                .iter()
+                .all(|(_, w)| w.frames <= 12 * RATE)
+        );
+    }
+
     fn synthetic(bpm: f64, hz: f64, offset: f64, channel: usize) -> Vec<u8> {
         synthetic_backing(bpm, hz, offset, channel, 1200.)
     }

@@ -88,7 +88,8 @@ const Studio = (() => {
     const ctx=canvas.getContext?.("2d");
     if(!ctx)return;
     const w=canvas.width, height=canvas.height, W=w*.78, left=w*.11;
-    const scale=envelope.reduce((max,[a,b,x,y])=>Math.max(max,a,b,x,y),1);
+    const scale=envelope.reduce((max,row)=>Math.max(max,...row.slice(0,4),...row.slice(6)),1);
+    const bands=envelope.every(row=>row.length===10);
     ctx.clearRect(0,0,w,height);
     ctx.fillStyle="#ffffff06";ctx.fillRect(left,0,W,height);
     for(let i=0;i<2;i++){
@@ -110,6 +111,7 @@ const Studio = (() => {
         }
         ctx.strokeStyle=color;ctx.lineWidth=4;ctx.stroke();
       }
+      if(bands){line("#9ee3c0",6);line("#bcabfa",8);}
       if(bass)line("#f6c650",2);
       line("#7bcbff",0);
       if(envelope.some(row=>row[4+i]>0)){
@@ -165,6 +167,7 @@ const Studio = (() => {
       adaptive:L("громкость по уровню треков","level-matched blend"),
       slow:L("медленное затухание","slow crossfade"),
       smooth:L("плавное сведение","smooth crossfade"),
+      spectral:L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u0447\u0430\u0441\u0442\u043e\u0442\u0430\u043c\u0438","spectral blend"),
       overlap:L("перекрытие","overlap"),
       rise_fall:L("нарастание и затухание","rise and fade"),
       quick_in:L("быстрый вход с затуханием","quick entrance and fade"),
@@ -228,6 +231,7 @@ const Studio = (() => {
     }
     const canvas=h("canvas",{class:"mix-plot",width:800,height:448,role:"img"});
     const filter=recorded.some(row=>row[4]>0||row[5]>0);
+    const bands=recorded.every(row=>row.length===10);
     const style={
       plain:L("плавная автосмена","smooth automatic transition"),
       smooth:L("плавное сведение","smooth blend"),
@@ -249,6 +253,7 @@ const Studio = (() => {
     plot(canvas,report,recorded,bass);
     const legend=L("Голубая линия — громкость","Blue shows volume")+
       (bass?L(", жёлтая — бас",", yellow shows bass"):"")+
+      (bands?L(", \u043c\u044f\u0442\u043d\u0430\u044f - \u0441\u0435\u0440\u0435\u0434\u0438\u043d\u0430, \u0441\u0438\u0440\u0435\u043d\u0435\u0432\u0430\u044f - \u0432\u0435\u0440\u0445\u0438",", mint shows mids, lilac shows highs"):"")+
       (filter?L(", пунктир — сила фильтра",", dashes show filter strength"):"")+".";
     canvas.setAttribute("aria-label",legend);
     const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
@@ -262,7 +267,7 @@ const Studio = (() => {
     const heading=kind==="live"?L("Подтверждённый план","Confirmed plan"):
       kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
     const note=legend+" "+heading+" · "+time(report.seconds)+
-      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.bass_focus===true?L(" \u00b7 \u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430"," \u00b7 defined bass handoff"):"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
+      (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.spectral_mix==="bass"?L(" · \u0433\u043b\u0443\u0431\u043e\u043a\u043e\u0435 \u0440\u0430\u0437\u0434\u0435\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430"," · deeper bass isolation"):"")+(report.bass_focus===true?L(" \u00b7 \u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430"," \u00b7 defined bass handoff"):"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
       (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
         :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
       (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
