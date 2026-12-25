@@ -2,7 +2,7 @@
 //! candidate is speculative until the exact queue head is revalidated.
 use super::*;
 use crate::audio::Output;
-use crate::audio::crossfade::{CueHints, Reference};
+use crate::audio::crossfade::{CueHints, FadeContext, PairInputs, Reference};
 use tokio::sync::oneshot;
 
 // A manual Next can select the same recording while we are reading its
@@ -193,19 +193,33 @@ impl Engine {
         )
     }
 
-    // A verified local file can supply the missing catalogue duration
-    // without an additional probe, download or decoder.
-    pub(super) fn display_duration(&self, row: &Value, entry: Option<&Entry>) -> Option<f64> {
+    // Prefer the same verified file duration as playback and seek. Once the
+    // active decoder has started, keep its recorded duration even after eviction.
+    pub(in crate::engine) fn display_duration(
+        &self,
+        row: &Value,
+        entry: Option<&Entry>,
+    ) -> Option<f64> {
         let valid = |seconds: &f64| *seconds > 0. && seconds.is_finite();
-        entry
+        let catalogue = entry
             .and_then(Entry::track)
             .and_then(|t| t.meta["duration"].as_f64())
             .filter(valid)
-            .or_else(|| row["duration"].as_f64().filter(valid))
-            .or_else(|| {
-                let key = entry.map_or_else(|| url_key(string(row, "url")), Entry::audio_key);
-                self.cache.file(&key).map(|copy| copy.seconds).filter(valid)
-            })
+            .or_else(|| row["duration"].as_f64().filter(valid));
+        let current = entry
+            .filter(|e| e.gain.is_some() && self.current.as_ref().is_some_and(|c| c.id == e.id))
+            .map(Entry::duration)
+            .filter(valid);
+        let key = entry.map_or_else(|| url_key(string(row, "url")), Entry::audio_key);
+        if let Some(copy) = self.cache.file(&key) {
+            let known = catalogue.or_else(|| copy.track.meta["duration"].as_f64().filter(valid));
+            let expected = known.unwrap_or_default().max(current.unwrap_or_default());
+            if valid(&copy.seconds) && crate::media::check_duration(copy.seconds, expected).is_ok()
+            {
+                return Some(copy.seconds);
+            }
+        }
+        current.or(catalogue)
     }
 
     // Derive a stable forecast from the real next candidate, the existing
@@ -248,12 +262,7 @@ impl Engine {
         if next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key) == old.audio_key() {
             return fallback();
         }
-        let paid = old.is_request() && !matches!(old.origin, Origin::Test);
-        let paid_budget = if paid {
-            (old.heard + segment - REFUND_BEFORE).max(0.)
-        } else {
-            f64::INFINITY
-        };
+        let paid_budget = paid_overlap_budget(old, segment);
         let known_span = self
             .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
@@ -315,17 +324,18 @@ impl Engine {
         if next.live_gain.is_some() {
             return;
         }
-        let duration = file.seconds;
+        let Some(duration) = self
+            .display_duration(&old.meta, Some(old))
+            .filter(|&d| d == file.seconds)
+        else {
+            return;
+        };
         let segment = (duration - pos).max(0.);
         let span = self
             .display_duration(row, Some(next))
             .map(|d| (d - resume).max(0.))
             .unwrap_or_default();
-        let paid_budget = if old.is_request() && !matches!(old.origin, Origin::Test) {
-            (old.heard + self.playback.heard() + segment - REFUND_BEFORE).max(0.)
-        } else {
-            f64::INFINITY
-        };
+        let paid_budget = paid_overlap_budget(old, self.playback.heard() + segment);
         if self
             .prepared_for_display(old, next, duration, segment, span, resume, paid_budget)
             .is_some()
@@ -358,6 +368,10 @@ impl Engine {
             || old.audio_key() != old.key()
             || next.audio_key() != next.key()
             || old.audio_key() == next.audio_key()
+            // A present file rejected by display_duration must not advertise
+            // a prepared plan just because its end lies within 0.5 s.
+            || self.cache.file(&old.audio_key()).is_some_and(|c| c.seconds != duration)
+            || self.cache.file(&next.audio_key()).is_some_and(|c| c.seconds != span)
             || protect_request_intro(next, span)
         {
             return None;
@@ -422,11 +436,7 @@ impl Engine {
             .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
         let span = known_span.unwrap_or_default();
-        let paid_budget = if old.is_request() && !matches!(old.origin, Origin::Test) {
-            (old.heard + segment - REFUND_BEFORE).max(0.)
-        } else {
-            f64::INFINITY
-        };
+        let paid_budget = paid_overlap_budget(old, segment);
         let mut status = if self.target().is_some() {
             "switching"
         } else if !smart(&self.s) && self.switch_fade_ms() == 0 {
@@ -770,6 +780,16 @@ fn intro(item: &Entry) -> f64 {
     cue(item, &item.meta["mix_intro"])
 }
 
+// How much of the end may be consumed (overlap AND trimmed outro) while
+// leaving the protected audible time intact. Seeking is not listening time.
+fn paid_overlap_budget(item: &Entry, audible: f64) -> f64 {
+    if item.is_request() && !matches!(item.origin, Origin::Test) {
+        (item.heard + audible - REFUND_BEFORE).max(0.)
+    } else {
+        f64::INFINITY
+    }
+}
+
 pub(super) fn protect_request_intro(item: &Entry, duration: f64) -> bool {
     item.is_request()
         && !matches!(item.origin, Origin::Test)
@@ -1017,6 +1037,7 @@ pub(super) async fn drain(
     mut out: Output,
     playback: &Playback,
     length: f64,
+    (outgoing_file, outgoing_gain): (Option<&Arc<crate::media::CacheFile>>, f64),
 ) -> Result<bool> {
     let soften = || {
         let e = inner.lock();
@@ -1135,25 +1156,28 @@ pub(super) async fn drain(
                     if planned.is_some() {
                         return planned;
                     }
-                    // No costly beat plan when a paid source cannot possibly
-                    // meet its existing audible-time threshold before the join.
-                    if inner.lock().current.as_ref().is_some_and(|old| old.is_request()
-                        && !matches!(old.origin, Origin::Test) && old.heard + length <= REFUND_BEFORE + 0.4) {
-                        return None;
-                    }
+                    // At EOF the decoder, not catalogue metadata, determines
+                    // how much audio remains. On the stream route count only
+                    // audible frames already sent, plus the unplayed remainder.
+                    let actual_segment = playback.decoded();
+                    let (source_duration, paid_budget) = {
+                        let e = inner.lock();
+                        let audible = playback.heard() + (actual_segment - playback.played()).max(0.);
+                        (e.position + actual_segment, paid_overlap_budget(e.current.as_ref()?, audible))
+                    };
                     // Leave an unblended middle on short interludes.
                     let smart = smart(settings);
+                    let minimum = if smart { 0.4 } else { 0.05 };
+                    if paid_budget < minimum { return None; }
                     let limit = seconds(item, settings);
                     let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
                     let mark = if preserve_edges || start.key != item.audio_key() { 0. } else { inner.lock().mix_intro(item) };
                     let span = incoming_span(inner, &mut start, mark, smart, limit).await;
-                    let source_duration = inner.lock().position + length;
                     let budget = if smart && !preserve_edges && source_duration.is_finite() {
-                        (source_duration.min(span) / 3.).min(length)
-                    } else { length.min(span) / 3. };
+                        (source_duration.min(span) / 3.).min(actual_segment)
+                    } else { actual_segment.min(span) / 3. }.min(paid_budget);
                     let duration = limit.min(budget);
-                    let minimum = if smart { 0.4 } else { 0.05 };
-                    let reference = reference.filter(|r| r.compatible(inner.lock().position + length));
+                    let reference = reference.filter(|r| r.compatible(source_duration));
                     let hints = CueHints {
                         reference: if preserve_edges { None } else { reference },
                         intro: mark,
@@ -1161,20 +1185,19 @@ pub(super) async fn drain(
                         incoming_seconds: span,
                         preserve_edges,
                     };
-                    let prepared = if smart && !preserve_edges && start.live_gain.is_none() {
-                        let e = inner.lock();
-                        let source_duration = e.position + length;
-                        e.current.as_ref().and_then(|a| {
-                            if a.live_gain.is_some() { return None; }
-                            let pair = e.prepared_mix(&a.meta, &item.meta, hints)?;
-                            let (join, end, _) = pair.display_exit(source_duration, length, span)?;
-                            if a.is_request() && !matches!(a.origin, Origin::Test)
-                                && end - join > (a.heard + length - REFUND_BEFORE).max(0.) {
-                                return None;
-                            }
-                            Some((pair, source_duration))
-                        })
-                    } else { None };
+                    let fixed = smart && !preserve_edges && start.live_gain.is_none();
+                    let inputs = outgoing_file.zip(start.pcm.cache_file())
+                        .filter(|_| fixed)
+                        .map(|(a, b)| PairInputs::new([a, b], [outgoing_gain, start.gain]));
+                    let get_prepared = |e: &Engine| {
+                        if !fixed { return None; }
+                        let a = e.current.as_ref()?;
+                        if a.live_gain.is_some() { return None; }
+                        let pair = e.prepared_mix(&a.meta, &item.meta, hints)?;
+                        let (join, end, _) = pair.display_exit(source_duration, actual_segment, span)?;
+                        (end - join <= paid_budget).then_some(pair)
+                    };
+                    let mut prepared = get_prepared(&inner.lock());
                     if duration < minimum && prepared.is_none() {
                         return None;
                     }
@@ -1182,7 +1205,7 @@ pub(super) async fn drain(
                         let head = head_seconds(smart, duration, budget, span, mark)
                             .max(reference.map_or(0., Reference::head))
                             // head_bytes already adds a second of context.
-                            .max(prepared.as_ref().map_or(0., |(p,_)| (p.required_head_seconds() - 0.99).max(0.)));
+                            .max(prepared.as_ref().map_or(0., |p| (p.required_head_seconds() - 0.99).max(0.)));
                         start.pcm.head(head, mark).await?
                     } else {
                         start.pcm.buffered_head()
@@ -1200,7 +1223,15 @@ pub(super) async fn drain(
                         tap.feed(bytes);
                     }
                     let window = if smart { budget } else { duration };
-                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, source_duration, prepared).await?;
+                    let _priority = if smart {
+                        let mut e = inner.lock();
+                        if e.generation != generation { return None; }
+                        // The background worker may have finished during the head read.
+                        if prepared.is_none() { prepared = get_prepared(&e); }
+                        let a = e.current.as_ref()?.meta.clone();
+                        Some(e.prioritize_live_pair(&a, &item.meta))
+                    } else { None };
+                    let plan = playback.plan_fade(bytes, window, smart, start.live_gain.as_ref(), hints, FadeContext { source_duration, max_target_seconds: paid_budget, inputs, prepared }).await?;
                     start.capture = capture;
                     Some(plan)
                 }.await;
@@ -1619,6 +1650,86 @@ fn forecast_and_entry_survive_seek_and_only_follow_the_real_next_candidate() {
     assert_eq!(e.forecast_exit().unwrap().0, (19.5, 20., 0.));
     e.s["switch_fade_ms"] = json!(0);
     assert!(e.forecast_exit().is_none());
+}
+
+#[test]
+fn actual_duration_survives_cache_eviction_and_drives_panel_timeline() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    let url = "https://example.test/a";
+    let meta = json!({"url":url,"duration":180.});
+    let old = e.entry(Origin::Manual, meta.clone(), String::new());
+    let track = Track {
+        initial: None,
+        secondary: None,
+        checked: Instant::now(),
+        meta,
+        site: "localhost".into(),
+        audio: music::Stream {
+            url: url.into(),
+            headers: String::new(),
+        },
+        video: None,
+        proxy: String::new(),
+    };
+    assert!(old.ready.set(Ok(Arc::new(track))).is_ok());
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    // Playback previously adopted a valid local duration instead of the
+    // catalogue estimate. The local copy is no longer available.
+    let current = e.current.as_mut().unwrap();
+    current.meta["duration"] = json!(178.75);
+    current.gain = Some(0.);
+    e.orders.push_back(next);
+    assert!(
+        e.cache
+            .file(&e.current.as_ref().unwrap().audio_key())
+            .is_none()
+    );
+    assert_eq!(e.now(true).unwrap()["duration"], 178.75);
+    assert_eq!(e.forecast_exit().unwrap().0, (160.75, 178.75, 0.));
+    e.command(&json!({"cmd":"seek","t":180.}));
+    assert_eq!(e.position, 178.25);
+}
+
+#[test]
+fn paid_overlap_budget_uses_decoded_length_and_actual_listening_credit() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["switch_fade_ms"] = json!(0);
+    let old = e.entry(
+        Origin::Order("paid".into()),
+        json!({"url":"https://example.test/a","duration":35.}),
+        "viewer".into(),
+    );
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    e.orders.push_back(next);
+    assert_eq!(e.forecast_exit().unwrap().0, (30., 35., 0.));
+    assert_eq!(paid_overlap_budget(e.current.as_ref().unwrap(), 34.5), 4.5);
+    assert_eq!(paid_overlap_budget(e.current.as_ref().unwrap(), 29.5), 0.);
+    assert!(!e.request_overlap_safe());
+    // Seeking cannot count as audible time. Previously rendered credit can.
+    e.position = 10.;
+    assert!(e.forecast_exit().is_none());
+    e.current.as_mut().unwrap().heard = 10.;
+    assert_eq!(e.forecast_exit().unwrap().0, (30., 35., 0.));
+    assert_eq!(paid_overlap_budget(e.current.as_ref().unwrap(), 24.5), 4.5);
+    assert!(!e.request_overlap_safe());
+    e.current.as_mut().unwrap().heard = 30.;
+    assert!(e.request_overlap_safe());
 }
 
 #[tokio::test]

@@ -1,11 +1,42 @@
 //! A queue-local mix keeps the decision and the graph, never a decoder.
 //! Verify PCM again because a stream, seek or standby can decode differently.
 use super::{FRAME, Plan, RATE, TransitionGraph};
-use std::hash::{DefaultHasher, Hasher};
+use crate::media::CacheFile;
+use std::{
+    hash::{DefaultHasher, Hasher},
+    sync::{Arc, Weak},
+};
+
+// Decoder provenance, not just the current cache lookup for a URL. Weak
+// references keep a prepared graph from extending a file's cache lifetime.
+#[derive(Clone)]
+pub(crate) struct PairInputs {
+    pub(crate) files: [Weak<CacheFile>; 2],
+    pub(crate) gains: [f64; 2],
+}
+
+impl PairInputs {
+    pub(crate) fn new(files: [&Arc<CacheFile>; 2], gains: [f64; 2]) -> Self {
+        Self {
+            files: files.map(Arc::downgrade),
+            gains,
+        }
+    }
+
+    fn same(&self, actual: &Self) -> bool {
+        self.gains == actual.gains
+            && self
+                .files
+                .iter()
+                .zip(&actual.files)
+                .all(|(a, b)| a.ptr_eq(b))
+    }
+}
 
 pub(crate) struct PreparedPair {
     pub(crate) plan: Plan,
     pub(crate) revision: u64,
+    pub(crate) inputs: Option<PairInputs>,
     ends: [u64; 2],
     anchors: [Vec<Anchor>; 2],
 }
@@ -49,8 +80,10 @@ fn anchors(bytes: &[u8]) -> Vec<Anchor> {
         .map(|i| {
             let at = SHIFT + 2 + i * span / (ANCHORS - 1);
             let points: Vec<_> = pcm[at..at + WINDOW]
-                .chunks_exact(BOX)
-                .map(averaged)
+                .as_chunks::<BOX>()
+                .0
+                .iter()
+                .map(|x| averaged(x))
                 .collect();
             let energy = points
                 .iter()
@@ -85,7 +118,7 @@ fn error(anchor: &Anchor, pcm: &[[u8; FRAME]], shift: isize) -> Option<(f64, f64
     for (&a, b) in anchor
         .points
         .iter()
-        .zip(samples.chunks_exact(BOX).map(averaged))
+        .zip(samples.as_chunks::<BOX>().0.iter().map(|x| averaged(x)))
     {
         for (x, y) in a.into_iter().zip(b) {
             let y = f64::from(y);
@@ -153,9 +186,15 @@ impl PreparedPair {
         Some(Self {
             plan,
             revision,
+            inputs: None,
             ends,
             anchors,
         })
+    }
+
+    pub(crate) fn with_inputs(mut self, inputs: Option<PairInputs>) -> Self {
+        self.inputs = inputs;
+        self
     }
 
     fn sections<'a>(plan: &Plan, tail: &'a [u8], head: &'a [u8]) -> Option<[&'a [u8]; 2]> {
@@ -210,24 +249,40 @@ impl PreparedPair {
         head: &[u8],
         duration: f64,
         incoming: f64,
+        actual: Option<&PairInputs>,
+    ) -> Option<Plan> {
+        let allow_approximate = self
+            .inputs
+            .as_ref()
+            .zip(actual)
+            .is_some_and(|(saved, actual)| saved.same(actual));
+        self.reuse_with_tolerance(tail, head, duration, incoming, allow_approximate)
+    }
+
+    fn reuse_with_tolerance(
+        &self,
+        tail: &[u8],
+        head: &[u8],
+        duration: f64,
+        incoming: f64,
+        allow_approximate: bool,
     ) -> Option<Plan> {
         self.display_exit(
             duration,
             tail.len() as f64 / (FRAME * RATE) as f64,
             incoming,
         )?;
-        let length = (duration * RATE as f64).round() as usize;
-        let max = (duration.min(incoming) / 3. * RATE as f64) as usize;
-        if let Some(plan) = self.reuse(tail, head, max, length) {
-            return Some(plan);
-        }
-        // Only the seek/reopen path may validate a tiny resampler delay.
-        // The known pair, duration, available frames and gain stamp were
-        // checked by the caller; a replacement recording still fails here.
         let sections = Self::sections(&self.plan, tail, head)?;
-        if !sections.iter().enumerate().all(|(i, bytes)| {
-            fingerprint(bytes) == self.ends[i] || equivalent(&self.anchors[i], bytes)
-        }) {
+        let exact: [bool; 2] = std::array::from_fn(|i| fingerprint(sections[i]) == self.ends[i]);
+        if exact == [true; 2] {
+            return Some(self.plan.clone());
+        }
+        // Sparse anchors are a decoder-drift check, never proof that two
+        // different recordings are identical. Require the exact decoder
+        // file identities and gains before allowing any hash mismatch.
+        if !allow_approximate
+            || !(0..2).all(|i| exact[i] || equivalent(&self.anchors[i], sections[i]))
+        {
             return None;
         }
         let mut plan = self.plan.clone();
@@ -300,12 +355,12 @@ mod tests {
         let tail = &tail[4 * RATE * FRAME..];
         assert!(
             ready
-                .reuse_after_seek(tail, &head, duration, 180.)
+                .reuse_after_seek(tail, &head, duration, 180., None)
                 .is_some()
         );
         assert!(
             ready
-                .reuse_after_seek(&tail[5 * RATE * FRAME..], &head, duration, 180.)
+                .reuse_after_seek(&tail[5 * RATE * FRAME..], &head, duration, 180., None)
                 .is_none()
         );
         let mut changed = tail.to_vec();
@@ -313,7 +368,7 @@ mod tests {
         changed[n] ^= 1;
         assert!(
             ready
-                .reuse_after_seek(&changed, &head, duration, 180.)
+                .reuse_after_seek(&changed, &head, duration, 180., None)
                 .is_none()
         );
     }
@@ -353,20 +408,45 @@ mod tests {
                 .is_none()
         );
         let reused = ready
-            .reuse_after_seek(&after, &incoming, duration, 180.)
+            .reuse_with_tolerance(&after, &incoming, duration, 180., true)
             .expect("same recording and tiny decoder phase offset");
         assert_eq!(reused.frames, ready.plan.frames);
         assert_eq!(reused.curve, ready.plan.curve);
+        // No decoder provenance, no shifted reuse, even if the anchors agree.
+        assert!(
+            ready
+                .reuse_after_seek(&after, &incoming, duration, 180., None)
+                .is_none()
+        );
+        // Model a replacement recording that changes a section between two
+        // sparse anchors. The tolerant comparison cannot detect this edit
+        // on its own and must never be attempted with unverified inputs.
+        let mut changed_between = tail[4 * RATE * FRAME..].to_vec();
+        let base = changed_between.len() - (ready.plan.target() + RATE / 2) * FRAME;
+        let left = ready.anchors[0][0].at + WINDOW + SHIFT + 2;
+        let right = ready.anchors[0][1].at - SHIFT - 2;
+        assert!(right - left > RATE / 4);
+        changed_between[base + left * FRAME..base + right * FRAME].fill(0);
+        assert!(
+            ready
+                .reuse_with_tolerance(&changed_between, &head, duration, 180., true)
+                .is_some()
+        );
+        assert!(
+            ready
+                .reuse_after_seek(&changed_between, &head, duration, 180., None)
+                .is_none()
+        );
         let wrong = wave(84, 25 * RATE);
         assert!(
             ready
-                .reuse_after_seek(&wrong, &incoming, duration, 180.)
+                .reuse_with_tolerance(&wrong, &incoming, duration, 180., true)
                 .is_none()
         );
         let too_late = shifted(&tail[4 * RATE * FRAME..], SHIFT + 20);
         assert!(
             ready
-                .reuse_after_seek(&too_late, &head, duration, 180.)
+                .reuse_with_tolerance(&too_late, &head, duration, 180., true)
                 .is_none()
         );
         let loud: Vec<_> = after
@@ -377,7 +457,7 @@ mod tests {
             .collect();
         assert!(
             ready
-                .reuse_after_seek(&loud, &head, duration, 180.)
+                .reuse_with_tolerance(&loud, &head, duration, 180., true)
                 .is_none()
         );
     }
@@ -491,7 +571,7 @@ mod tests {
             let after = pcm(a, seek, 48.);
             let actual_duration = seek + after.len() as f64 / (FRAME * RATE) as f64;
             let timer = Instant::now();
-            let actual = pair_saved.reuse_after_seek(&after, &head, actual_duration, db);
+            let actual = pair_saved.reuse_with_tolerance(&after, &head, actual_duration, db, true);
             println!(
                 "{pair}: seek {:.2}, target {:.2}, duration {:.4}->{:.4}, reused {}, compare {:?}",
                 seek,

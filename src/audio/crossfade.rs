@@ -14,7 +14,7 @@ mod generalization;
 #[cfg(test)]
 mod musical;
 mod prepared;
-pub(crate) use prepared::PreparedPair;
+pub(crate) use prepared::{PairInputs, PreparedPair};
 mod preview_pair;
 mod reference;
 pub(crate) use preview_pair::render_preview;
@@ -80,6 +80,13 @@ pub(crate) const HEAD_SECONDS: f64 = 20.;
 
 pub(crate) fn head_bytes(seconds: f64) -> usize {
     ((seconds.min(TAIL_SECONDS) + 1.) * RATE as f64) as usize * FRAME
+}
+
+pub(crate) struct FadeContext {
+    pub(crate) source_duration: f64,
+    pub(crate) max_target_seconds: f64,
+    pub(crate) inputs: Option<PairInputs>,
+    pub(crate) prepared: Option<Arc<PreparedPair>>,
 }
 
 pub(crate) struct Parked {
@@ -155,9 +162,14 @@ impl Playback {
         smart: bool,
         incoming: Option<&LiveGain>,
         hints: CueHints,
-        source_duration: f64,
-        prepared: Option<(Arc<PreparedPair>, f64)>,
+        context: FadeContext,
     ) -> Option<Plan> {
+        let FadeContext {
+            source_duration,
+            max_target_seconds,
+            inputs,
+            prepared,
+        } = context;
         // A cancelled spawn_blocking cannot stop DSP already in progress.
         // Wait asynchronously before cloning PCM; a new generation shares
         // the same permit, so rapid edits cannot stack live workers.
@@ -167,7 +179,8 @@ impl Playback {
         } else {
             MAX_SECONDS
         };
-        let max = (seconds.min(f64::from(ceiling)) * RATE as f64) as usize;
+        let max_target = (max_target_seconds.max(0.) * RATE as f64) as usize;
+        let max = ((seconds.min(f64::from(ceiling)) * RATE as f64) as usize).min(max_target);
         let (tail, length, outgoing) = {
             let b = self.buffers.lock();
             if !b.pcm.len().is_multiple_of(FRAME) {
@@ -188,9 +201,15 @@ impl Playback {
             // PCM may keep a confirmed plan with its exact edge hashes.
             let fixed = smart && !hints.preserve_edges && outgoing.is_none() && incoming.is_none();
             if fixed
-                && let Some((prepared, duration)) = prepared
-                && let Some(plan) =
-                    prepared.reuse_after_seek(&tail, &head, duration, hints.incoming_seconds)
+                && let Some(prepared) = prepared
+                && prepared.plan.target() <= max_target
+                && let Some(plan) = prepared.reuse_after_seek(
+                    &tail,
+                    &head,
+                    source_duration,
+                    hints.incoming_seconds,
+                    inputs.as_ref(),
+                )
             {
                 return Some((plan, Some(prepared)));
             }
@@ -202,23 +221,35 @@ impl Playback {
             } else {
                 length
             };
+            // Paid requests must finish their protected listening time
+            // before the join, including any silence or tempo trim.
+            let bounded_tail = &tail[tail.len().saturating_sub(max_target.saturating_mul(FRAME))..];
             let plan = Plan::prepare(
-                &tail,
+                bounded_tail,
                 &head,
                 max,
                 source_length,
                 smart,
                 hints,
                 (outgoing, incoming),
-            )?;
+            )
+            .filter(|p| p.target() <= max_target)
+            .or_else(|| {
+                (smart && max_target != usize::MAX)
+                    .then(|| Plan::protected_fallback(bounded_tail, &head, max, source_length))
+                    .flatten()
+            })?;
+            // A restricted paid handoff is not a general plan for this pair.
             let saved = if fixed
+                && bounded_tail.len() == tail.len()
+                && plan.info["preserve_edges"] != true
                 && source_duration.is_finite()
                 && source_duration > plan.target() as f64 / RATE as f64
             {
                 let mut copy = plan.clone();
                 copy.info["join"] = (source_duration - copy.target() as f64 / RATE as f64).into();
                 copy.info["seconds"] = (copy.frames as f64 / RATE as f64).into();
-                PreparedPair::new(copy, &tail, &head).map(Arc::new)
+                PreparedPair::new(copy, &tail, &head).map(|p| Arc::new(p.with_inputs(inputs)))
             } else {
                 None
             };
@@ -370,6 +401,18 @@ impl Plan {
         Some(plan)
     }
 
+    fn protected_fallback(tail: &[u8], head: &[u8], max: usize, length: usize) -> Option<Self> {
+        let mut plan = Self::plain(
+            max.min(5 * RATE)
+                .min(length / 3)
+                .min(tail.len() / FRAME)
+                .min(head.len() / FRAME),
+        )?;
+        plan.info["preserve_edges"] = true.into();
+        plan.record_envelope();
+        Some(plan)
+    }
+
     fn prepare_base(
         tail: &[u8],
         head: &[u8],
@@ -382,14 +425,7 @@ impl Plan {
             Option<super::normalize::Level>,
         ),
     ) -> Option<Self> {
-        let fallback = || {
-            Self::plain(
-                max.min(5 * RATE)
-                    .min(length / 3)
-                    .min(tail.len() / FRAME)
-                    .min(head.len() / FRAME),
-            )
-        };
+        let fallback = || Self::protected_fallback(tail, head, max, length);
         let Some(mut plan) = Self::entry(tail, head, max, length, smart, hints, levels.clone())
         else {
             return if hints.preserve_edges {
@@ -453,7 +489,7 @@ impl Plan {
         if hints.preserve_edges
             && (plan.leading != 0 || plan.trailing != 0 || plan.retimed.is_some())
         {
-            plan = fallback()?;
+            return fallback();
         }
         if hints.preserve_edges {
             plan.info["preserve_edges"] = true.into();
@@ -652,6 +688,13 @@ impl Plan {
         if late > 0 {
             self.info.as_object_mut()?.remove("plan_revision");
         }
+        // A substantial delay changes the represented audio window. Keep
+        // the actual curves, but do not draw obsolete bars over them.
+        if late > RATE / 25 {
+            for key in ["outgoing", "incoming", "waveform"] {
+                self.info.as_object_mut()?.remove(key);
+            }
+        }
         // Advance the incoming beat by exactly the rendered frame count.
         // Never sacrifice a long opening to compensate for a stalled task.
         if stalled {
@@ -663,7 +706,6 @@ impl Plan {
             self.info["bias"] = 0.into();
             self.recovery = 0;
             for key in [
-                "style",
                 "tempo_ratio",
                 "level_db",
                 "recovery_seconds",
@@ -698,6 +740,9 @@ impl Plan {
             self.processing = Default::default();
             self.retimed = None;
             self.curve = Self::plain(frames)?.curve;
+            self.info["style"] = "plain".into();
+            self.info["curve"] = "auto".into();
+            self.info["simple"] = true.into();
             self.record_envelope();
         } else if late > 0
             && self.info["preserve_edges"] != true

@@ -77,6 +77,31 @@ pub(crate) fn render_preview(
     Some(plan)
 }
 
+impl Plan {
+    // Live plans can be cached without the full playlist graph. Render
+    // only its missing preview metadata, preserving the verified decision.
+    pub(crate) fn complete_preview(
+        mut self,
+        tail: &[u8],
+        head: &[u8],
+        duration: f64,
+    ) -> Option<Self> {
+        if self.info["waveform"].is_array()
+            && ["join", "before", "after", "seconds"]
+                .iter()
+                .all(|&key| self.info[key].as_f64().is_some())
+        {
+            return Some(self);
+        }
+        if !self.info["envelope"].is_array() {
+            self.record_envelope();
+        }
+        let length = ((duration * RATE as f64).round() as usize).max(tail.len() / FRAME);
+        self.info = render(self.clone(), tail, head, length)?;
+        Some(self)
+    }
+}
+
 fn advance(level: &mut Level, pcm: &[u8]) {
     for &[a, b, c, d] in pcm.as_chunks::<FRAME>().0 {
         level.apply([i16::from_le_bytes([a, b]), i16::from_le_bytes([c, d])]);
@@ -203,6 +228,28 @@ mod tests {
             assert_eq!(waves[i][(1 - i) * 639], json!([0, 0, 0]));
             assert_ne!(waves[i][i * 639], json!([0, 0, 0]));
         }
+    }
+
+    #[test]
+    fn exact_cached_live_plan_gains_preview_metadata_without_reanalysis() {
+        let tail = [8000i16.to_le_bytes(), [0; 2]].concat().repeat(6 * RATE);
+        let head = [[0; 2], (-8000i16).to_le_bytes()].concat().repeat(4 * RATE);
+        let mut plan = Plan::plain(2 * RATE).unwrap();
+        plan.info["join"] = 88.0.into();
+        plan.record_envelope();
+        let curve = plan.curve.clone();
+        let envelope = plan.info["envelope"].clone();
+        let ready = super::super::PreparedPair::new(plan, &tail, &head).unwrap();
+        let reused = ready.for_click(&tail, &head, 90., 90.).unwrap();
+        assert!(reused.info.get("before").is_none());
+        let rendered = reused.complete_preview(&tail, &head, 90.).unwrap();
+        assert_eq!(rendered.info["join"], 88.);
+        assert_eq!(rendered.info["before"], 4.);
+        assert_eq!(rendered.info["after"], 2.);
+        assert_eq!(rendered.info["seconds"], 2.);
+        assert_eq!(rendered.info["waveform"][0].as_array().unwrap().len(), 640);
+        assert_eq!(rendered.info["envelope"], envelope);
+        assert_eq!(rendered.curve, curve);
     }
 
     #[test]

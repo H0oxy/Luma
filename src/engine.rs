@@ -1491,10 +1491,7 @@ impl Engine {
             "seek" => {
                 if let Some(e) = &self.current {
                     let t = d["t"].as_f64()?.max(0.);
-                    let duration = self
-                        .cache
-                        .file(&e.audio_key())
-                        .map_or(e.duration(), |c| c.seconds);
+                    let duration = self.display_duration(&e.meta, Some(e)).unwrap_or_default();
                     let pos = if duration > 0. {
                         t.min((duration - 0.5).max(0.))
                     } else {
@@ -1742,6 +1739,9 @@ impl Engine {
                     view["kind"] = json!("order");
                 }
                 return view;
+            }
+            if let Some(duration) = self.display_duration(&e.meta, Some(e)) {
+                view["duration"] = json!(duration);
             }
             if let Origin::Playlist(pid) = &e.origin {
                 view["playlist_id"] = json!(pid);

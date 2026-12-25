@@ -519,6 +519,9 @@ async fn attempt(
         probed: Default::default(),
     };
     let confirmed = Notify::new();
+    // A remote decoder can resume from cache mid-track. Only a decoder
+    // opened locally from the start has a verified full PCM identity.
+    let outgoing_file = pcm.cache_file().cloned();
     let play = async {
         inner.lock().reserve_mix();
         let mut out = pcm
@@ -597,7 +600,17 @@ async fn attempt(
             mix.then(|| e.s.clone())
         };
         if let Some(mix) = mix_settings {
-            if crossfade::drain(inner, generation, &mix, out, &playback, length - seek).await? {
+            if crossfade::drain(
+                inner,
+                generation,
+                &mix,
+                out,
+                &playback,
+                length - seek,
+                (outgoing_file.as_ref(), gain),
+            )
+            .await?
+            {
                 if expected <= 0.
                     && let Some(copy) = cache.file(&key)
                     && crate::media::check_duration(copy.seconds, length).is_err()

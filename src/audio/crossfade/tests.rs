@@ -70,7 +70,19 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
     p.buffers.lock().pcm.extend(vec![0; 5 * RATE * FRAME]);
     let head = vec![0; 5 * RATE * FRAME];
     let plan = p
-        .plan_fade(&head, 5., false, None, CueHints::default(), 0., None)
+        .plan_fade(
+            &head,
+            5.,
+            false,
+            None,
+            CueHints::default(),
+            FadeContext {
+                source_duration: 0.,
+                max_target_seconds: f64::INFINITY,
+                inputs: None,
+                prepared: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(plan.frames, 5 * RATE);
@@ -86,6 +98,28 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
         assert!((outgoing * outgoing + incoming * incoming - 1.).abs() < 0.00001);
         assert_eq!((x, y), (0., 0.));
     }
+}
+
+#[test]
+fn protected_plain_fallback_records_the_actual_envelope() {
+    let pcm = vec![0; 5 * RATE * FRAME];
+    let hints = CueHints {
+        preserve_edges: true,
+        ..Default::default()
+    };
+    assert!(Plan::entry(&pcm, &pcm, 2 * RATE, 15 * RATE, true, hints, (None, None)).is_none());
+    let mut plan =
+        Plan::prepare(&pcm, &pcm, 2 * RATE, 15 * RATE, true, hints, (None, None)).unwrap();
+    assert_eq!(plan.info["preserve_edges"], true);
+    assert_eq!(plan.info["simple"], true);
+    assert_eq!(plan.info["style"], "plain");
+    let expected = plan.graph_report()["envelope"].clone();
+    assert_eq!(plan.info["envelope"], expected);
+    let mut old = Buffers::default();
+    old.pcm.resize(plan.frames * FRAME, 0);
+    let mut next = Buffers::default();
+    plan.transfer(&mut old, &mut next, pcm.into()).unwrap();
+    assert_eq!(plan.info["envelope"], expected);
 }
 
 #[test]
@@ -603,6 +637,62 @@ async fn live_graph_is_read_only_and_clears_with_the_cancelled_exit() {
 }
 
 #[tokio::test]
+async fn paid_target_cap_rejects_long_cached_mix_and_keeps_plain_overlap() {
+    let source_duration = 35.;
+    let mut plan = Plan::plain(3 * RATE).unwrap();
+    plan.trailing = 2 * RATE;
+    plan.info["join"] = 30.0.into();
+    let tail = vec![0; 6 * RATE * FRAME];
+    let head = vec![0; 8 * RATE * FRAME];
+    let ready = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    let playback = Playback::new();
+    {
+        let mut b = playback.buffers.lock();
+        b.frames = (29 * RATE) as u64;
+        b.pcm = tail.into();
+    }
+    let worker = {
+        let p = playback.clone();
+        tokio::spawn(async move {
+            p.plan_fade(
+                &head,
+                12.,
+                true,
+                None,
+                CueHints {
+                    incoming_seconds: 90.,
+                    ..Default::default()
+                },
+                FadeContext {
+                    source_duration,
+                    max_target_seconds: 2.,
+                    inputs: None,
+                    prepared: Some(ready),
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(graph) = playback.planned_graph() {
+                assert_eq!(playback.transition_status().0, Some((33., 35., 0.)));
+                assert_eq!(graph.report["seconds"], 2.);
+                assert_eq!(graph.report["preserve_edges"], true);
+                assert_eq!(graph.report["style"], "plain");
+                assert!(playback.planned_pair().is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    let _ = worker.await;
+}
+
+#[tokio::test]
 async fn live_planner_reuses_the_saved_bass_curve_after_a_seek() {
     let source_duration = 198.;
     let mut plan = Plan::plain((5.3 * RATE as f64).round() as usize).unwrap();
@@ -635,8 +725,12 @@ async fn live_planner_reuses_the_saved_bass_curve_after_a_seek() {
                     incoming_seconds: 180.,
                     ..Default::default()
                 },
-                source_duration,
-                Some((ready, source_duration)),
+                FadeContext {
+                    source_duration,
+                    max_target_seconds: f64::INFINITY,
+                    inputs: None,
+                    prepared: Some(ready),
+                },
             )
             .await
         })

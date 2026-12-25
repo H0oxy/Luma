@@ -52,6 +52,46 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     assert!(ids(&e).is_empty());
 }
 
+#[tokio::test]
+async fn live_pair_priority_suppresses_only_its_pending_edge_and_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = (0..4)
+        .map(|i| json!({"url":format!("https://example.test/{i}")}))
+        .collect::<Vec<_>>();
+    e.lib.add(&pid, rows.clone());
+    e.take_next();
+    e.paused = false;
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["prefetch_count"] = json!(5);
+    let next = e.lookahead();
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), 1);
+    let pending = Arc::downgrade(&e.endings.1.jobs[0].alive);
+    let guard = e.prioritize_live_pair(&rows[0], &rows[1]);
+    assert!(e.endings.1.jobs.is_empty());
+    assert_eq!(pending.strong_count(), 0);
+    e.prepare_pairs(&next);
+    assert!(e.endings.1.jobs.is_empty());
+
+    let mut changed = next.clone();
+    changed.swap(0, 1);
+    e.prepare_pairs(&changed);
+    assert_eq!(e.endings.1.jobs.len(), 1);
+    e.prepare_pairs(&next);
+    assert!(e.endings.1.jobs.is_empty());
+    drop(guard);
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), 1);
+
+    let _guard = e.prioritize_live_pair(&rows[0], &rows[1]);
+    e.generation += 1;
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), 1);
+}
+
 fn tone(hz: f32) -> Vec<u8> {
     let count = 8000u32 * 16;
     let mut wav = b"RIFF".to_vec();
@@ -153,6 +193,24 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         assert_eq!(graph["preview"]["title_in"], "b");
         assert!(graph["preview"]["envelope"].is_array());
         assert!(graph["preview"].get("waveform").is_none());
+        // A catalog can be stale by more than the planner's half-second
+        // range tolerance, but a verified complete local file is precise.
+        e.current.as_mut().unwrap().meta["duration"] = json!(15.);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        assert_eq!(e.active_transition(true)["status"], "prepared");
+        assert!((e.now(true).unwrap()["duration"].as_f64().unwrap() - 16.).abs() < 0.1);
+        // Reject a short local file if later metadata exposes a truncation.
+        e.current.as_mut().unwrap().meta["duration"] = json!(18.);
+        assert_eq!(
+            e.display_duration(&e.current.as_ref().unwrap().meta, e.current.as_ref()),
+            Some(18.)
+        );
+        assert_ne!(e.active_transition(true)["status"], "prepared");
+        e.current.as_mut().unwrap().meta["duration"] = json!(16.);
+        let priority = e.prioritize_live_pair(&rows[0], &rows[1]);
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        drop(priority);
         e.orders.front_mut().unwrap().meta["duration"] = json!(0.);
         let unknown = e.active_transition(true);
         assert_eq!(
@@ -222,7 +280,48 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     let (a, t) = read(read_side(&rows[0]), 0., true).await.unwrap();
     let (b, u) = read(read_side(&rows[1]), 0., false).await.unwrap();
     assert_eq!(ready.for_click(&a, &b, t, u).unwrap().info, ready.plan.info);
-    let verified = Arc::new(PreparedPair::new(ready.plan.clone(), &a, &b).unwrap());
+    let left = read_side(&rows[0]);
+    let right = read_side(&rows[1]);
+    let stamp = PairInputs::new([&left.path, &right.path], [0., 0.]);
+    let mut shifted = vec![0; 13 * 4];
+    shifted.extend_from_slice(&b[..b.len() - shifted.len()]);
+    assert!(ready.for_click(&a, &shifted, t, u).is_none());
+    assert!(
+        ready
+            .reuse_after_seek(&a, &shifted, t, u, Some(&stamp))
+            .is_some()
+    );
+    let wrong_files = PairInputs::new([&right.path, &left.path], [0., 0.]);
+    let wrong_gain = PairInputs::new([&left.path, &right.path], [0., 1.]);
+    for actual in [Some(&wrong_files), Some(&wrong_gain), None] {
+        assert!(ready.reuse_after_seek(&a, &shifted, t, u, actual).is_none());
+    }
+    // A live pair with no decoder stamp cannot inherit a speculative job's
+    // real file identities or gain, even if its exact PCM happened to match.
+    let unverified = Arc::new(PreparedPair::new(ready.plan.clone(), &a, &b).unwrap());
+    {
+        let mut e = app.inner.lock();
+        e.remember_pair(&rows[0], &rows[1], CueHints::default(), unverified.clone());
+        assert!(Arc::ptr_eq(
+            &e.prepared_mix(&rows[0], &rows[1], CueHints::default())
+                .unwrap(),
+            &unverified
+        ));
+        assert!(
+            unverified
+                .reuse_after_seek(&a, &shifted, t, u, Some(&stamp))
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(
+            &e.endings.1.jobs[0].result.get().unwrap().prepared,
+            &ready
+        ));
+    }
+    let verified = Arc::new(
+        PreparedPair::new(ready.plan.clone(), &a, &b)
+            .unwrap()
+            .with_inputs(Some(stamp)),
+    );
     {
         let mut e = app.inner.lock();
         e.remember_pair(&rows[0], &rows[1], CueHints::default(), verified.clone());

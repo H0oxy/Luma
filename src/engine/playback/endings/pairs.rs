@@ -2,8 +2,8 @@
 //! ordered edge of the current personal queue until either end changes.
 use super::*;
 use crate::{
-    audio::crossfade::{CueHints, PreparedPair, Reference, render_preview},
-    media::{CacheFile, Cached},
+    audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_preview},
+    media::Cached,
 };
 use std::sync::Weak;
 use tokio::sync::Semaphore;
@@ -38,13 +38,7 @@ impl Pair {
     }
 }
 
-#[derive(Clone)]
-struct Inputs {
-    files: [Weak<CacheFile>; 2],
-    gains: [f64; 2],
-}
-
-impl Inputs {
+impl PairInputs {
     fn valid(&self, key: &Pair, cache: &Cache) -> bool {
         key.gains(cache) == Some(self.gains)
             && key.keys.iter().zip(&self.files).all(|(k, f)| {
@@ -56,21 +50,24 @@ impl Inputs {
 }
 
 struct Ready {
-    inputs: Inputs,
     prepared: Arc<PreparedPair>,
 }
 
 impl Ready {
     fn valid(&self, key: &Pair, cache: &Cache) -> bool {
-        self.inputs.valid(key, cache)
+        self.prepared
+            .inputs
+            .as_ref()
+            .is_some_and(|inputs| inputs.valid(key, cache))
     }
 }
 
 struct Job {
     key: Pair,
-    attempted: Arc<OnceLock<Inputs>>,
+    attempted: Arc<OnceLock<PairInputs>>,
     result: Arc<OnceLock<Ready>>,
     task: tokio::task::JoinHandle<()>,
+    alive: Arc<()>,
 }
 
 impl Job {
@@ -106,13 +103,13 @@ impl Drop for Job {
 struct Retained {
     key: Pair,
     epoch: u64,
-    inputs: Option<Inputs>,
     prepared: Arc<PreparedPair>,
 }
 
 pub(super) struct Pairs {
     jobs: Vec<Job>,
     retained: Option<Retained>,
+    live: Option<(u64, [String; 2], Weak<()>)>,
     lane: Arc<Semaphore>,
 }
 
@@ -121,6 +118,7 @@ impl Default for Pairs {
         Self {
             jobs: Vec::new(),
             retained: None,
+            live: None,
             lane: Arc::new(Semaphore::new(1)),
         }
     }
@@ -130,6 +128,7 @@ impl Pairs {
     pub(super) fn clear(&mut self) {
         self.jobs.clear();
         self.retained = None;
+        self.live = None;
     }
 }
 
@@ -149,6 +148,7 @@ impl Engine {
             && saved.epoch == self.track_epoch
             && saved.key == key
             && saved
+                .prepared
                 .inputs
                 .as_ref()
                 .is_none_or(|i| i.valid(&key, &self.cache))
@@ -174,26 +174,40 @@ impl Engine {
         let key = Pair::new(a, b, hints, self.s["normalize"] == true);
         let queue = &mut self.endings.1;
         let job = queue.jobs.iter_mut().find(|j| j.key == key);
-        let inputs = job.as_ref().and_then(|j| {
-            j.result
-                .get()
-                .map(|r| r.inputs.clone())
-                .or_else(|| j.attempted.get().cloned())
-        });
-        // A replaced file or gain requires normal recalculation.
-        if inputs.as_ref().is_some_and(|i| !i.valid(&key, &self.cache)) {
+        // Only the plan's actual decoders can establish provenance. A
+        // speculative worker's attempted inputs may be completely different.
+        let stamped = prepared.inputs.is_some();
+        if prepared
+            .inputs
+            .as_ref()
+            .is_some_and(|i| !i.valid(&key, &self.cache))
+        {
             return;
         }
         queue.retained = Some(Retained {
             key,
             epoch: self.track_epoch,
-            inputs: inputs.clone(),
             prepared: prepared.clone(),
         });
-        if let Some((job, inputs)) = job.zip(inputs) {
+        if stamped && let Some(job) = job {
             job.task.abort();
-            job.result = Arc::new(OnceLock::from(Ready { inputs, prepared }));
+            job.alive = Arc::new(());
+            job.result = Arc::new(OnceLock::from(Ready { prepared }));
         }
+    }
+
+    // Live never waits for a speculative planner. Drop pending work for
+    // this ordered edge and prevent respawning it while the live future
+    // owns the guard, without discarding a completed result.
+    pub(in crate::engine) fn prioritize_live_pair(&mut self, a: &Value, b: &Value) -> Arc<()> {
+        let keys = [a, b].map(|r| url_key(string(r, "url")));
+        let queue = &mut self.endings.1;
+        queue
+            .jobs
+            .retain(|job| job.key.keys != keys || job.result.get().is_some());
+        let guard = Arc::new(());
+        queue.live = Some((self.generation, keys, Arc::downgrade(&guard)));
+        guard
     }
 
     pub(super) fn prepare_pairs(&mut self, next: &[Entry]) {
@@ -251,23 +265,35 @@ impl Engine {
                 queue.jobs.push(previous.swap_remove(i));
                 continue;
             }
-            if self.paused {
+            if self.paused
+                || queue
+                    .live
+                    .as_ref()
+                    .is_some_and(|(generation, keys, guard)| {
+                        *generation == self.generation
+                            && *keys == key.keys
+                            && guard.strong_count() > 0
+                    })
+            {
                 continue;
             }
             let result = Arc::new(OnceLock::new());
             let attempted = Arc::new(OnceLock::new());
+            let alive = Arc::new(());
             let task = tokio::spawn(prepare_pair(
                 self.cache.clone(),
                 queue.lane.clone(),
                 key.clone(),
                 attempted.clone(),
                 result.clone(),
+                Arc::downgrade(&alive),
             ));
             queue.jobs.push(Job {
                 key,
                 attempted,
                 result,
                 task,
+                alive,
             });
         }
     }
@@ -288,8 +314,9 @@ async fn prepare_pair(
     cache: Arc<Cache>,
     lane: Arc<Semaphore>,
     key: Pair,
-    attempted: Arc<OnceLock<Inputs>>,
+    attempted: Arc<OnceLock<PairInputs>>,
     result: Arc<OnceLock<Ready>>,
+    alive: Weak<()>,
 ) {
     // Drop file handles until both cache files and their gains are available.
     // Wait for the shared decoder budget outside the local decode timeout.
@@ -313,10 +340,7 @@ async fn prepare_pair(
             cache.file(&key.keys[0]),
             cache.file(&key.keys[1]),
         ) {
-            let inputs = Inputs {
-                files: [Arc::downgrade(&a.path), Arc::downgrade(&b.path)],
-                gains,
-            };
+            let inputs = PairInputs::new([&a.path, &b.path], gains);
             break (permit, inputs, a, b, slot);
         }
     };
@@ -343,12 +367,15 @@ async fn prepare_pair(
     // permit with it, and publish only to this job's private result cell.
     let _ = tokio::task::spawn_blocking(move || {
         let _lane = permit;
+        if alive.strong_count() == 0 {
+            return;
+        }
         if let Some(plan) = render_preview(&tail, &head, duration, hints, [None, None])
             && let Some(prepared) = PreparedPair::new(plan, &tail, &head)
+            && alive.strong_count() > 0
         {
             let _ = result.set(Ready {
-                inputs,
-                prepared: Arc::new(prepared),
+                prepared: Arc::new(prepared.with_inputs(Some(inputs))),
             });
         }
     })

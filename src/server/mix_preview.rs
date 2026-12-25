@@ -299,6 +299,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
             });
             let plan = warm
                 .and_then(|p| p.for_click(tail, head, left.source.expected, hints.incoming_seconds))
+                .and_then(|p| p.complete_preview(tail, head, left.source.expected))
                 .or_else(|| {
                     render_preview(
                         tail,

@@ -431,6 +431,10 @@ impl Backup<'_> {
 }
 
 impl Prepared {
+    pub(crate) fn cache_file(&self) -> Option<&Arc<CacheFile>> {
+        self._local.as_ref()
+    }
+
     // Read a bounded prefix without detaching the decoder. At EOF leave
     // the status and diagnostics for the normal playback validation.
     pub(crate) async fn mix_window(&mut self, seconds: u32) -> Option<&[u8]> {

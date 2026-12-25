@@ -408,8 +408,8 @@ duration (including turning it off) no longer invalidates a confirmed Smart
 plan. The final fallback deadline reads the current setting and can resize
 only a release that has not become audible.
 
-A verified cache file can supply a missing catalogue duration without
-probing or decoding again. Repeats, protected requests and tracks that
+A verified cache file supplies the actual duration, even when catalogue
+metadata differs, without probing or decoding again. Repeats, protected requests and tracks that
 are too short for overlap now show an explicit no-overlap state instead of
 a perpetual spinner. The descriptor uses a compact pair/revision token.
 
@@ -439,8 +439,7 @@ contract differ, the normal shorter-segment planner remains the fallback.
 The paid-listening threshold is still rechecked before a transition.
 
 A fixed-gain confirmed playback plan can replace its speculative cached
-pair in the existing job before seeking or pausing, using the original
-input stamp. A single queue-local retained plan also covers a live
+pair before seeking or pausing, using only the actual decoder input stamp. A single queue-local retained plan also covers a live
 decoder whose files have not finished downloading. The actual decoded sections must still match during handoff. The active graph
 uses the same plan revision across confirmed and preliminary states and
 reuses its one compact report in the panel. No per-seek planner or
@@ -452,9 +451,10 @@ listener explicitly seeks before that join and a measured local gain is
 now ready, the reopened decoder adopts that fixed gain. Pausing or
 continuous playback does not change the live gain contract.
 
-Exact section hashes remain the first check. Independent local decoder
-starts can produce small resampler differences, so the fixed-gain reopen
-path also checks distributed stereo waveform anchors: one common shift
+Hash each decoded section once. Independent local decoder starts can
+produce small resampler differences, so the fixed-gain reopen path may
+also check distributed stereo waveform anchors, but only when both
+actual decoder files and gains match the saved input stamp: one common shift
 of at most 4 ms, similar energy, and tight local and mean error bounds.
 A retimed ending is regenerated from the actual decoded frames, never
 played from an approximate witness. A mismatched recording, changed
@@ -465,3 +465,26 @@ its one-third budget, bounded by the available remaining PCM.
 The active graph includes a color-coded legend for its actual curves,
 plan status and overlap duration, and separate groups for blending,
 highlights, adjustments and track edges. The groups wrap on mobile.
+
+## Confirmed transition reports and paid limits
+
+The timeline, upcoming graph and seek bounds prefer the same validated
+local duration. A copy rejected as a partial recording cannot authorize
+a prepared exit. At EOF, live planning uses the actual decoded length.
+For a paid request, its remaining protected listening time bounds the
+entire outgoing source window, including discarded silence and tempo
+correction. Keep the final audible-time check before taking over the
+track. A bounded plain overlap is available if musical analysis cannot
+fit that window, and a restricted plan does not replace a general pair.
+
+Every fallback records the curves it actually plays. If a substantial
+late handoff changes the audio window, omit stale waveform bars rather
+than suggest that they still line up with the live curves. An explicit
+playlist preview of a verified live plan fills in missing waveform and
+lead-in metadata from the existing plan without repeating its analysis.
+
+A live planning guard cancels pending background work for the same
+ordered pair and prevents it from restarting while the live future is
+active. A blocking calculation that already began may finish, but its
+stale result is discarded and playback never waits for it. Ready plans
+and unrelated pairs are not cancelled.
