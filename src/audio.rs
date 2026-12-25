@@ -7,7 +7,7 @@ use cpal::{
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use tokio::{sync::Notify, time};
@@ -249,6 +249,8 @@ pub struct Playback {
     buffers: Arc<Mutex<Buffers>>,
     consumed: Arc<Notify>,
     first: Arc<Notify>,
+    // Shared only by one engine's playback generations, not its PCM.
+    planner: Arc<OnceLock<Arc<tokio::sync::Semaphore>>>,
     idle: Option<Arc<Mutex<Weak<Devices>>>>,
 }
 
@@ -261,6 +263,7 @@ impl Playback {
     pub fn successor(&self) -> Self {
         let next = Self {
             idle: Some(self.idle.clone().unwrap_or_default()),
+            planner: self.planner.clone(),
             ..Self::new()
         };
         next.buffers.lock().duck = self.ducker();

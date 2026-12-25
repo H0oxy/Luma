@@ -175,7 +175,7 @@ impl Playback {
         b.fade.as_ref().map_or(b.edges.attack, |f| f.frames as u64) as f64 / RATE as f64
     }
 
-    pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool, bool) {
+    pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool, bool, bool) {
         let b = self.buffers.lock();
         let exit = b.planned_exit.or_else(|| {
             (b.edges.release > 0).then(|| {
@@ -187,10 +187,17 @@ impl Playback {
                 )
             })
         });
+        let releasing =
+            b.edges.release_started(b.frames) && b.frames + b.edges.offset < b.edges.end;
         let blending = b.fade.as_ref().is_some_and(|f| f.index < f.frames)
             || b.frames + b.edges.offset < b.edges.attack
-            || b.edges.release_started(b.frames) && b.frames + b.edges.offset < b.edges.end;
-        (exit, blending, b.planned_exit.is_some())
+            || releasing;
+        (exit, blending, b.planned_exit.is_some(), releasing)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_planned_exit(&self, range: (f64, f64, f64)) {
+        self.buffers.lock().planned_exit = Some(range);
     }
 
     pub(crate) fn has_release(&self) -> bool {
@@ -210,8 +217,13 @@ impl Playback {
 
     pub(crate) fn soften_end(&self, ms: u64) {
         let mut b = self.buffers.lock();
-        // Do not layer a fallback release over a planned exit.
-        if b.planned_exit.is_some() {
+        // Do not layer a fallback release over a planned exit, or change
+        // the slope once the old release has become audible.
+        if b.planned_exit.is_some() || b.edges.release_started(b.frames) {
+            return;
+        }
+        if ms == 0 {
+            b.edges.clear_release();
             return;
         }
         let pending = (b.pcm.len() / FRAME) as u64;
@@ -220,11 +232,6 @@ impl Playback {
         });
         let at = b.frames + b.edges.offset;
         let end = at + pending;
-        if b.edges.release > 0
-            && (b.edges.end == end || b.edges.end.saturating_sub(at) < b.edges.release)
-        {
-            return;
-        }
         // Preserve the middle of short clips.
         b.edges.attack = b.edges.attack.min(end / 3);
         b.edges.release = (frames(ms) / 2)

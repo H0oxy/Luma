@@ -92,6 +92,15 @@ impl Playback {
         b.pcm.reserve_exact(extra);
     }
 
+    async fn planning_slot(&self) -> tokio::sync::OwnedSemaphorePermit {
+        self.planner
+            .get_or_init(|| Arc::new(tokio::sync::Semaphore::new(1)))
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("the engine's live planner is never closed")
+    }
+
     pub(crate) async fn plan_fade(
         &self,
         head: &[u8],
@@ -101,6 +110,10 @@ impl Playback {
         hints: CueHints,
         prepared: Option<Arc<PreparedPair>>,
     ) -> Option<Plan> {
+        // A cancelled spawn_blocking cannot stop DSP already in progress.
+        // Wait asynchronously before cloning PCM; a new generation shares
+        // the same permit, so rapid edits cannot stack live workers.
+        let slot = self.planning_slot().await;
         let max = (seconds.min(f64::from(MAX_SECONDS)) * RATE as f64) as usize;
         let (tail, length, outgoing) = {
             let b = self.buffers.lock();
@@ -117,6 +130,7 @@ impl Playback {
         let head = head.to_vec();
         let incoming = incoming.map(|g| g.0.lock().clone());
         let plan = tokio::task::spawn_blocking(move || {
+            let _slot = slot;
             // The live normalizer depends on all audio heard so far.
             // Only reuse a fixed-gain pair on the matching stereo samples.
             if smart

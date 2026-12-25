@@ -512,3 +512,53 @@ async fn planned_exit_marker_is_cleared_when_wait_is_cancelled() {
     let _ = worker.await;
     assert!(playback.transition_status().0.is_none());
 }
+
+#[test]
+fn disabling_or_shortening_an_unheard_release_updates_the_envelope() {
+    let p = Playback::new();
+    p.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 12));
+    p.soften_end(5000);
+    assert_eq!(p.transition_status().0, Some((9.5, 12., 0.)));
+    p.soften_end(1000);
+    assert_eq!(p.transition_status().0, Some((11.5, 12., 0.)));
+    p.soften_end(0);
+    assert!(!p.has_release());
+    p.soften_end(5000);
+    p.buffers.lock().render(&mut vec![0; RATE * 2 * 10]);
+    p.soften_end(0);
+    assert!(
+        p.has_release(),
+        "an audible release must finish without a jump"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_live_planner_keeps_its_slot_across_playback_generations() {
+    let old = Playback::new();
+    let next = old.successor();
+    let slot = old.planning_slot().await;
+    let (started, listening) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _ = started.send(());
+        let _ = hold.recv();
+    });
+    listening.await.unwrap();
+    // Tokio cannot stop an already running blocking task.
+    worker.abort();
+    let waited = tokio::time::timeout(Duration::from_millis(20), next.planning_slot())
+        .await
+        .is_err();
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    assert!(waited, "a seek opened a competing live planner");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), next.planning_slot())
+            .await
+            .is_ok()
+    );
+}

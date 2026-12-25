@@ -347,3 +347,25 @@ No recording or per-track timing table is part of the player.
   identity still match, then let the actual live plan take precedence.
 - **Verification:** Focused seek and queue tests, an offline synthetic
   cached-pair test, a panel test and the existing muted smart-overlap test.
+
+## Changes during the final buffer drain
+
+- **Symptoms:** A changed automatic mode could wait for EOF, an unstarted
+  release kept its former duration, and a queue edit could briefly show the
+  previous successor's live marker before the drain task cancelled it.
+- **Cause:** The drain retained the old transition settings across its
+  retries, the release guard treated an armed contour as already audible,
+  and the UI read a buffer marker without its candidate identity.
+- **Fix:** Refresh only transition controls on retry (keep the decoder's
+  route and normalization contract); cancel or resize a release until it
+  actually starts; validate queue identity, cue, reference and settings
+  before publishing a live marker. Never change an audible release.
+- **Verification:** Independent regression tests reproduced each symptom
+  before the fix. The muted natural Smart overlap and short paid order
+  still pass.
+
+Live planning also uses one engine-local permit shared across playback
+generations. Cancelling an asynchronous waiter cannot stop an already running
+blocking render, so the permit lives in that worker until completion. A
+subsequent planner waits before copying PCM. Playback itself never waits
+for this permit; it can finish normally or use its existing fallback.

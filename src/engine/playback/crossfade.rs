@@ -7,10 +7,27 @@ use tokio::sync::oneshot;
 
 // A manual Next can select the same recording while we are reading its
 // intro or waiting for the mix point. Hand that decoder to prepare_head.
+const TRANSITION_KEYS: [&str; 3] = ["crossfade_seconds", "switch_fade_ms", "crossfade_gapless"];
+const LIVE_KEYS: [&str; 7] = [
+    "device_self",
+    "device_stream",
+    "music_proxy",
+    "normalize",
+    "crossfade_seconds",
+    "switch_fade_ms",
+    "crossfade_gapless",
+];
+
+fn live_settings(settings: &Value) -> [Value; LIVE_KEYS.len()] {
+    LIVE_KEYS.map(|key| settings[key].clone())
+}
+
 pub(in crate::engine) struct PendingMix {
     item: Entry,
     proxy: String,
     normalize: bool,
+    settings: [Value; LIVE_KEYS.len()],
+    reference: Option<Reference>,
     request: oneshot::Sender<oneshot::Sender<Start>>,
 }
 
@@ -230,10 +247,75 @@ impl Engine {
         Some(((duration - overlap, duration, 0.), "estimate"))
     }
 
+    // A snapshot can race with the drain's cancellation. Hide the old live
+    // plan immediately if its exact candidate or transition settings changed.
+    pub(in crate::engine) fn live_exit_current(&self) -> bool {
+        if let Some(next) = self.auto_successor() {
+            return self.auto_target(next).is_some();
+        }
+        let Some(mix) = &self.pending_mix else {
+            return false;
+        };
+        if LIVE_KEYS
+            .iter()
+            .zip(&mix.settings)
+            .any(|(key, value)| self.s[*key] != *value)
+        {
+            return false;
+        }
+        if let Some(next) = self.orders.front() {
+            return same(&mix.item, next)
+                && mix.item.audio_key() == next.audio_key()
+                && intro(&mix.item) == intro(next)
+                && mix.reference == self.reference(next);
+        }
+        let Some((p, i)) = self.lib.peek() else {
+            return false;
+        };
+        let row = &p.tracks[i];
+        let url = string(row, "url");
+        if !matches!(&mix.item.origin, Origin::Playlist(pid) if pid == &p.id)
+            || mix.item.url() != url
+        {
+            return false;
+        }
+        let (resume, heard) = self
+            .resume
+            .as_ref()
+            .filter(|(item, _)| {
+                item.url() == url && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+            })
+            .map(|(item, at)| (*at, item.heard))
+            .or_else(|| {
+                self.earlier
+                    .get(url)
+                    .filter(|point| point.pid == p.id)
+                    .map(|point| (point.at, point.heard))
+            })
+            .unwrap_or_default();
+        let reference = self.current.as_ref().and_then(|old| {
+            (matches!(&old.origin, Origin::Playlist(pid) if pid == &p.id)
+                && smart(&self.s)
+                && p.smart_mix()
+                && old.audio_key() == old.key()
+                && mix.item.audio_key() == mix.item.key())
+            .then(|| Reference::pair(&old.meta, row))
+            .flatten()
+        });
+        mix.item.resume_at == resume
+            && mix.item.heard == heard
+            && intro(&mix.item) == cue(&mix.item, &row["mix_intro"])
+            && mix.reference == reference
+    }
+
     // An unopened next source must never make the outgoing volume jump.
     pub(super) fn soften_automatic_end(&self) {
         if self.target().is_none() && (!self.orders.is_empty() || self.lib.peek().is_some()) {
             self.playback.soften_end(self.switch_fade_ms());
+        } else {
+            // The queue may have emptied after a fallback was armed. Keep
+            // an already audible ramp, but do not fade into a removed song.
+            self.playback.can_overlap();
         }
     }
 }
@@ -345,17 +427,11 @@ fn head(e: &mut Engine, generation: u64, settings: &Value) -> Option<Entry> {
     if e.generation != generation
         || e.paused
         || e.target().is_some()
-        || [
-            "device_self",
-            "device_stream",
-            "music_proxy",
-            "normalize",
-            "crossfade_seconds",
-            "switch_fade_ms",
-            "crossfade_gapless",
-        ]
-        .iter()
-        .any(|k| e.s[*k] != settings[*k])
+        || LIVE_KEYS.iter().any(|k| e.s[*k] != settings[*k])
+        || (e.auto_mix.is_none()
+            && e.current
+                .as_ref()
+                .is_none_or(|old| seconds(old, settings) == 0.))
     {
         return None;
     }
@@ -480,6 +556,14 @@ async fn head_changed(
         if e.target().is_some() {
             continue;
         }
+        // Even a drain with no eligible candidate must wake when the user
+        // enables Smart or adjusts the automatic mode.
+        if TRANSITION_KEYS
+            .iter()
+            .any(|key| e.s[*key] != settings[*key])
+        {
+            return;
+        }
         match (expected, head(&mut e, generation, settings)) {
             (Some(old), Some(new))
                 if same(old, &new)
@@ -506,6 +590,7 @@ pub(super) async fn drain(
         }
     };
     let mut updates = inner.lock().events.changes();
+    let mut effective = settings.clone();
     loop {
         let (request, requested) = oneshot::channel();
         let (candidate, prepared, reference) = {
@@ -513,6 +598,12 @@ pub(super) async fn drain(
             if e.generation != generation {
                 return Ok(false);
             }
+            // The active decoder's route and gain contract cannot change
+            // here. Transition controls can, so refresh just those keys.
+            for key in TRANSITION_KEYS {
+                effective[key] = e.s[key].clone();
+            }
+            let settings = &effective;
             let item = head(&mut e, generation, settings);
             if smart(settings) && item.is_some() {
                 // A verified smart candidate owns the tail. Disarm a merely
@@ -522,6 +613,7 @@ pub(super) async fn drain(
                 e.soften_automatic_end();
             }
             let prepared = item.as_ref().and_then(|next| e.auto_target(next));
+            let reference = item.as_ref().and_then(|next| e.reference(next));
             e.pending_mix = item
                 .as_ref()
                 .filter(|_| prepared.is_none())
@@ -529,11 +621,13 @@ pub(super) async fn drain(
                     item: item.clone(),
                     proxy: e.proxy.clone(),
                     normalize: settings["normalize"] == true,
+                    settings: live_settings(settings),
+                    reference,
                     request,
                 });
-            let reference = item.as_ref().and_then(|next| e.reference(next));
             (item, prepared, reference)
         };
+        let settings = &effective;
         let changed = head_changed(
             &mut updates,
             inner,
@@ -872,6 +966,8 @@ fn only_the_matching_manual_start_can_claim_a_mix() {
         item: item.clone(),
         proxy: e.proxy.clone(),
         normalize: true,
+        settings: live_settings(&e.s),
+        reference: None,
         request,
     });
     let mut other = item.clone();
@@ -1077,4 +1173,71 @@ fn forecast_and_entry_survive_seek_and_only_follow_the_real_next_candidate() {
     assert_eq!(e.forecast_exit().unwrap().0, (19.5, 20., 0.));
     e.s["switch_fade_ms"] = json!(0);
     assert!(e.forecast_exit().is_none());
+}
+
+#[tokio::test]
+async fn enabling_smart_during_an_idle_drain_wakes_the_candidate_loop() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let (mut updates, generation, settings) = {
+        let mut e = app.inner.lock();
+        e.s["crossfade_seconds"] = json!(0);
+        e.s["switch_fade_ms"] = json!(0);
+        let updates = e.events.changes();
+        let settings = e.s.clone();
+        e.s["crossfade_seconds"] = json!(5);
+        e.wake();
+        (updates, e.generation, settings)
+    };
+    tokio::time::timeout(
+        Duration::from_secs(1),
+        head_changed(&mut updates, &app.inner, generation, &settings, None, None),
+    )
+    .await
+    .expect("a new transition mode must not wait for EOF");
+}
+
+#[test]
+fn a_live_marker_cannot_describe_the_old_queue_head() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["switch_fade_ms"] = json!(5000);
+    e.s["orders_first"] = json!(false);
+    let old = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/a","duration":180.}),
+        String::new(),
+    );
+    let b = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.}),
+        String::new(),
+    );
+    let c = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/c","duration":15.}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    e.orders.extend([b.clone(), c]);
+    let (request, _requested) = oneshot::channel();
+    e.pending_mix = Some(PendingMix {
+        item: b,
+        proxy: e.proxy.clone(),
+        normalize: e.s["normalize"] == true,
+        settings: live_settings(&e.s),
+        reference: None,
+        request,
+    });
+    e.playback.mock_planned_exit((150., 180., 8.));
+    assert_eq!(e.snapshot()["now"]["transition"]["exit_state"], "live");
+    // The panel may take a snapshot before the drain task handles the wake.
+    e.orders.swap(0, 1);
+    let transition = e.snapshot()["now"]["transition"].clone();
+    assert_eq!(transition["exit_state"], "estimate");
+    assert_eq!(transition["exit"], json!([175., 180., 0.]));
+    e.orders.clear();
+    assert!(e.snapshot()["now"]["transition"]["exit"].is_null());
 }

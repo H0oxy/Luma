@@ -1750,10 +1750,12 @@ impl Engine {
             if !live && !self.paused {
                 view["cached"] = json!(self.cache.file(&e.audio_key()).is_some());
             }
-            let (live_exit, blending, planned) = self.playback.transition_status();
+            let (live_exit, blending, planned, releasing) = self.playback.transition_status();
             let exit = if self.target().is_some() {
                 None
-            } else if let Some((a, b, cut)) = live_exit {
+            } else if let Some((a, b, cut)) = live_exit
+                && (planned && self.live_exit_current() || !planned && releasing)
+            {
                 Some((
                     (self.position + a, self.position + b, cut),
                     if planned { "live" } else { "fallback" },
