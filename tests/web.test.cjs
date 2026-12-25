@@ -3529,11 +3529,16 @@ test("large playlist estimates the chosen scope before starting",async()=>{
   assert.equal(scope.value,"100");
   assert.equal(posts.at(-1).cmd,"harmonic_plan");
   assert.match(controls.lastChild.lastChild.textContent,/100 \/ 500/);
+  data["/api/cmd"]={ok:false,error:"Fewer than two tracks fit this limit."};
+  scope.value="6h";scope.onchange();await wait();
+  assert.equal(controls.firstChild.disabled,true);
+  assert.match(controls.lastChild.lastChild.textContent,/Fewer than two/);
   data["/api/cmd"]={ok:true,total:120,cached:40,new_scans:80,eta_low:160,eta_high:960};
   scope.value="8h";scope.onchange();await wait();
   assert.equal(posts.at(-1).scope,"8h");
   assert.match(controls.lastChild.lastChild.textContent,/120 \/ 500/);
+  assert.equal(controls.firstChild.disabled,false);
   data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:120,processed:0};
   await controls.firstChild.onclick();
-  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"8h"});
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"8h",expected_total:120});
 });

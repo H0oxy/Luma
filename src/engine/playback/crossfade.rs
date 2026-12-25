@@ -55,7 +55,7 @@ impl Engine {
         }
     }
 
-    fn reference(&self, next: &Entry) -> Option<Reference> {
+    pub(super) fn reference(&self, next: &Entry) -> Option<Reference> {
         let old = self.current.as_ref()?;
         let (Origin::Playlist(pid), Origin::Playlist(target)) = (&old.origin, &next.origin) else {
             return None;
@@ -71,16 +71,20 @@ impl Engine {
         Reference::pair(&old.meta, &next.meta)
     }
 
+    fn cached_edge(&self, item: &Entry, intro: bool) -> f64 {
+        // Profiles are keyed by the actual resolved recording, including a
+        // fallback recording. Only playlist annotations require the original key.
+        self.profiles
+            .edge_hint(&item.audio_key(), item.duration(), intro)
+            .filter(|seconds| (0.15..=24.).contains(seconds))
+            .unwrap_or_default()
+    }
+
     pub(super) fn mix_intro(&self, item: &Entry) -> f64 {
         if item.resume_at > 0. || item.heard > 0. {
             return 0.;
         }
-        intro(item).max(cue_seconds(
-            item,
-            self.profiles
-                .edge_hint(&item.audio_key(), item.duration(), true)
-                .unwrap_or_default(),
-        ))
+        intro(item).max(self.cached_edge(item, true))
     }
 
     // Do not settle a short paid request early based on a speculative overlap.
@@ -101,19 +105,9 @@ impl Engine {
             && let Some(i) = p.pos.checked_sub(1)
             && let Some(row) = p.tracks.get(i).filter(|r| r["url"] == item.url())
         {
-            return cue(item, &row["mix_outro"]).max(cue_seconds(
-                item,
-                self.profiles
-                    .edge_hint(&item.audio_key(), item.duration(), false)
-                    .unwrap_or_default(),
-            ));
+            return cue(item, &row["mix_outro"]).max(self.cached_edge(item, false));
         }
-        cue(item, &item.meta["mix_outro"]).max(cue_seconds(
-            item,
-            self.profiles
-                .edge_hint(&item.audio_key(), item.duration(), false)
-                .unwrap_or_default(),
-        ))
+        cue(item, &item.meta["mix_outro"]).max(self.cached_edge(item, false))
     }
 
     // An unopened next source must never make the outgoing volume jump.
@@ -479,7 +473,7 @@ pub(super) async fn drain(
                 let smart = smart(settings);
                 let limit = seconds(item, settings);
                 let preserve_edges = !gapless(settings) || start.seek > 0. || item.heard > 0. || protect_request_intro(item, start.expected);
-                let mark = if preserve_edges { 0. } else { inner.lock().mix_intro(item) };
+                let mark = if preserve_edges || start.key != item.audio_key() { 0. } else { inner.lock().mix_intro(item) };
                 let span = incoming_span(inner, &mut start, mark, smart, limit).await;
                 let budget = length.min(span) / 3.;
                 let duration = limit.min(budget);
@@ -812,4 +806,54 @@ fn smart_crossfade_accepts_all_queue_origins_and_rejects_stale_candidates() {
     assert!(head(&mut e, generation, &settings).is_none());
     assert_eq!(e.orders.len(), 2);
     assert!(replies.try_recv().is_err());
+}
+
+#[test]
+fn same_recording_different_redemptions_keep_live_fulfillment() {
+    for replace in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = crate::App::new(dir.path());
+        let mut e = app.inner.lock();
+        e.s["orders_first"] = json!(false);
+        let settings = e.s.clone();
+        let old = e.entry(
+            Origin::Manual,
+            json!({"url":"https://example.test/old"}),
+            String::new(),
+        );
+        e.select_entry(old, 0.);
+        let meta = json!({"url":"https://example.test/shared","duration":180.});
+        let a = e.entry(Origin::Order("a".into()), meta.clone(), "First".into());
+        let b = e.entry(Origin::Order("b".into()), meta, "Second".into());
+        let (aid, bid) = (a.id, b.id);
+        e.orders.extend([a, b]);
+        let generation = e.generation;
+        let prepared = head(&mut e, generation, &settings).unwrap();
+        assert_eq!(prepared.id, aid);
+        e.external_status("a", true);
+        if replace {
+            assert_eq!(e.clear_orders(&[aid].into_iter().collect()), 1);
+            let candidate = head(&mut e, generation, &settings).unwrap();
+            assert_eq!(candidate.id, bid);
+            assert!(!same(&prepared, &candidate));
+            e.advance_mix(candidate);
+            assert!(!e.current.as_ref().unwrap().fulfilled);
+        } else {
+            // The prepared copy has the old fulfillment state. Commit uses the live entry.
+            e.advance_mix(prepared);
+            assert!(e.current.as_ref().unwrap().fulfilled);
+            e.finish(false);
+            e.take_next();
+        }
+        assert_eq!(e.current.as_ref().unwrap().id, bid);
+        assert!(replies.try_recv().is_err());
+        e.finish(false);
+        assert_eq!(replies.try_recv().unwrap(), ("b".into(), false));
+        e.finish(false);
+        assert!(replies.try_recv().is_err());
+        assert_eq!(e.log.len(), 2);
+        assert_eq!(e.log[0]["status"], "fulfilled");
+        assert_eq!(e.log[1]["status"], "pending");
+        assert_eq!(e.log[1]["decision"], "refund");
+    }
 }

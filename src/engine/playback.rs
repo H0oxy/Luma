@@ -241,12 +241,10 @@ pub(super) async fn prepare_head(
         // a small prefix. Never delay a priority/manual change for analysis.
         let (smart, trim, mark, fade) = {
             let e = inner.lock();
-            let manual = e.selection.is_some();
             let smart = e.s["crossfade_seconds"].as_u64().unwrap_or_default() > 0;
-            let fade = if manual {
-                e.s["switch_fade_manual"] != false
-            } else {
-                smart || e.switch_fade_ms() > 0
+            let fade = match &e.selection {
+                Some(choice) => choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false,
+                None => smart || e.switch_fade_ms() > 0,
             };
             (
                 smart,
@@ -255,6 +253,7 @@ pub(super) async fn prepare_head(
                 fade,
             )
         };
+        let mut trim_bytes = 0;
         if let Ok(start) = &mut result
             && fade
         {
@@ -273,26 +272,12 @@ pub(super) async fn prepare_head(
                 )
                 .await;
             }
-            let still_trim = {
-                let e = inner.lock();
-                e.generation == generation
-                    && e.target() == Some(id)
-                    && e.s["crossfade_gapless"] != false
-                    && (e.selection.is_none() || e.s["switch_fade_manual"] != false)
-            };
-            if may_trim && still_trim {
+            if may_trim {
                 let hints = crate::audio::crossfade::CueHints {
                     intro: mark,
                     ..Default::default()
                 };
-                let head = start.pcm.buffered_head();
-                let bytes = hints.fallback_bytes(head, smart);
-                if bytes > 0 {
-                    if let Some(tap) = &mut start.capture {
-                        tap.feed(&head[..bytes]);
-                    }
-                    start.seek += start.pcm.discard_intro(bytes);
-                }
+                trim_bytes = hints.fallback_bytes(start.pcm.buffered_head(), smart);
             }
         }
         let mut e = inner.lock();
@@ -312,13 +297,28 @@ pub(super) async fn prepare_head(
             Ok(start)
         });
         let reason = match result {
-            Ok(start) => {
+            Ok(mut start) => {
+                let smart_now = e.s["crossfade_seconds"].as_u64().unwrap_or_default() > 0;
+                let may_commit_trim = e.s["crossfade_gapless"] != false
+                    && smart_now == smart
+                    && match &e.selection {
+                        Some(choice) => {
+                            choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false
+                        }
+                        None => smart_now || e.switch_fade_ms() > 0,
+                    };
+                if trim_bytes > 0 && may_commit_trim {
+                    if let Some(tap) = &mut start.capture {
+                        tap.feed(&start.pcm.buffered_head()[..trim_bytes]);
+                    }
+                    start.seek += start.pcm.discard_intro(trim_bytes);
+                }
                 if let Some(choice) = e.selection.take() {
                     if !e.valid_choice(&choice) {
                         e.wake();
                         return None;
                     }
-                    let manual = e.s["switch_fade_manual"] != false;
+                    let manual = choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false;
                     let ms = if e.switch_fade_ms() > 0 {
                         e.switch_fade_ms()
                     } else {
@@ -331,7 +331,7 @@ pub(super) async fn prepare_head(
                             remaining,
                             start.live_gain.as_ref(),
                             e.request_overlap_safe(),
-                            smart.then(|| start.pcm.buffered_head()),
+                            smart_now.then(|| start.pcm.buffered_head()),
                         )
                     } else {
                         None
@@ -344,7 +344,7 @@ pub(super) async fn prepare_head(
                     }
                 } else {
                     let duration = start.expected - start.seek;
-                    let fade = if smart {
+                    let fade = if smart_now {
                         let ms = if e.switch_fade_ms() > 0 {
                             e.switch_fade_ms()
                         } else {

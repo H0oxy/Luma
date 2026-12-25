@@ -14,7 +14,8 @@ of source rows and an upper bound on new scans using local saved measures.
 The initial ETA starts with a rough 2 to 12 seconds per new scan, not playback time.
 After a real scan it uses the observed effective rate (including parallelism);
 it becomes the measured ETA during the job. Unknown track durations use
-the known average or four minutes. At least two tracks are required.
+the known average or four minutes. At least two tracks are required. If fewer fit the listening-time budget,
+choose a larger scope instead of exceeding the selected limit.
 Only the chosen prefix is analyzed and rearranged; the remaining rows,
 including their original order, are preserved. A partial job never marks
 the full list as scanned. Turn Smart mix off and select a larger scope

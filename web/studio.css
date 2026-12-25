@@ -73,7 +73,8 @@
 #mix-order{margin:12px 0}
 #mix-order .tool-hint{margin:5px 0 0}
 #mix-order .tool-hint button{font-size:inherit;font-weight:550}
-#mix-order .field{align-items:center;gap:12px}
+#mix-order .field{align-items:center;gap:12px;flex-wrap:wrap}
+#mix-order .mix-scope{flex:1 1 100%;min-width:0;margin:0}
 .mix-toggle{display:flex;justify-content:flex-start;gap:9px;font-size:15px;font-weight:590;min-height:44px;padding:0 12px;border-radius:12px;background:#ffffff0b;flex:1}
 .mix-toggle:hover{background:#ffffff16}
 .mix-toggle:active{transform:scale(.99)}

@@ -539,7 +539,7 @@ const Studio = (() => {
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0;
-    let scope="100",planSeq=0,scopePending=false;
+    let scope="100",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null;
     const limited=!on&&p.tracks.length>50;
     const scopeHelp=hint("");
     const scopeSelect=pick([
@@ -548,20 +548,23 @@ const Studio = (() => {
       ["8h",L("До 8 часов музыки","Up to 8 hours of music")],
       ["all",L("Без ограничений","Unlimited")]
     ],scope,value=>{scope=value;previewScope();});
-    const scopeField=h("div",{class:"tool-group"},
+    const scopeField=h("div",{class:"tool-group mix-scope"},
       field(L("Объём анализа","Analysis scope"),scopeSelect),scopeHelp);
     async function previewScope(){
       if(!limited||!ready())return;
       const seq=++planSeq;
-      scopePending=true;toggle.disabled=true;
+      scopePending=true;scopeTotal=null;toggle.disabled=true;
       scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
       const res=await api("harmonic_plan",{instance,pid,scope}).catch(()=>null);
       if(!ready()||seq!==planSeq)return;
-      scopePending=false;toggle.disabled=false;
+      scopePending=false;
+      scopeValid=res?.ok!==false;
+      toggle.disabled=!scopeValid;
       if(!res?.ok||!Number.isFinite(res.total)){
-        scopeHelp.textContent=L("Оценка пока недоступна","Estimate unavailable");
+        scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
         return;
       }
+      scopeTotal=res.total;
       const minutes=v=>Math.max(1,Math.ceil(v/60));
       const eta=res.new_scans===0?L("Без новых замеров","No new scans"):
         L("примерно ","about ")+minutes(res.eta_low)+"–"+minutes(res.eta_high)+L(" мин"," min");
@@ -583,7 +586,7 @@ const Studio = (() => {
         controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
         if(limited)previewScope();
       }
-      toggle.disabled=scopePending;
+      toggle.disabled=scopePending||limited&&!scopeValid;
       scopeSelect.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
@@ -619,8 +622,13 @@ const Studio = (() => {
       clearTimeout(jobTimer);
       const current=++request;
       const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
-        await api(action,{instance,pid,job,...(limited&&action==="harmonic_start"?{scope}:{})});
+        await api(action,{instance,pid,job,...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
       if(!ready()||current!==request)return;
+      if(action==="harmonic_start"&&limited&&res?.plan_changed){
+        showSwitch(res.error);
+        await previewScope();
+        return;
+      }
       if(!res || (action==="harmonic_cancel"&&!res.state)){
         cancel.disabled=false;
         if(res?.error)toast(res.error);

@@ -123,18 +123,18 @@ impl Engine {
             if [from, b].iter().any(|e| e.audio_key() != e.key())
                 || b.resume_at != 0.
                 || b.heard != 0.
+                // These handoffs cannot use a precomputed full edge plan.
+                || super::super::crossfade::protect_request_intro(b, b.duration())
+                || from.is_request() && !matches!(from.origin, Origin::Test)
+                    && from.heard + (from.duration() - self.position).max(0.) <= REFUND_BEFORE + 0.4
                 || from.audio_key() == b.audio_key()
             {
                 continue;
             }
             let hints = CueHints {
                 intro: self.mix_intro(b),
-                outro: if std::ptr::eq(from, current) {
-                    self.current_outro()
-                } else {
-                    from.meta["mix_outro"].as_f64().unwrap_or_default()
-                },
-                reference: Reference::pair(&from.meta, &b.meta),
+                outro: self.current_outro(),
+                reference: self.reference(b),
                 ..Default::default()
             };
             let key = Pair::new(&from.meta, &b.meta, hints, normalize);

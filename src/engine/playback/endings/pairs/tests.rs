@@ -43,6 +43,10 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     e.s["normalize"] = json!(e.s["normalize"] != true);
     e.prepare_pairs(&next);
     assert_ne!(ids(&e), old);
+    next[0].origin = Origin::Order("short".into());
+    next[0].meta["duration"] = json!(20.);
+    e.prepare_pairs(&next);
+    assert!(ids(&e).is_empty());
     e.paused = true;
     e.prepare_pairs(&next);
     assert!(ids(&e).is_empty());

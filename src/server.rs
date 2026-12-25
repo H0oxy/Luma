@@ -1018,7 +1018,11 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
             return Ok(error(restarted()));
         }
         let result = if cmd == "harmonic_start" {
-            Engine::harmonic_enable_scope(&app.inner, text(&d["pid"]), text(&d["scope"])).await
+            let expected = d["expected_total"]
+                .as_u64()
+                .and_then(|n| usize::try_from(n).ok());
+            Engine::harmonic_enable_scope(&app.inner, text(&d["pid"]), text(&d["scope"]), expected)
+                .await
         } else {
             let mut e = app.inner.lock();
             match cmd {

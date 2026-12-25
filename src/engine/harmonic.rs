@@ -144,8 +144,6 @@ fn analysis_count(rows: &[Value], scope: &str) -> Option<usize> {
                     used <= budget
                 })
                 .count()
-                .max(2)
-                .min(rows.len())
         }
         _ => return None,
     };
@@ -396,6 +394,12 @@ impl Engine {
         let Some(count) = analysis_count(&list.tracks, scope) else {
             return json!({"error":crate::i18n::text("Некорректный лимит анализа","Invalid analysis limit")});
         };
+        if count < 2 {
+            return json!({"error":crate::i18n::text(
+                "В этот лимит помещается меньше двух треков. Выберите больший лимит.",
+                "Fewer than two tracks fit this limit. Choose a larger limit."
+            )});
+        }
         let reference_mix = list
             .tracks
             .windows(2)
@@ -422,10 +426,15 @@ impl Engine {
 
     #[cfg(test)]
     pub async fn harmonic_enable(inner: &Shared, pid: &str) -> Value {
-        Self::harmonic_enable_scope(inner, pid, "").await
+        Self::harmonic_enable_scope(inner, pid, "", None).await
     }
 
-    pub async fn harmonic_enable_scope(inner: &Shared, pid: &str, scope: &str) -> Value {
+    pub async fn harmonic_enable_scope(
+        inner: &Shared,
+        pid: &str,
+        scope: &str,
+        expected_total: Option<usize>,
+    ) -> Value {
         let (source, db) = {
             let mut e = inner.lock();
             let Some(count) = e
@@ -435,6 +444,18 @@ impl Engine {
             else {
                 return json!({"error":"Invalid playlist or analysis limit"});
             };
+            if expected_total.is_some_and(|expected| expected != count) {
+                return json!({"plan_changed":true,"error":crate::i18n::text(
+                    "Объём анализа изменился. Проверьте обновлённую оценку.",
+                    "Analysis scope changed. Review the updated estimate."
+                )});
+            }
+            if count < 2 {
+                return json!({"error":crate::i18n::text(
+                    "В этот лимит помещается меньше двух треков. Выберите больший лимит.",
+                    "Fewer than two tracks fit this limit. Choose a larger limit."
+                )});
+            }
             let full = e
                 .lib
                 .get(pid)
@@ -994,6 +1015,14 @@ fn analysis_scope_is_bounded_and_tail_is_untouched() {
     assert_eq!(analysis_count(&rows, "8h"), Some(120));
     assert_eq!(analysis_count(&rows, "all"), Some(500));
     assert_eq!(analysis_count(&rows, "99"), None);
+    let long = vec![
+        json!({"duration":14400}),
+        json!({"duration":14400}),
+        json!({"duration":14400}),
+    ];
+    // Two four-hour recordings cannot fit into six hours.
+    assert_eq!(analysis_count(&long, "6h"), Some(1));
+    assert_eq!(analysis_count(&long, "8h"), Some(2));
     let mut unknown = rows.clone();
     unknown[0]["duration"] = json!(0);
     assert_eq!(analysis_count(&unknown, "6h"), Some(90));

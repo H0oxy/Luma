@@ -1472,3 +1472,112 @@ async fn smart_fade_from_personal_into_viewer_request() {
 async fn smart_fade_from_viewer_request_into_personal() {
     check_overlap(3, true, QueueSetup::RequestToPersonal).await;
 }
+
+#[tokio::test]
+#[ignore = "One synthetic loopback WAV stream and muted Windows audio"]
+async fn manual_restart_keeps_exact_zero_even_with_gapless_enabled() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/a.wav", listener.local_addr().unwrap());
+    let routes = Router::new().route(
+        "/a.wav",
+        get(|headers: axum::http::HeaderMap| async move {
+            let mut bytes = wav(44100 * 6);
+            for (i, frame) in bytes[44..]
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .enumerate()
+                .skip(44100)
+            {
+                let v = (9000. * (std::f64::consts::TAU * 440. * i as f64 / 44100.).sin()) as i16;
+                frame[..2].copy_from_slice(&v.to_le_bytes());
+            }
+            wav_response(headers, &bytes)
+        }),
+    );
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    {
+        let mut e = app.inner.lock();
+        e.s["volume_self"] = json!(0.);
+        e.s["volume_stream"] = json!(0.);
+        e.s["normalize"] = json!(false);
+        e.s["switch_fade_manual"] = json!(true);
+        e.s["crossfade_gapless"] = json!(true);
+        let mut old = regression::local(&mut e, Origin::Manual, url.clone());
+        old.meta["duration"] = json!(6.);
+        old.meta["mix_intro"] = json!(1.);
+        let ready = Arc::get_mut(&mut old.ready).unwrap().get_mut().unwrap();
+        Arc::get_mut(ready.as_mut().unwrap()).unwrap().meta["duration"] = json!(6.);
+        e.select_entry(old, 0.);
+    }
+    let worker = tokio::spawn(run(app.inner.clone()));
+    live(&app.inner, &url).await;
+    sleep(Duration::from_millis(150)).await;
+    let session = {
+        let mut e = app.inner.lock();
+        let session = e.session;
+        e.command(&json!({"cmd":"back"}));
+        session
+    };
+    timeout(Duration::from_secs(8), async {
+        loop {
+            {
+                let e = app.inner.lock();
+                if e.session > session && e.playback.played() > 0. {
+                    assert_eq!(e.position, 0., "restart skipped the real beginning");
+                    assert!(
+                        !e.playback.crossfade_active(),
+                        "restart blended the same track"
+                    );
+                    assert!(!e.playback.has_attack(), "restart unexpectedly faded in");
+                    break;
+                }
+            }
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    server.abort();
+}
+
+#[tokio::test]
+#[ignore = "Two synthetic loopback WAV streams and muted Windows outputs"]
+async fn short_paid_order_is_not_refunded_by_natural_fade() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut replies) = App::new(dir.path());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let a = format!("{base}/short.wav");
+    let b = format!("{base}/next.wav");
+    let server = tokio::spawn(async move {
+        axum::serve(listener, Router::new().route("/{name}", get(full)))
+            .await
+            .unwrap()
+    });
+    {
+        let mut e = app.inner.lock();
+        e.s["volume_self"] = json!(0.);
+        e.s["volume_stream"] = json!(0.);
+        e.s["normalize"] = json!(false);
+        e.s["music_sites"] = json!(["127.0.0.1"]);
+        e.s["device_stream"] = json!(crate::audio::devices()[0]);
+        e.s["crossfade_seconds"] = json!(5);
+        let old = regression::local(&mut e, Origin::Order("short".into()), a.clone());
+        let next = regression::local(&mut e, Origin::Manual, b.clone());
+        e.select_entry(old, 0.);
+        e.orders.push_back(next);
+    }
+    let worker = tokio::spawn(run(app.inner.clone()));
+    let before = live(&app.inner, &a).await;
+    live(&app.inner, &b).await;
+    assert!((before.played() - 3.).abs() < 0.05);
+    assert_eq!(replies.try_recv().unwrap(), ("short".into(), true));
+    assert!(replies.try_recv().is_err());
+    assert_eq!(app.inner.lock().log[0]["decision"], "played");
+    worker.abort();
+    server.abort();
+}
