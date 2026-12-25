@@ -15,7 +15,8 @@ const RATE: usize = 8000;
 const FRAME: usize = RATE / 100;
 // This only schedules enrichment from normal playback. Old measurements
 // remain usable for sorting immediately, even when offline.
-const MEASUREMENT_VERSION: u8 = 3;
+// Versions 3/4 used uncentred pitch windows; remeasure on normal playback.
+const MEASUREMENT_VERSION: u8 = 5;
 // A four-bar phrase at 84 BPM needs more than the ten-second key window.
 const EDGE_FRAMES: usize = MAX_SECONDS as usize * (RATE / FRAME);
 
@@ -188,6 +189,12 @@ impl Profile {
             .and_then(|e| e.key)
             .or(self.key)
             .zip(next.head.and_then(|e| e.key).or(next.key));
+        let keys = keys.filter(|((a, am), (b, bm))| {
+            (1..=12).contains(a)
+                && (1..=12).contains(b)
+                && matches!(am, 'A' | 'B')
+                && matches!(bm, 'A' | 'B')
+        });
         let (harmony, distant) = keys.map_or((1.8, false), |((a, am), (b, bm))| {
             let distance = a.abs_diff(b);
             let steps = distance.min(12 - distance);
@@ -453,8 +460,16 @@ fn chroma(bytes: &[u8], totals: &mut Chroma, start: Option<usize>, end: Option<u
         let center = n * 50 + 25;
         let opening = start.is_some_and(|s| (s..s + 1000).contains(&center));
         let closing = end.is_some_and(|e| (e.saturating_sub(1000)..e).contains(&center));
-        for ((item, s), w) in window.iter_mut().zip(chunk.as_chunks::<2>().0).zip(&gain) {
-            *item = f64::from(i16::from_le_bytes([s[0], s[1]])) * w;
+        let samples = chunk.as_chunks::<2>().0;
+        // A DC offset has no pitch. Subtract the mean before windowing,
+        // otherwise spectral leakage from a flat signal looks like notes.
+        let mean = samples
+            .iter()
+            .map(|&s| i64::from(i16::from_le_bytes(s)))
+            .sum::<i64>() as f64
+            / N as f64;
+        for ((item, &s), w) in window.iter_mut().zip(samples).zip(&gain) {
+            *item = (f64::from(i16::from_le_bytes(s)) - mean) * w;
         }
         for (index, k) in coefficients.iter().enumerate() {
             let (mut a, mut b) = (0., 0.);

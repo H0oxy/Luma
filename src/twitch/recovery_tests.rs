@@ -277,6 +277,7 @@ async fn socket_announces_live_purchase_before_slow_helix_and_merges_in_time_ord
     let release = Arc::new(Notify::new());
     let (begin, wait) = (started.clone(), release.clone());
     let routes = Router::new()
+        .route("/validate", get(|| async { account() }))
         .route(
             "/eventsub/subscriptions",
             post(|| async { Json(json!({})) }),
@@ -507,6 +508,7 @@ async fn blocked_credential_store_preserves_legacy_then_saves_rotated_token_once
     assert!(credentials::read(&tw.path())?.is_none());
     assert_eq!(read_json(&tw.path(), Value::Null)["access_token"], "old");
     std::fs::remove_file(blocked)?;
+    api.retry_save.notified().await;
     let retry = tw.persist_login(&api);
     tokio::select! {
         _=retry=>panic!("persistence loop exited"),
@@ -914,5 +916,239 @@ async fn scan_drops_confirmed_cancellation_and_deleted_reward_but_keeps_live_one
     assert_eq!(missed.len(), 1);
     assert_eq!(missed[0]["id"], "new");
     assert_eq!(tw.engine.lock().order_count(), 0);
+    Ok(())
+}
+
+#[tokio::test]
+async fn public_login_refreshes_twice_without_a_secret_and_survives_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tw = crate::App::new(dir.path()).0.twitch;
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let validates = attempts.clone();
+    let refreshes = attempts.clone();
+    let base = mock_server(
+        Router::new()
+            .route("/validate", get(move |h: HeaderMap| {
+                let attempts = validates.clone();
+                async move {
+                    let expected = format!("OAuth token-{}", attempts.load(Ordering::SeqCst));
+                    if h["authorization"] == expected && attempts.load(Ordering::SeqCst) != 0 {
+                        (StatusCode::OK, account())
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(Value::Null))
+                    }
+                }
+            }))
+            .route("/token", post(move |axum::Form(form): axum::Form<HashMap<String, String>>| {
+                let attempts = refreshes.clone();
+                async move {
+                    let n = attempts.fetch_add(1, Ordering::SeqCst);
+                    assert_eq!(form["client_id"], "client");
+                    assert_eq!(form["refresh_token"], format!("refresh-{n}"));
+                    assert!(!form.contains_key("client_secret"));
+                    Json(json!({"access_token":format!("token-{}", n+1), "refresh_token":format!("refresh-{}", n+1)}))
+                }
+            })),
+    ).await?;
+    credentials::save(
+        &tw.path(),
+        &json!({"access_token":"expired","refresh_token":"refresh-0"}),
+    )?;
+    let mut first = Api::mock(tw.path(), base.clone())?;
+    assert!(
+        first
+            .login(false, |_, _| panic!("Public refresh requested consent"))
+            .await?
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 1);
+    // Expire only access, not the current refresh grant, then simulate another startup.
+    credentials::save(
+        &tw.path(),
+        &json!({"access_token":"expired","refresh_token":"refresh-1"}),
+    )?;
+    let mut second = Api::mock(tw.path(), base)?;
+    assert!(
+        second
+            .login(false, |_, _| panic!("Public refresh requested consent"))
+            .await?
+    );
+    assert_eq!(attempts.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        credentials::read(&tw.path())?.unwrap()["refresh_token"],
+        "refresh-2"
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn helix_auth_failure_wakes_the_token_checker_without_waiting_an_hour() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tw = crate::App::new(dir.path()).0.twitch;
+    credentials::save(
+        &tw.path(),
+        &json!({"access_token":"expired","refresh_token":"revoked"}),
+    )?;
+    let base = mock_server(
+        Router::new()
+            .route("/validate", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route("/other", get(|| async { StatusCode::UNAUTHORIZED }))
+            .route(
+                "/token",
+                post(|| async {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(json!({"message":"invalid refresh token"})),
+                    )
+                }),
+            ),
+    )
+    .await?;
+    let api = Api::mock(tw.path(), base)?;
+    assert!(
+        api.request(Method::GET, "/other", &[], Value::Null)
+            .await
+            .is_err()
+    );
+    assert_eq!(
+        timeout(Duration::from_secs(1), tw.check_token(&api)).await?,
+        None
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn shutdown_flushes_a_rotated_grant_while_startup_is_not_yet_published() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let tw = crate::App::new(dir.path()).0.twitch;
+    let base = mock_server(
+        Router::new()
+            .route(
+                "/validate",
+                get(|h: HeaderMap| async move {
+                    if h["authorization"] == "OAuth new" {
+                        (StatusCode::OK, account())
+                    } else {
+                        (StatusCode::UNAUTHORIZED, Json(Value::Null))
+                    }
+                }),
+            )
+            .route(
+                "/token",
+                post(|| async { Json(json!({"access_token":"new","refresh_token":"rotated"})) }),
+            ),
+    )
+    .await?;
+    write_json(
+        &tw.path(),
+        &json!({"access_token":"old","refresh_token":"once"}),
+    )?;
+    let blocked = tw.path().with_extension("blocked");
+    std::fs::write(&blocked, "")?;
+    let mut api = Api::mock(tw.path(), base)?;
+    api.rotation = tw.rotation.clone();
+    tw.state.lock().starting_api = Some(api.clone());
+    assert!(tw.login(&mut api, false).await?);
+    assert!(tw.state.lock().api.is_none());
+    assert!(credentials::read(&tw.path())?.is_none());
+    std::fs::remove_file(blocked)?;
+    tw.shutdown().await;
+    assert_eq!(
+        credentials::read(&tw.path())?.unwrap()["refresh_token"],
+        "rotated"
+    );
+    assert!(!tw.path().exists());
+    Ok(())
+}
+
+#[tokio::test]
+async fn failed_client_id_save_keeps_the_previous_grant_and_session() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (tw, _) = mock_twitch(dir.path(), Router::new()).await?;
+    // Configure the same test client without replacing the active mock session.
+    tw.engine.lock().s["client_id"] = json!("client");
+    credentials::save(
+        &tw.path(),
+        &json!({"access_token":"old","refresh_token":"once"}),
+    )?;
+    let settings = dir.path().join("player.json");
+    std::fs::rename(&settings, dir.path().join("original.json"))?;
+    std::fs::create_dir(&settings)?;
+    assert!(tw.apply_client_id("another").await.is_err());
+    assert_eq!(tw.client_id(), "client");
+    assert!(tw.state.lock().api.is_some());
+    assert_eq!(
+        credentials::read(&tw.path())?.unwrap()["refresh_token"],
+        "once"
+    );
+    Ok(())
+}
+
+#[test]
+fn automatic_grant_clear_does_not_remove_the_configured_client_secret() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let path = dir.path().join("player_token.json");
+    credentials::save(&path, &json!({"access_token":"old","refresh_token":"once"}))?;
+    credentials::set_secret(&path, "client", "test-secret")?;
+    credentials::clear_grant(&path)?;
+    assert!(credentials::read(&path)?.is_none());
+    assert_eq!(
+        credentials::secret(&path, "client")?.as_deref(),
+        Some("test-secret")
+    );
+    credentials::clear(&path)?;
+    assert!(credentials::secret(&path, "client")?.is_none());
+    Ok(())
+}
+
+#[tokio::test]
+async fn eventsub_revocation_rechecks_the_grant_and_does_not_wait_for_a_stalled_scan() -> Result<()>
+{
+    let dir = tempfile::tempdir()?;
+    let scanning = Arc::new(Notify::new());
+    let started = scanning.clone();
+    let routes = Router::new()
+        .route("/validate", get(|| async { account() }))
+        .route(
+            "/eventsub/subscriptions",
+            post(|| async { Json(json!({})) }),
+        )
+        .route(
+            REDEMPTIONS,
+            get(move || {
+                let started = started.clone();
+                async move {
+                    started.notify_one();
+                    std::future::pending::<Json<Value>>().await
+                }
+            }),
+        );
+    let (tw, api) = mock_twitch(dir.path(), routes).await?;
+    let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", ws.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+        let welcome = json!({"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"session"}}});
+        socket
+            .send(Message::Text(welcome.to_string().into()))
+            .await
+            .unwrap();
+        scanning.notified().await;
+        let revoked = json!({"metadata":{"message_type":"revocation"},"payload":{"subscription":{"status":"authorization_revoked"}}});
+        socket
+            .send(Message::Text(revoked.to_string().into()))
+            .await
+            .unwrap();
+    });
+    let (orders, _rx) = tokio::sync::mpsc::channel(10);
+    let result = timeout(Duration::from_secs(1), tw.session(&api, &url, &orders)).await?;
+    assert!(
+        result
+            .unwrap_err()
+            .to_string()
+            .contains("authorization_revoked")
+    );
+    timeout(Duration::from_secs(1), api.recheck.notified()).await?;
+    assert!(tw.state.lock().api.is_some());
+    server.await?;
     Ok(())
 }

@@ -90,6 +90,7 @@ struct Entry {
     meta: Value,
     user: String,
     requester_id: String,
+    donation_receipt: Option<String>,
     ready: Ready,
     // Exact, accepted YouTube search. Never persisted or sent to the widget.
     search: Option<String>,
@@ -271,6 +272,7 @@ pub struct Engine {
     pub lib: Library,
     pub dir: PathBuf,
     pub(crate) cache: Arc<Cache>,
+    pub(crate) donation_receipts: Arc<crate::donations::ReceiptBook>,
     reply: UnboundedSender<(String, bool)>,
     current: Option<Entry>,
     orders: VecDeque<Entry>,
@@ -330,6 +332,7 @@ impl Engine {
             lib: Library::load(dir),
             dir: dir.into(),
             cache: Cache::new(dir),
+            donation_receipts: Arc::new(crate::donations::ReceiptBook::new(dir)),
             reply,
             current: None,
             orders: VecDeque::new(),
@@ -384,6 +387,7 @@ impl Engine {
             meta,
             user,
             requester_id: String::new(),
+            donation_receipt: None,
             ready: Ready::default(),
             search: None,
             alternative: None,
@@ -470,7 +474,7 @@ impl Engine {
             let mut index = 0;
             log.retain(|row| {
                 index += 1;
-                index > older || row["status"] == "pending"
+                index > older || row["status"] == "pending" || row["donation_receipt"].is_string()
             });
         }
     }
@@ -505,6 +509,9 @@ impl Engine {
             "oid":oid,"donation":donation,"reason":reason,
             "user":item.user,"title":string(&item.meta,"title"),"artist":string(&item.meta,"artist"),
             "thumbnail":string(&item.meta,"thumbnail"),"url":item.url(),"duration":item.duration()});
+        if let Some(id) = &item.donation_receipt {
+            row["donation_receipt"] = json!(id);
+        }
         if !item.requester_id.is_empty() {
             row["requester_id"] = json!(item.requester_id);
         }
@@ -688,6 +695,7 @@ impl Engine {
                 fields.remove("broadcaster_id");
                 fields.remove("reward_id");
                 fields.remove("requester_id");
+                fields.remove("donation_receipt");
             }
             row["liked"] = Value::Bool(
                 !key.is_empty()

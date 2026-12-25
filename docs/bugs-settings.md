@@ -191,6 +191,14 @@ allowlisting, local origin checks, export isolation and header filtering.
   denial of a single operation, explicit revocation and ambiguous failures.
   The tests use a private credential backend.
 
+### Automatic Twitch renewal and reconnect
+
+- Public clients do not need a Client Secret. A valid refresh grant is renewed without user interaction; a confidential client uses its own stored secret.
+- Keep the in-flight grant during startup and retry Windows credential-store errors. Flush a rotated grant even if shutdown interrupts validation before the account is published.
+- A failed Helix refresh or EventSub revocation wakes validation immediately. Socket loss alone never removes the grant. Keep a configured client secret when an actual grant is revoked; explicit logout or changing the client clears it.
+- A failed Client ID settings write leaves the previous session intact. Record socket close codes and chat errors; reconnect without waiting for an interrupted reward scan.
+- Verification: local fixtures cover two public refreshes across restart, the delayed startup save, failed Client ID writes, immediate authorization rechecks and subscription revocation. Twitch requires consent again if the refresh grant itself expires or is revoked.
+
 ### Confidential Twitch apps stuck on sign-in
 
 - **Symptom** The first device login worked but a later launch kept

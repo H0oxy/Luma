@@ -80,6 +80,9 @@ both ends updates the profile in the background. Interrupted playback
 cannot erase it. No playlist-wide download is scheduled on upgrade.
 Revision 1 covers both edges. Revision 2 records an interior tempo
 attempt, including a negative result, to avoid repeating the same work.
+Revisions 5/6 remove the DC offset from pitch-analysis windows and keep
+previously measured edges when learning only the interior tempo. Older
+profiles stay usable until naturally upgraded during playback.
 
 The separate `mix_version` on a playlist controls its [ordering](harmonic.md).
 After the initial upgrade of enabled mixes, new measurements affect the

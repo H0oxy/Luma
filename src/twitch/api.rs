@@ -92,6 +92,7 @@ pub(super) struct Api {
     path: PathBuf,
     token: Arc<Mutex<Token>>,
     pub retry_save: Arc<Notify>,
+    pub recheck: Arc<Notify>,
     pub rotation: Arc<Mutex<()>>,
     check_after: Arc<AtomicU64>,
     pub bid: String,
@@ -146,6 +147,7 @@ impl Api {
             path,
             token: Arc::new(Mutex::new(token)),
             retry_save: Default::default(),
+            recheck: Default::default(),
             rotation: Default::default(),
             check_after: Arc::new(AtomicU64::new(3600)),
             bid: String::new(),
@@ -511,8 +513,18 @@ impl Api {
                             "Twitch declined the request. Check the app permissions for this feature."
                         ));
                     }
+                    let refresh = if refreshed {
+                        Ok(false)
+                    } else {
+                        self.refresh(Some(&token)).await
+                    };
+                    if matches!(&refresh, Ok(false))
+                        || matches!(&refresh, Err(e) if e.is::<ClientIssue>())
+                    {
+                        self.recheck.notify_one();
+                    }
                     ensure!(
-                        !refreshed && self.refresh(Some(&token)).await?,
+                        refresh?,
                         crate::i18n::text("Требуется повторная авторизация", "Sign in again")
                     );
                     refreshed = true;

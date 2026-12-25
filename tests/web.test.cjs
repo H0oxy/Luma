@@ -2107,18 +2107,27 @@ test("autosave serializes changed fields, flushes typing and keeps failed edits"
   assert.equal(posts.length,6);
 });
 
-test("client IDs are masked and existing rewards autosave without creating a new reward", async () => {
+test("client IDs are masked, explicitly saved and existing rewards autosave without creating a new reward", async () => {
   const state = {instance:5, rev:0, queue:[], notices:[]};
+  const twitch = {client_id:"old-id", login:"streamer", busy:false, rewards:[]};
   const {get,run,posts,timers} = await page("panel",{
-    "/api/state":state,"/api/settings":{ok:true},"/api/cmd":{ok:true}
+    "/api/state":state,"/api/twitch":twitch,"/api/settings":{ok:true},"/api/cmd":{ok:true}
   });
+  await run("loadTwitch()");
   const cid = get("tw-client-id");
   get("tw-reveal").onclick();
   assert.equal(cid.type,"text");
   cid.onblur();
   assert.equal(cid.type,"password");
   cid.value="test-id";
+  cid.oninput();
   await cid.onchange();
+  await run("flushEdits()");
+  await get("tw-login").onclick();
+  assert.equal(posts.length,0);
+  assert.ok(!get("tw-id-change").classList.contains("hidden"));
+  assert.equal(get("tw-login").disabled,true);
+  await get("tw-id-apply").onclick();
   assert.deepEqual(posts[0],{instance:5,client_id:"test-id"});
   assert.equal(get("tw-client-id").value,"test-id");
   get("tw-title").oninput();

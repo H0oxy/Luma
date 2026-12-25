@@ -92,11 +92,11 @@ fn power(rises: &[Rise], pulse: f64) -> [f64; 3] {
     let (mut x, mut y) = (1., 0.);
     let (mut re, mut im, mut energy) = ([0.; 3], [0.; 3], [1.; 3]);
     for row in rises {
-        for j in 0..3 {
-            let w = f64::from(row[j]);
-            re[j] += x * w;
-            im[j] += y * w;
-            energy[j] += w * w;
+        for (((re, im), energy), &band) in re.iter_mut().zip(&mut im).zip(&mut energy).zip(row) {
+            let w = f64::from(band);
+            *re += x * w;
+            *im += y * w;
+            *energy += w * w;
         }
         (x, y) = (x * cos - y * sin, x * sin + y * cos);
     }

@@ -80,10 +80,10 @@ fn donatello_recovers_more_than_a_page_without_replaying_old_orders() {
         cursor.accept(&latest, &sink).unwrap();
         cursor.accept(&latest, &sink).unwrap();
         let receipts: Value =
-            serde_json::from_slice(&std::fs::read(&app.donations.path).unwrap()).unwrap();
+            serde_json::from_slice(&std::fs::read(&app.donations.receipts.path).unwrap()).unwrap();
         assert_eq!(receipts.as_array().unwrap().len(), count);
-        assert_eq!(receipts[0], "donatello/1");
-        assert_eq!(receipts[count - 1], format!("donatello/{count}"));
+        assert_eq!(receipts[0]["id"], "donatello/1");
+        assert_eq!(receipts[count - 1]["id"], format!("donatello/{count}"));
     }
 }
 
@@ -184,7 +184,7 @@ fn ids_and_amounts_are_provider_specific_and_history_is_never_imported() {
     );
     b.accept(&previous, &dt).unwrap();
     assert!(donations.try_recv().is_err());
-    assert!(!app.donations.path.exists());
+    assert!(!app.donations.receipts.path.exists());
 
     let mut low = pay(11);
     low["vars"]["sum"] = json!("2.49");
@@ -219,14 +219,19 @@ fn ids_and_amounts_are_provider_specific_and_history_is_never_imported() {
     }
     assert!(donations.try_recv().is_err());
     let receipts: Value =
-        serde_json::from_slice(&std::fs::read(&app.donations.path).unwrap()).unwrap();
+        serde_json::from_slice(&std::fs::read(&app.donations.receipts.path).unwrap()).unwrap();
     assert_eq!(
-        receipts,
-        json!([
-            "donatepay_eu/notification:12",
-            "donatello/12",
-            "donatello/z"
-        ])
+        receipts
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].clone())
+            .collect::<Vec<_>>(),
+        vec![
+            json!("donatepay_eu/notification:12"),
+            json!("donatello/12"),
+            json!("donatello/z")
+        ]
     );
     // Removing the head can reveal older records at the end of the page.
     b.accept(
@@ -260,7 +265,7 @@ fn empty_feeds_and_blocked_storage_recover_without_losing_the_first_request() {
     ] {
         let target = sink(&app, name);
         cursor.accept(&baseline, &target).unwrap();
-        *app.donations.receipts.lock() = None;
+        *app.donations.receipts.rows.lock() = None;
         std::fs::write(&file, "broken").unwrap();
         let _ = cursor.accept(&first, &target);
         assert!(donations.try_recv().is_err());

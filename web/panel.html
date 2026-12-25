@@ -1070,7 +1070,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
     <details id="tw-account" open><summary>Аккаунт Twitch</summary>
     <div><span class="lbl">Client ID приложения Twitch</span>
       <div class="field"><div class="secret"><input class="inp" id="tw-client-id" placeholder="Вставьте Client ID из dev.twitch.tv/console/apps" maxlength="100" type="password" autocomplete="off" spellcheck="false" aria-label="Client ID Twitch"><button type="button" class="icon" aria-label="Показать Client ID" title="Показать Client ID" aria-pressed="false" id="tw-reveal"><svg class="i"><use href="#i-eye"/></svg></button></div>
-      </div><div class="save-note" id="tw-status" role="status"></div><button type="button" class="tint hidden" id="tw-status-retry">Повторить</button></div>
+      </div><div class="hidden" id="tw-id-change"><div class="hint">Замена Client ID завершит текущий вход в Twitch.</div><button type="button" class="gbtn" id="tw-id-apply">Сохранить Client ID</button></div><div class="save-note" id="tw-status" role="status"></div><button type="button" class="tint hidden" id="tw-status-retry">Повторить</button></div>
     <details><summary>Как получить Client ID</summary><ol>
       <li>Откройте <b>dev.twitch.tv/console/apps</b> и войдите в свой аккаунт Twitch.</li>
       <li>Нажмите «Register Your Application».</li>
@@ -3291,9 +3291,9 @@ async function loadTwitch() {
   if (latest.client_id !== tw?.client_id || !latest.secret_required) $("tw-secret").value = "";
   tw = latest;
   $("tw-secret-settings").classList.toggle("hidden", !tw.secret_required);
-  if (!edits.has("client_id") && tw.client_id !== twClientId && document.activeElement !== $("tw-client-id")) {
-    $("tw-client-id").value = tw.client_id || "";
-    twClientId = tw.client_id;
+  if (!edits.has("client_id") && (tw.client_id || "") !== twClientId) {
+    if (document.activeElement !== $("tw-client-id")) $("tw-client-id").value = tw.client_id || "";
+    twClientId = tw.client_id || "";
   }
   $("tw-who").textContent = tw.login ? tr("Вошли как {0}. ",tw.login) + (tw.points_unavailable
     ? tr("Баллы канала недоступны. Когда Twitch включит их, нажмите «Проверить снова».")
@@ -3304,7 +3304,7 @@ async function loadTwitch() {
   $("tw-code").classList.toggle("hidden", !tw.code);
   if (tw.code) { $("tw-code").querySelector("b").textContent = tw.code.code; $("tw-uri").textContent = tw.code.uri; }
   $("tw-login").classList.toggle("hidden", !!tw.login);
-  $("tw-login").disabled = tw.busy;
+  renderTwitchIdEdit();
   $("tw-logout").classList.toggle("hidden", !tw.login);
   const noPoints = !!tw.points_unavailable;
   $("tw-recheck").classList.toggle("hidden", !noPoints);
@@ -3367,13 +3367,20 @@ function delReward(r) {  // два нажатия: confirm() в доке OBS м�
   loadTwitch();
   setTimeout(() => { if (confirmRw.rid === r.id) { confirmRw.rid = null; loadTwitch(); } }, 4100);
 }
+function renderTwitchIdEdit() {
+  const changed = twClientId !== null && $("tw-client-id").value.trim() !== twClientId;
+  $("tw-id-change").classList.toggle("hidden", !changed);
+  $("tw-id-apply").disabled = !changed || edits.has("client_id");
+  $("tw-login").disabled = !tw || tw.busy || changed || edits.has("client_id");
+}
 $("tw-login").onclick = async () => {
   const instance = S?.instance, id = $("tw-client-id").value.trim();
+  if (twClientId === null || id !== twClientId) return;
   const repair = tw?.secret_required && id === tw.client_id;
   const secret = $("tw-secret").value.trim();
   $("tw-secret").value = "";
   await flushEdits();
-  if (edits.has("client_id") || instance !== S?.instance || id !== $("tw-client-id").value.trim()) return;
+  if (edits.has("client_id") || instance !== S?.instance || id !== twClientId || id !== $("tw-client-id").value.trim()) return;
   return cmd("tw_login", {instance, client_id:id, ...(repair ? {client_secret:secret} : {})});
 };
 $("tw-logout").onclick = () => cmd("tw_logout");
@@ -3522,6 +3529,7 @@ async function drainEdits() {
         if (key === "client_id") {
           twClientId = e.body.client_id;
           twitchApplied = ++twitchRequest;
+          renderTwitchIdEdit();
         }
         if (reward) $("tw-form-title").textContent = tr("Изменить «{0}»",e.body.title);
         tick();
@@ -4129,11 +4137,23 @@ $("obs-forget").onclick = () => updateObsPassword(true);
   field.onblur = mask;
   document.addEventListener("visibilitychange", () => { if (document.hidden) mask(); });
   addEventListener("blur",mask);
-  // Смена Client ID завершает сеанс Twitch. Применяем только законченный ввод.
-  field.onchange = () => {
-    $("tw-secret").value = "";
+  // A Client ID replacement signs out the current account. Never autosave it.
+  field.oninput = field.onchange = () => {
+    const pending = edits.get("client_id");
+    if (pending?.error && field.value.trim() !== pending.body.client_id) {
+      edits.delete("client_id");
+      field.removeAttribute("aria-invalid");
+      saveStatus();
+    }
+    renderTwitchIdEdit();
+  };
+  $("tw-id-apply").onclick = () => {
     const value = field.value.trim();
-    return queueEdit(field,"client_id",value,0);
+    if (twClientId === null || value === twClientId || edits.has("client_id")) return;
+    $("tw-secret").value = "";
+    const saved = queueEdit(field,"client_id",value,0);
+    renderTwitchIdEdit();
+    return saved;
   };
   field.onkeydown = e => { if (e.key === "Enter") field.blur(); };
 }

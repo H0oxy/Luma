@@ -25,7 +25,7 @@ async fn live_youtube_mix_link_respects_the_minimum_and_queues_one_track() {
     let data = alert(&frame, CHANNEL).expect("live donation publication");
     sink.event(data);
     assert!(hub.last.lock().contains("Сумма вне диапазона"));
-    assert!(!hub.path.exists());
+    assert!(!hub.receipts.path.exists());
 
     app.inner.lock().s["donation_rules"]["ranges"][0]["min"] = json!("21");
     let worker = hub.start();

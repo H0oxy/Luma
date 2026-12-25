@@ -100,6 +100,9 @@ impl Engine {
                         .saturating_add(1),
                 );
                 self.log = rows;
+                if self.finish_donation_receipts().is_err() {
+                    self.history_dirty = true;
+                }
                 self.log_rev += 1;
                 self.retry_history();
             }
@@ -148,6 +151,27 @@ impl Engine {
         Ok(())
     }
 
+    pub(crate) fn donation_recorded(&self, id: &str) -> bool {
+        self.log.iter().any(|row| row["donation_receipt"] == id)
+    }
+
+    // First persist the terminal history row. Only then turn its pending
+    // receipt into a completed ID. A crash between writes is reconciled on load.
+    fn finish_donation_receipts(&mut self) -> Result<()> {
+        let ids = self
+            .log
+            .iter()
+            .filter_map(|row| row["donation_receipt"].as_str())
+            .collect();
+        self.donation_receipts.complete(&ids)?;
+        for row in &mut self.log {
+            if let Some(fields) = row.as_object_mut() {
+                fields.remove("donation_receipt");
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn save_history(&mut self) {
         Self::trim_history(&mut self.log);
         self.log_rev += 1;
@@ -155,7 +179,10 @@ impl Engine {
             return;
         }
         let was_dirty = self.history_dirty;
-        match self.persist_history() {
+        match self
+            .persist_history()
+            .and_then(|_| self.finish_donation_receipts())
+        {
             Ok(()) => self.history_dirty = false,
             Err(e) => {
                 self.history_dirty = true;

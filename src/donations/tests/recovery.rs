@@ -17,7 +17,7 @@ fn inaccessible_history_does_not_consume_a_payment_id() {
     app.inner.lock().s["donation_rules"] = rules("command", "!трек");
     assert_eq!(app.donations.summary()["history_blocked"], true);
     assert!(submit(&app, "first").is_err());
-    assert!(!app.donations.path.exists());
+    assert!(!app.donations.receipts.path.exists());
     assert_eq!(std::fs::read_to_string(&history).unwrap(), "broken");
     std::fs::write(history, "[]").unwrap();
     assert_eq!(submit(&app, "first").unwrap()["accepted"], true);
@@ -118,4 +118,98 @@ async fn shutdown_accounts_for_playing_queued_and_buffered_orders_exactly_once()
         assert_eq!(submit(&reopened, id).unwrap()["duplicate"], true);
     }
     assert_eq!(submit(&reopened, "late").unwrap()["accepted"], true);
+}
+
+#[tokio::test]
+async fn accepted_donation_survives_crashes_before_validation_and_while_queued() {
+    let dir = tempfile::tempdir().unwrap();
+    let (first, _) = App::new(dir.path());
+    seed_song(&first);
+    assert_eq!(submit(&first, "paid").unwrap()["accepted"], true);
+    // Crash before the worker has even taken the request from RAM.
+    drop(first);
+    for _ in 0..2 {
+        let (app, _) = App::new(dir.path());
+        seed_song(&app);
+        assert_eq!(submit(&app, "paid").unwrap()["duplicate"], true);
+        let worker = app.donations.start();
+        timeout(Duration::from_secs(2), async {
+            loop {
+                let queue = app.inner.lock().snapshot()["queue"].clone();
+                if queue
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|r| r["user"] == "paid")
+                {
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        {
+            let queue = app.inner.lock().snapshot()["queue"].clone();
+            assert_eq!(
+                queue
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .filter(|r| r["user"] == "paid")
+                    .count(),
+                1
+            );
+        }
+        assert_eq!(app.donations.receipts.pending().len(), 1);
+        // Forcefully stop this instance while the track is still queued.
+        worker.abort();
+        let _ = worker.await;
+        drop(app);
+    }
+    let (app, _) = App::new(dir.path());
+    seed_song(&app);
+    let worker = app.donations.start();
+    timeout(Duration::from_secs(2), async {
+        while app.inner.lock().snapshot()["queue"]
+            .as_array()
+            .unwrap()
+            .len()
+            != 2
+        {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    app.donations.shutdown(worker).await.unwrap();
+    let (app, _) = App::new(dir.path());
+    assert!(app.donations.receipts.pending().is_empty());
+    assert_eq!(submit(&app, "paid").unwrap()["duplicate"], true);
+    assert_eq!(
+        app.inner.lock().history()["items"][0]["status"],
+        "interrupted"
+    );
+}
+
+#[tokio::test]
+async fn restart_reconciles_terminal_history_before_replaying_a_receipt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    seed_song(&app);
+    assert_eq!(submit(&app, "done").unwrap()["accepted"], true);
+    drop(app);
+    // Crash after the terminal history write but before marking the receipt done.
+    store::write_json(&dir.path().join("history.json"), &json!([
+        {"id":1,"status":"played","decision":"played","donation":"Bot · 125 RUB","donation_receipt":"local/done","user":"done","title":"Song"}
+    ])).unwrap();
+    let (app, _) = App::new(dir.path());
+    assert!(app.donations.receipts.pending().is_empty());
+    assert_eq!(submit(&app, "done").unwrap()["duplicate"], true);
+    let history = app.inner.lock().history();
+    assert_eq!(history["items"].as_array().unwrap().len(), 1);
+    assert!(history["items"][0].get("donation_receipt").is_none());
+    let saved: Value =
+        serde_json::from_slice(&std::fs::read(&app.donations.receipts.path).unwrap()).unwrap();
+    assert_eq!(saved, json!(["local/done"]));
 }

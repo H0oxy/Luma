@@ -206,6 +206,8 @@ const PanelI18n = (() => {
     "Для своего приложения Confidential введите Client Secret один раз. Он сохранится в диспетчере учётных данных Windows. Для Public оставьте поле пустым и повторите вход.": "For your own Confidential app, enter the Client Secret once. Windows Credential Manager will store it. For a Public app, leave this field empty and sign in again.",
     "Вставьте Client ID из dev.twitch.tv/console/apps": "Paste the Client ID from dev.twitch.tv/console/apps",
     "Client ID Twitch": "Twitch Client ID",
+    "Замена Client ID завершит текущий вход в Twitch.": "Changing the Client ID ends the current Twitch sign-in.",
+    "Сохранить Client ID": "Save Client ID",
     "Показать Client ID": "Show Client ID",
     "Как получить Client ID": "How to get a Client ID",
     "Откройте": "Open",

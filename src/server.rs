@@ -1064,6 +1064,8 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
             "airtime_tracks" => e.airtime_tracks(id),
             "airtime_save" => e.save_airtime(id, &clean(&d["name"])),
             _ => {
+                let old_interaction =
+                    (cmd == "interaction_save").then(|| e.s["interaction"].clone());
                 let result = match cmd {
                     "interaction_save" => e.save_interaction(&d["config"]),
                     "user_ban" | "user_unban" => e.moderate(&d),
@@ -1072,8 +1074,8 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 if let Err(err) = result {
                     return Ok(error(err));
                 }
-                if cmd == "interaction_save" {
-                    app.twitch.chat_changed.notify_one();
+                if let Some(old) = old_interaction {
+                    app.twitch.update_chat_rules(&old, &e.s["interaction"]);
                 }
                 e.interaction_view()
             }

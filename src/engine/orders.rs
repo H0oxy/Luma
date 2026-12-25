@@ -398,6 +398,7 @@ pub async fn test_order(inner: Shared, text: String) -> Result<()> {
         text,
         crate::i18n::text("Тест", "Test").into(),
         Origin::Test,
+        None,
     )
     .await
 }
@@ -408,12 +409,14 @@ pub async fn donation(
     user: String,
     label: String,
     test: bool,
+    receipt_id: Option<String>,
 ) -> Result<()> {
     local_request(
         inner,
         text,
         user,
         Origin::Donation(Donation { label, test }),
+        receipt_id,
     )
     .await
 }
@@ -437,14 +440,16 @@ impl Engine {
             }
         }
         for r in waiting {
-            unfinished.push(self.entry(
+            let mut item = self.entry(
                 Origin::Donation(Donation {
                     label: r.label,
                     test: r.test,
                 }),
                 json!({"title": r.query}),
                 r.user,
-            ));
+            );
+            item.donation_receipt = Some(r.id);
+            unfinished.push(item);
         }
         if unfinished.is_empty() {
             return;
@@ -478,7 +483,13 @@ fn check_donation(settings: &Value, donation: &Donation) -> Result<()> {
     Ok(())
 }
 
-async fn local_request(inner: Shared, text: String, user: String, origin: Origin) -> Result<()> {
+async fn local_request(
+    inner: Shared,
+    text: String,
+    user: String,
+    origin: Origin,
+    receipt_id: Option<String>,
+) -> Result<()> {
     let item = {
         let mut e = inner.lock();
         if matches!(origin, Origin::Test) {
@@ -487,7 +498,8 @@ async fn local_request(inner: Shared, text: String, user: String, origin: Origin
                 crate::i18n::text("Очередь заполнена", "The queue is full")
             );
         }
-        let item = e.entry(origin, json!({"title":text}), user);
+        let mut item = e.entry(origin, json!({"title":text}), user);
+        item.donation_receipt = receipt_id;
         if let Origin::Donation(donation) = &item.origin
             && let Err(error) = check_donation(&e.s, donation).and_then(|_| e.check_viewer(&item))
         {
@@ -784,6 +796,7 @@ mod tests {
                 "Alice".into(),
                 "Тест DonateX".into(),
                 true,
+                None,
             )
         };
         assert!(

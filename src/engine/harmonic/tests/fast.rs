@@ -41,7 +41,8 @@ async fn cached_tempo_is_usable_until_one_complete_playback_upgrades_it() {
     let current = measure(&audio, None, true);
     assert!(current.detailed());
     let mut saved = json!(current);
-    saved.as_object_mut().unwrap().remove("measurement_version");
+    // The old edge/body revisions remain usable, but are replaced on playback.
+    saved["measurement_version"] = json!(4);
     saved["bpm"] = json!(90);
     let earlier: Profile = serde_json::from_value(saved).unwrap();
     assert!(earlier.valid_values());

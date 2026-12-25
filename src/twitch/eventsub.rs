@@ -16,6 +16,7 @@ use tokio_tungstenite::{MaybeTlsStream, WebSocketStream, connect_async, tungsten
 const WS_URL: &str = "wss://eventsub.wss.twitch.tv/ws";
 const SUBSCRIPTION: &str = "channel.channel_points_custom_reward_redemption.add";
 const UPDATE: &str = "channel.channel_points_custom_reward_redemption.update";
+const SUBSCRIBE_TIMEOUT: Duration = Duration::from_secs(10);
 type Socket = WebSocketStream<MaybeTlsStream<TcpStream>>;
 type Order = (String, String, Option<(String, super::access::Audience)>);
 type Queue = mpsc::Sender<Order>;
@@ -95,7 +96,10 @@ async fn frame(socket: &mut Socket) -> Result<Value> {
             .context(crate::i18n::text("Нет связи", "Connection lost"))??
         {
             Message::Text(text) => return Ok(serde_json::from_str(&text)?),
-            Message::Close(_) => {
+            Message::Close(Some(close)) => {
+                bail!("WebSocket close {}: {}", close.code, close.reason)
+            }
+            Message::Close(None) => {
                 bail!(crate::i18n::text("Соединение закрыто", "Connection closed"))
             }
             _ => continue,
@@ -127,6 +131,44 @@ async fn open(url: &str) -> Result<Connection> {
         wait: Duration::from_secs(seconds + 5),
         id,
     })
+}
+
+// A Welcome message starts Twitch's ten-second subscription window. Finish
+// token verification before opening a socket and never let initial POSTs
+// consume an unbounded retry/refresh cycle while no one reads that socket.
+pub(super) async fn subscribe_socket(
+    api: &Api,
+    url: &str,
+    subscriptions: &[(&str, Value)],
+    subscribe_timeout: Duration,
+) -> Result<Connection> {
+    let valid = api.revalidate().await;
+    if matches!(&valid, Ok(false)) || matches!(&valid, Err(e) if e.is::<super::api::ClientIssue>())
+    {
+        api.recheck.notify_one();
+    }
+    ensure!(
+        valid?,
+        crate::i18n::text("Требуется повторная авторизация", "Sign in again")
+    );
+    let conn = timeout(Duration::from_secs(15), open(url)).await??;
+    for (kind, condition) in subscriptions {
+        timeout(
+            subscribe_timeout,
+            api.request(
+                Method::POST,
+                "/eventsub/subscriptions",
+                &[],
+                json!({
+                    "type":kind, "version":"1", "condition":condition,
+                    "transport":{"method":"websocket","session_id":conn.id},
+                }),
+            ),
+        )
+        .await
+        .context("EventSub subscription timed out")??;
+    }
+    Ok(conn)
 }
 
 impl Twitch {
@@ -205,20 +247,14 @@ impl Twitch {
     }
 
     pub(super) async fn subscribe(&self, api: &Api, url: &str) -> Result<Connection> {
-        let conn = timeout(Duration::from_secs(15), open(url)).await??;
-        for kind in [SUBSCRIPTION, UPDATE] {
-            api.request(
-                Method::POST,
-                "/eventsub/subscriptions",
-                &[],
-                json!({
-                    "type":kind, "version":"1",
-                    "condition":{"broadcaster_user_id":api.bid},
-                    "transport":{"method":"websocket","session_id":conn.id},
-                }),
-            )
-            .await?;
-        }
+        let condition = json!({"broadcaster_user_id":api.bid});
+        let conn = subscribe_socket(
+            api,
+            url,
+            &[(SUBSCRIPTION, condition.clone()), (UPDATE, condition)],
+            SUBSCRIBE_TIMEOUT,
+        )
+        .await?;
         self.state.lock().online = true;
         Ok(conn)
     }
@@ -269,7 +305,11 @@ impl Twitch {
                                 ));
                                 conn = self.handoff(&mut conn, url, &mut inbox).await?;
                             }
-                            Some("revocation") if payload["subscription"]["status"] == "authorization_revoked" => return Ok(()),
+                            Some("revocation") if payload["subscription"]["status"] == "authorization_revoked" => {
+                                // A single subscription is not proof that the OAuth grant is invalid.
+                                api.recheck.notify_one();
+                                bail!("Twitch: authorization_revoked");
+                            },
                             Some("revocation") => bail!(crate::i18n::text(
                                 "Подписка отозвана Twitch",
                                 "Twitch revoked the subscription",
@@ -284,8 +324,7 @@ impl Twitch {
         // A socket can close while the scan is in flight. Its live reservations
         // must not be stranded (the next scan would skip them as duplicates).
         if result.is_err() && inbox.collecting {
-            let (missed, _) = scan.await;
-            inbox.merge(self, missed);
+            inbox.merge(self, Vec::new());
         }
         result
     }

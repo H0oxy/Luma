@@ -354,7 +354,7 @@ fn members(mut mask: usize) -> impl Iterator<Item = usize> {
             return None;
         }
         let index = mask.trailing_zeros() as usize;
-        mask &= mask - 1;
+        mask &= !(1 << index);
         Some(index)
     })
 }
@@ -641,6 +641,16 @@ mod tests {
         assert_eq!(order[0], 0);
         order.sort_unstable();
         assert!(order.into_iter().eq(0..profiles.len()));
+    }
+
+    #[test]
+    fn bit_members_are_exact_even_at_the_highest_bit() {
+        let high = usize::BITS as usize - 1;
+        assert!(members(0).next().is_none());
+        assert_eq!(
+            members((1 << high) | 5).collect::<Vec<_>>(),
+            vec![0, 2, high]
+        );
     }
 
     #[test]

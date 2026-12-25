@@ -22,6 +22,60 @@ fn account() -> Json<Value> {
 }
 
 #[tokio::test]
+async fn eventsub_checks_grant_before_opening_and_bounds_subscription_wait() -> Result<()> {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    let dir = tempfile::tempdir()?;
+    let validated = Arc::new(AtomicBool::new(false));
+    let check = validated.clone();
+    let routes = Router::new()
+        .route(
+            "/validate",
+            get(move || {
+                let check = check.clone();
+                async move {
+                    check.store(true, Ordering::SeqCst);
+                    account()
+                }
+            }),
+        )
+        .route(
+            "/eventsub/subscriptions",
+            post(|| async { std::future::pending::<Json<Value>>().await }),
+        );
+    let (_, api) = mock_twitch(dir.path(), routes).await?;
+    let ws = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let url = format!("ws://{}", ws.local_addr()?);
+    let server = tokio::spawn(async move {
+        let mut socket = accept_async(ws.accept().await.unwrap().0).await.unwrap();
+        assert!(validated.load(Ordering::SeqCst));
+        let welcome = json!({"metadata":{"message_type":"session_welcome"},"payload":{"session":{"id":"session"}}});
+        socket
+            .send(Message::Text(welcome.to_string().into()))
+            .await
+            .unwrap();
+        use futures_util::StreamExt;
+        // The socket is dropped promptly instead of waiting for Helix's longer timeout.
+        let _ = socket.next().await;
+    });
+    let outcome = timeout(
+        Duration::from_secs(1),
+        eventsub::subscribe_socket(
+            &api,
+            &url,
+            &[(
+                "channel.chat.message",
+                json!({"broadcaster_user_id":"account","user_id":"account"}),
+            )],
+            Duration::from_millis(50),
+        ),
+    )
+    .await?;
+    assert!(matches!(outcome, Err(e) if e.to_string().contains("subscription timed out")));
+    timeout(Duration::from_secs(1), server).await??;
+    Ok(())
+}
+
+#[tokio::test]
 async fn device_login_and_eventsub_welcome() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let tw = crate::App::new(dir.path()).0.twitch;

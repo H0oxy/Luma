@@ -241,7 +241,7 @@ async fn donatex_test_only_when_enabled_uses_live_rules_priority_and_widget() {
     // Legacy settings do not contain the new switch.
     sink.event(data);
     assert!(hub.last.lock().contains("выключен"));
-    assert!(!hub.path.exists());
+    assert!(!hub.receipts.path.exists());
     {
         let mut e = app.inner.lock();
         e.s["donation_rules"]["donatex_tests"] = json!(true);
@@ -255,7 +255,7 @@ async fn donatex_test_only_when_enabled_uses_live_rules_priority_and_widget() {
         let mut event = data.clone();
         event[field] = invalid;
         sink.event(&event);
-        assert!(!hub.path.exists());
+        assert!(!hub.receipts.path.exists());
     }
     let wait = |status: &'static str| async move {
         timeout(Duration::from_secs(2), async {

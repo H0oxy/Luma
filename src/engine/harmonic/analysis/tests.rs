@@ -356,3 +356,41 @@ fn matching_subdivision_wins_over_the_same_tempo_and_average_spectrum() {
     assert_eq!(old[0].penalty(old[1]), old[0].penalty(old[2]));
     assert_eq!(arrange(&tracks, &old).unwrap().1, [0, 1, 2]);
 }
+
+#[test]
+fn flat_dc_offset_has_no_pitch_and_does_not_change_a_tone_signature() {
+    let flat = 800i16.to_le_bytes().repeat(RATE * 2);
+    let mut dc = Chroma::default();
+    chroma(&flat, &mut dc, Some(0), Some(200));
+    assert_eq!(dc.all, [0.; 12]);
+    assert_eq!(dc.head, [0.; 12]);
+    assert_eq!(dc.tail, [0.; 12]);
+    assert_eq!(key(dc.all), None);
+
+    let tone = |offset: i16| {
+        (0..RATE * 2)
+            .flat_map(|i| {
+                let x = (1000. * (TAU * 440. * i as f64 / RATE as f64).sin()).round() as i16;
+                (x + offset).to_le_bytes()
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut plain = Chroma::default();
+    let mut shifted = Chroma::default();
+    chroma(&tone(0), &mut plain, Some(0), Some(200));
+    chroma(&tone(800), &mut shifted, Some(0), Some(200));
+    assert_eq!(plain.all, shifted.all);
+}
+
+#[test]
+fn invalid_camelot_key_is_treated_as_unknown_in_pair_scoring() {
+    let invalid = Profile {
+        key: Some((250, 'A')),
+        ..Profile::default()
+    };
+    let next = Profile {
+        key: Some((1, 'A')),
+        ..Profile::default()
+    };
+    assert_eq!(invalid.penalty(next), Profile::default().penalty(next));
+}

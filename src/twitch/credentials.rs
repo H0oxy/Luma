@@ -73,8 +73,12 @@ pub(super) fn save(path: &Path, token: &Value) -> Result<()> {
     Ok(())
 }
 
-pub(super) fn clear(path: &Path) -> Result<()> {
+pub(super) fn clear_grant(path: &Path) -> Result<()> {
     remove_legacy(path)?;
-    vault::delete(&path.with_file_name("twitch-client"))?;
     vault::delete(path)
+}
+
+pub(super) fn clear(path: &Path) -> Result<()> {
+    clear_grant(path)?;
+    vault::delete(&path.with_file_name("twitch-client"))
 }
