@@ -3677,6 +3677,23 @@ test("volume card switches to the actual next crossfade and ignores stale report
   assert.ok(!get("mixpanel").classList.contains("hidden"));
 });
 
+test("the fade settings shortcut opens the current graph on the player",async()=>{
+  const {host,get,run,tick,posts,data}=await transitionPanel();
+  const state={...data["/api/state"],active_transition:{key:"blocked",status:"no_overlap",
+    reason:"repeat",title_out:"A",title_in:"A",ready:false}};
+  data["/api/state"]=state;
+  await tick();
+  const shortcut=host.children[2].lastChild;
+  assert.equal(typeof shortcut.onclick,"function");
+  await shortcut.onclick();
+  assert.equal(run("tab"),"now");
+  assert.equal(run("sheet.open"),false);
+  assert.ok(get("mixpanel").classList.contains("hidden"));
+  assert.ok(!get("active-transition-panel").classList.contains("hidden"));
+  assert.equal(get("active-transition-panel").firstChild.firstChild.textContent,"A");
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+});
+
 test("small playlists can opt into a custom scope and retry failed estimates",async()=>{
   const tracks=Array.from({length:12},(_,i)=>({url:String(i),duration:180}));
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
