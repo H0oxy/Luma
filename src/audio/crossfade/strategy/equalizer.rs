@@ -81,12 +81,22 @@ impl Treble {
     }
 
     #[cfg(test)]
-    pub(super) fn relay(n: usize, hit: f32, bass_first: bool) -> Self {
+    pub(super) fn relay(n: usize, hit: f32, upper_width: f32, mode: &str) -> Self {
         let points: Vec<_> = (0..=n)
             .map(|i| {
                 let t = i as f32 / n as f32;
+                if mode == "mirrored" {
+                    // A small audible pickup and matching runout frame
+                    // the main transfer, without leaving both mids silent.
+                    let left = (hit - upper_width / 2.).max(0.05);
+                    let right = (hit + upper_width / 2.).min(0.95);
+                    let exchange = smooth((t - left) / (right - left));
+                    let new = 0.30 * smooth(t / left) + 0.70 * exchange;
+                    let old = 0.30 * smooth((1. - t) / (1. - right)) + 0.70 * (1. - exchange);
+                    return [1. - old, 1. - new];
+                }
                 let old = 1. - smooth((t - hit) / (1. - hit));
-                let new = if bass_first {
+                let new = if mode == "bass_first" {
                     smooth((t - hit) / (1. - hit))
                 } else {
                     smooth(t / (0.65 * hit))
@@ -152,6 +162,21 @@ impl Treble {
                 pair[side] -= gain[side] * weight * (*low - bass[side]);
             }
         }
+    }
+}
+
+#[test]
+fn mirrored_relay_gives_the_incoming_instruments_a_pickup_and_the_old_a_tail() {
+    let curve = Treble::relay(100, 0.5, 0.2, "mirrored");
+    let gain = |i| curve.band_gains(i, [1., 1.]).unwrap();
+    let near = |x: f32, y: f32| (x - y).abs() < 1e-5;
+    assert_eq!(gain(0), [1., 0., 1., 0.]);
+    assert_eq!(gain(100), [0., 1., 0., 1.]);
+    assert!(near(gain(40)[1], 0.30));
+    assert!(near(gain(60)[0], 0.30));
+    assert!(near(gain(50)[0], 0.65) && near(gain(50)[1], 0.65));
+    for i in 0..=100 {
+        assert!(near(gain(i)[0], gain(100 - i)[1]));
     }
 }
 

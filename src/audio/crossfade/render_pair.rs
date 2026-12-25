@@ -76,9 +76,12 @@ fn render_local_pair() {
     }
     .expect("no automatic transition");
     if let Ok(relay) = std::env::var("LUMA_BASS_RELAY") {
-        assert!(matches!(relay.as_str(), "instruments_first" | "bass_first"));
+        assert!(matches!(
+            relay.as_str(),
+            "instruments_first" | "bass_first" | "mirrored"
+        ));
         assert!(
-            strategy::experiment_band_relay(&mut plan, relay == "bass_first"),
+            strategy::experiment_band_relay(&mut plan, &relay),
             "protected or unsupported transition"
         );
     }

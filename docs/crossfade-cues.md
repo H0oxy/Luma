@@ -41,13 +41,16 @@ do not inherit this experimental curve.
 ## Offline band relay
 
 The ignored local renderer accepts the test-only environment variable
-LUMA_BASS_RELAY with values instruments_first or bass_first. The first
-opens the incoming mid/high bands ahead of a short complementary bass
-exchange; the second introduces bass before opening those bands. Both
-preserve the chosen source clocks, overlap and gain recovery. They reserve
-overlap headroom and return to the exact dry incoming source. Forced
-auditions are not available in live playback and do not imply that either
-ordering is preferable on every recording.
+LUMA_BASS_RELAY with values instruments_first, bass_first or mirrored.
+The first opens the incoming mid/high bands ahead of a short complementary
+bass exchange; the second introduces bass before opening those bands.
+The mirrored test brings incoming mids/highs up to 30% of their native
+control gain before a smooth 400-800 ms transfer centred at the bass
+handoff. The outgoing mids/highs retain a matching 30% tail after the
+transfer; neither band is boosted above unity. The exact bass exchange,
+source clocks, overlap, headroom and gain recovery remain unchanged.
+Forced auditions return to the exact dry incoming source, are not available
+in live playback and do not establish listener preference.
 
 ## Verification and limits
 
@@ -66,6 +69,11 @@ Their source clocks and overlap lengths were identical across A/B/C;
 maximum adjacent full-band RMS changes generally increased with the
 forced treatments. These variants remain offline until listening and
 further measured comparisons justify a live policy.
+The mirrored addition preserved the same source clocks on the three
+audition pairs. Its 400 ms / one-second maximum full-band RMS steps were
+6.38/6.75, 2.88/2.84 and 4.83/3.88 dB versus the bass-first variant's
+4.18/4.65, 4.26/4.15 and 5.32/4.08 dB. It improves that metric on two
+examples and worsens it on the first; listener preference remains open.
 
 Four near-tempo end-to-end offline renders took about 288-770 ms with
 the revised build (326-799 ms before); the timings include process,

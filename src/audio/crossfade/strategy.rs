@@ -37,7 +37,7 @@ fn smooth(t: f32) -> f32 {
 // Only the offline audition can force either relay. Live playback
 // continues to use the normal measured comparison and cannot select it.
 #[cfg(test)]
-pub(super) fn experiment_band_relay(plan: &mut Plan, bass_first: bool) -> bool {
+pub(super) fn experiment_band_relay(plan: &mut Plan, mode: &str) -> bool {
     if plan.frames < 2 * RATE
         || plan.info.get("vocal_after").is_some()
         || plan.info.get("loop_beats").is_some()
@@ -78,7 +78,12 @@ pub(super) fn experiment_band_relay(plan: &mut Plan, bass_first: bool) -> bool {
         *row = [a, b, a * (1. - low_out.max(0.)), b * (1. - low_in)];
     }
     plan.processing.bass = Some(equalizer::BassSplit::default());
-    plan.processing.treble = Some(equalizer::Treble::relay(n, hit, bass_first));
+    let upper_width = if plan.info["matched"] == true {
+        (1.25 * period * seconds).clamp(0.40, 0.80)
+    } else {
+        0.65
+    } / seconds;
+    plan.processing.treble = Some(equalizer::Treble::relay(n, hit, upper_width, mode));
     plan.sweep = None;
     for key in [
         "filter_mode",
@@ -98,12 +103,7 @@ pub(super) fn experiment_band_relay(plan: &mut Plan, bass_first: bool) -> bool {
     plan.info["bass_width"] = width.into();
     plan.info["volume_mode"] = "spectral".into();
     plan.info["eq_mode"] = "three_band".into();
-    plan.info["spectral_mix"] = if bass_first {
-        "bass_first"
-    } else {
-        "instruments_first"
-    }
-    .into();
+    plan.info["spectral_mix"] = mode.into();
     plan.record_envelope();
     true
 }
