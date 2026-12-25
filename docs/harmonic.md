@@ -8,8 +8,8 @@ a playlist or updating track metadata keeps the job. Publication checks
 the URL sequence and applies the permutation to the latest rows so new
 titles and durations survive. Changing the sequence cancels publication.
 
-For playlists longer than 50 tracks enter any positive track count
-(at least two), a listening-time limit in hours (fractional hours are
+For playlists longer than 50 tracks, or smaller lists after selecting
+Limit analysis, enter any positive track count (at least two), a listening-time limit in hours (fractional hours are
 supported), or choose the whole playlist. The scope preview reports the number
 of source rows and an upper bound on new scans using local saved measures.
 The initial ETA starts with a rough 2 to 12 seconds per new scan, not playback time.
@@ -17,6 +17,7 @@ After a real scan it uses the observed effective rate (including parallelism);
 it becomes the measured ETA during the job. Unknown track durations use
 the known average or four minutes. At least two tracks are required. If fewer fit the listening-time budget,
 choose a larger scope instead of exceeding the selected limit.
+A failed scope estimate can be retried without leaving the playlist.
 Only the chosen prefix is analyzed and rearranged; the remaining rows,
 including their original order, are preserved. A partial job never marks
 the full list as scanned. Turn Smart mix off and select a larger scope

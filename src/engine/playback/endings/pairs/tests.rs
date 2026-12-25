@@ -153,6 +153,15 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         assert_eq!(graph["preview"]["title_in"], "b");
         assert!(graph["preview"]["envelope"].is_array());
         assert!(graph["preview"].get("waveform").is_none());
+        e.orders.front_mut().unwrap().meta["duration"] = json!(0.);
+        let unknown = e.active_transition(true);
+        assert_eq!(
+            unknown["status"], "prepared",
+            "the verified local duration should suffice"
+        );
+        assert_eq!(unknown["preview"]["title_in"], "b");
+        assert_eq!(e.forecast_exit().unwrap().1, "prepared");
+        e.orders.front_mut().unwrap().meta["duration"] = json!(16.);
         let other = e.entry(
             Origin::Manual,
             json!({"url":"https://example.test/other","title":"other","duration":180.}),
@@ -218,6 +227,30 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     })
     .await
     .unwrap();
+    // Model a completed worker that found no usable transition. Keep it
+    // terminal for the same file identities, not forever across eviction.
+    let failed = {
+        let mut e = app.inner.lock();
+        let j = &mut e.endings.1.jobs[0];
+        assert!(j.attempted.get().is_some());
+        j.task.abort();
+        j.task = tokio::spawn(async {});
+        j.result = Arc::new(OnceLock::new());
+        j.task.id()
+    };
+    sleep(Duration::from_millis(20)).await;
+    {
+        let mut e = app.inner.lock();
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        assert_eq!(e.endings.1.jobs[0].task.id(), failed);
+    }
     cache.invalidate(&url_key(string(&rows[1], "url")));
     assert!(warm().is_none());
+    {
+        let mut e = app.inner.lock();
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        assert_ne!(e.endings.1.jobs[0].task.id(), failed);
+    }
 }

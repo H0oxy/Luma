@@ -386,3 +386,24 @@ titles and a waiting state, not invented waveforms. The read-only command
 never invokes the interactive preview endpoint, opens a decoder, schedules
 analysis or consumes the queue. A cancelled plan and an old response cannot
 paint a different candidate; no graph is fetched when the card is closed.
+
+### Pair availability and stable settings
+
+The simple automatic fade is a fallback when Smart is enabled. Editing its
+duration (including turning it off) no longer invalidates a confirmed Smart
+plan. The final fallback deadline reads the current setting and can resize
+only a release that has not become audible.
+
+A verified cache file can supply a missing catalogue duration without
+probing or decoding again. Repeats, protected requests and tracks that
+are too short for overlap now show an explicit no-overlap state instead of
+a perpetual spinner. The descriptor uses a compact pair/revision token.
+
+Pair preparation waits for the shared decoder slot outside its decode
+timeout. If a file is replaced while waiting, it releases the slots and
+waits for the new copy. A failed analysis is not repeated for identical
+files and gains; replacement or a changed measured gain permits another
+attempt. The one-worker budget remains enforced across cancellation.
+
+The fade settings include a shortcut to the upcoming graph in the main
+player. The mobile graph and settings switches have 44 px touch targets.

@@ -22,6 +22,18 @@ fn live_settings(settings: &Value) -> [Value; LIVE_KEYS.len()] {
     LIVE_KEYS.map(|key| settings[key].clone())
 }
 
+// The ordinary slider is a fallback control when Smart owns the pair.
+// Toggling it must not cancel an already valid Smart plan.
+fn same_live_option(key: &str, a: &Value, b: &Value, smart_mode: bool) -> bool {
+    match key {
+        "crossfade_seconds" => {
+            (a.as_u64().unwrap_or_default() > 0) == (b.as_u64().unwrap_or_default() > 0)
+        }
+        "switch_fade_ms" if smart_mode => true,
+        _ => a == b,
+    }
+}
+
 pub(in crate::engine) struct PendingMix {
     item: Entry,
     proxy: String,
@@ -168,6 +180,21 @@ impl Engine {
         )
     }
 
+    // A verified local file can supply the missing catalogue duration
+    // without an additional probe, download or decoder.
+    pub(super) fn display_duration(&self, row: &Value, entry: Option<&Entry>) -> Option<f64> {
+        let valid = |seconds: &f64| *seconds > 0. && seconds.is_finite();
+        entry
+            .and_then(Entry::track)
+            .and_then(|t| t.meta["duration"].as_f64())
+            .filter(valid)
+            .or_else(|| row["duration"].as_f64().filter(valid))
+            .or_else(|| {
+                let key = entry.map_or_else(|| url_key(string(row, "url")), Entry::audio_key);
+                self.cache.file(&key).map(|copy| copy.seconds).filter(valid)
+            })
+    }
+
     // Derive a stable forecast from the real next candidate, the existing
     // lookahead and the cached plan. This is read-only: snapshots do not
     // allocate a new queue entry, open audio or schedule analysis.
@@ -176,7 +203,9 @@ impl Engine {
         if self.target().is_some() {
             return None;
         }
-        let duration = old.duration();
+        let duration = self
+            .display_duration(&old.meta, Some(old))
+            .unwrap_or_default();
         let segment = (duration - self.position).max(0.);
         if !duration.is_finite() || segment <= 0. {
             return None;
@@ -203,15 +232,8 @@ impl Engine {
         } else {
             f64::INFINITY
         };
-        let known_span = next
-            .and_then(|n| n.track())
-            .and_then(|t| t.meta["duration"].as_f64())
-            .filter(|s| *s > 0. && s.is_finite())
-            .or_else(|| {
-                row["duration"]
-                    .as_f64()
-                    .filter(|s| *s > 0. && s.is_finite())
-            })
+        let known_span = self
+            .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
         let span = known_span.unwrap_or_default();
         let budget = segment.min(known_span.unwrap_or(segment)) / 3.;
@@ -268,7 +290,7 @@ impl Engine {
             || old.audio_key() != old.key()
             || next.audio_key() != next.key()
             || old.audio_key() == next.audio_key()
-            || protect_request_intro(next, next.duration())
+            || protect_request_intro(next, span)
         {
             return None;
         }
@@ -294,20 +316,14 @@ impl Engine {
             return json!({"key":format!("{}:none",self.track_epoch),"status":"no_next","ready":false,
                 "title_out":old.meta["title"]});
         };
-        let duration = old.duration();
+        let duration = self
+            .display_duration(&old.meta, Some(old))
+            .unwrap_or_default();
         let segment = (duration - self.position).max(0.);
-        let span = (next
-            .and_then(|n| n.track())
-            .and_then(|t| t.meta["duration"].as_f64())
-            .filter(|s| *s > 0. && s.is_finite())
-            .or_else(|| {
-                row["duration"]
-                    .as_f64()
-                    .filter(|s| *s > 0. && s.is_finite())
-            })
-            .unwrap_or_default()
-            - resume)
-            .max(0.);
+        let known_span = self
+            .display_duration(row, next)
+            .map(|s| (s - resume).max(0.));
+        let span = known_span.unwrap_or_default();
         let paid_budget = if old.is_request() && !matches!(old.origin, Origin::Test) {
             (old.heard + segment - REFUND_BEFORE).max(0.)
         } else {
@@ -357,9 +373,35 @@ impl Engine {
                 }
             }
         }
+        let mut reason = "";
+        if status == "pending" {
+            let smart = smart(&self.s);
+            let minimum = if smart { 0.4 } else { 0.05 };
+            reason = if old.audio_key()
+                == next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key)
+            {
+                "repeat"
+            } else if paid_budget < minimum
+                || (!smart
+                    && (old.is_request() || next.is_some_and(Entry::is_request) || resume > 0.))
+            {
+                "protected"
+            } else if (duration > 0. && segment / 3. < minimum)
+                || known_span.is_some_and(|span| span / 3. < minimum)
+            {
+                "short"
+            } else {
+                ""
+            };
+            if !reason.is_empty() {
+                status = "no_overlap";
+            }
+        }
         let title_out = string(&old.meta, "title");
         let title_in = string(row, "title");
-        let key = json!([
+        use std::hash::{DefaultHasher, Hash, Hasher};
+        let mut token = DefaultHasher::new();
+        (
             self.track_epoch,
             old.id,
             next.map(|n| n.id),
@@ -367,10 +409,12 @@ impl Engine {
             title_out,
             title_in,
             status,
-            revision
-        ])
-        .to_string();
-        let mut view = json!({"key":key,"status":status,"title_out":title_out,"title_in":title_in,
+            reason,
+            revision,
+        )
+            .hash(&mut token);
+        let key = format!("{:016x}", token.finish());
+        let mut view = json!({"key":key,"status":status,"reason":reason,"title_out":title_out,"title_in":title_in,
             "ready":matches!(status,"prepared"|"live")});
         if let Some(mut report) = report {
             report["title_out"] = json!(title_out);
@@ -392,7 +436,7 @@ impl Engine {
         if LIVE_KEYS
             .iter()
             .zip(&mix.settings)
-            .any(|(key, value)| self.s[*key] != *value)
+            .any(|(key, value)| !same_live_option(key, &self.s[*key], value, smart(&self.s)))
         {
             return false;
         }
@@ -560,7 +604,9 @@ fn head(e: &mut Engine, generation: u64, settings: &Value) -> Option<Entry> {
     if e.generation != generation
         || e.paused
         || e.target().is_some()
-        || LIVE_KEYS.iter().any(|k| e.s[*k] != settings[*k])
+        || LIVE_KEYS
+            .iter()
+            .any(|k| !same_live_option(k, &e.s[*k], &settings[*k], smart(settings)))
         || (e.auto_mix.is_none()
             && e.current
                 .as_ref()
@@ -681,6 +727,7 @@ async fn head_changed(
     expected: Option<&Entry>,
     reference: Option<Reference>,
 ) {
+    let mut backup_ms = settings["switch_fade_ms"].clone();
     while updates.changed().await.is_ok() {
         let mut e = inner.lock();
         if e.generation != generation {
@@ -693,9 +740,17 @@ async fn head_changed(
         // enables Smart or adjusts the automatic mode.
         if TRANSITION_KEYS
             .iter()
-            .any(|key| e.s[*key] != settings[*key])
+            .any(|key| !same_live_option(key, &e.s[*key], &settings[*key], smart(settings)))
         {
             return;
+        }
+        if smart(settings) && backup_ms != e.s["switch_fade_ms"] {
+            backup_ms = e.s["switch_fade_ms"].clone();
+            // The fallback deadline is independent of the current slider.
+            // If already armed, refresh its unheard duration, not Smart DSP.
+            if e.playback.has_release() || e.playback.decoded() - e.playback.played() <= 0.4 {
+                e.soften_automatic_end();
+            }
         }
         match (expected, head(&mut e, generation, settings)) {
             (Some(old), Some(new))
@@ -774,10 +829,7 @@ pub(super) async fn drain(
         // window. Only at its minimum viable overlap do we arm a short
         // simple release, and only if a real plan has not already won.
         let fallback = async {
-            if smart(settings)
-                && candidate.is_some()
-                && settings["switch_fade_ms"].as_u64().unwrap_or_default() > 0
-            {
+            if smart(settings) && candidate.is_some() {
                 playback.wait_remaining_seconds(0.4).await;
                 soften();
             }
@@ -1366,6 +1418,18 @@ fn a_live_marker_cannot_describe_the_old_queue_head() {
     });
     e.playback.mock_planned_exit((150., 180., 8.));
     assert_eq!(e.snapshot()["now"]["transition"]["exit_state"], "live");
+    let active = e.current.as_ref().unwrap().id;
+    let original = e.s.clone();
+    let generation = e.generation;
+    e.s["switch_fade_ms"] = json!(0);
+    assert_eq!(
+        e.snapshot()["now"]["transition"]["exit_state"],
+        "live",
+        "editing a backup must not hide a valid Smart plan"
+    );
+    assert!(head(&mut e, generation, &original).is_some());
+    assert_eq!(e.current.as_ref().unwrap().id, active);
+    e.s["switch_fade_ms"] = json!(5000);
     // The panel may take a snapshot before the drain task handles the wake.
     e.orders.swap(0, 1);
     let transition = e.snapshot()["now"]["transition"].clone();
@@ -1373,4 +1437,44 @@ fn a_live_marker_cannot_describe_the_old_queue_head() {
     assert_eq!(transition["exit"], json!([175., 180., 0.]));
     e.orders.clear();
     assert!(e.snapshot()["now"]["transition"]["exit"].is_null());
+}
+
+#[test]
+fn active_graph_does_not_wait_forever_for_an_ineligible_overlap() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["switch_fade_ms"] = json!(5000);
+    e.s["orders_first"] = json!(false);
+    let old = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/a","duration":180.,"title":"A"}),
+        String::new(),
+    );
+    let repeat = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/a","duration":180.,"title":"repeat"}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    e.orders.push_back(repeat);
+    let same = e.active_transition(true);
+    assert_eq!(same["status"], "no_overlap");
+    assert_eq!(same["ready"], false);
+    assert!(same.get("preview").is_none());
+    e.orders.clear();
+    let short = e.entry(
+        Origin::Order("short".into()),
+        json!({"url":"https://example.test/s","duration":20.,"title":"short"}),
+        String::new(),
+    );
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.,"title":"B"}),
+        String::new(),
+    );
+    e.select_entry(short, 0.);
+    e.orders.push_back(next);
+    assert_eq!(e.active_transition(true)["status"], "no_overlap");
 }

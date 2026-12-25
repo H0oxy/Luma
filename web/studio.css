@@ -199,6 +199,6 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 @media(max-width:830px){
   .mixer #mixer-head{display:flex;min-height:32px;margin:0 0 4px}
   #mixer-head h2{font-size:15px}
-  #mixer-head .icon{min-width:34px;min-height:34px}
+  #mixer-head .icon{min-width:44px;min-height:44px}
   #active-transition-panel{margin-bottom:12px;padding:4px 0 8px;border-block:1px solid var(--line)}
 }

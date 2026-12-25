@@ -3661,8 +3661,46 @@ test("volume card switches to the actual next crossfade and ignores stale report
   await wait();
   assert.equal(graph.firstChild.firstChild.textContent,"C");
   assert.equal(graph.children[2].firstChild.textContent,"D");
+  state.active_transition={...state.active_transition,key:"C-D-retry",ready:true};
+  data["/api/cmd"]={ok:false,error:"temporary error"};
+  await tick();await wait();
+  assert.equal(typeof graph.lastChild.onclick,"function");
+  const failedRequests=posts.filter(p=>p.cmd==="active_transition").length;
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,failedRequests);
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview:{...preview,title_out:"C",title_in:"D"}}};
+  await graph.lastChild.onclick();
+  assert.equal(graph.children[2].firstChild.textContent,"D");
   assert.ok(!posts.some(p=>["mix_preview","play_transition","transition_preview"].includes(p.cmd)));
   await button.onclick();
   assert.ok(graph.classList.contains("hidden"));
   assert.ok(!get("mixpanel").classList.contains("hidden"));
+});
+
+test("small playlists can opt into a custom scope and retry failed estimates",async()=>{
+  const tracks=Array.from({length:12},(_,i)=>({url:String(i),duration:180}));
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Small",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":{ok:false,error:"offline"}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const root=get("mix-order"),controls=root.firstChild;
+  assert.equal(controls.children.length,1);
+  assert.equal(posts.length,0);
+  await root.lastChild.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).scope,"all");
+  assert.equal(controls.firstChild.disabled,true);
+  data["/api/cmd"]={ok:true,total:12,new_scans:0,eta_low:0,eta_high:0};
+  await controls.lastChild.lastChild.lastChild.onclick();await wait();
+  assert.equal(controls.firstChild.disabled,false);
+  const fields=controls.lastChild.firstChild.lastChild;
+  data["/api/cmd"]={ok:true,total:12,new_scans:0,eta_low:0,eta_high:0};
+  fields.firstChild.value="tracks";fields.firstChild.onchange();await wait();
+  data["/api/cmd"]={ok:true,total:5,new_scans:0,eta_low:0,eta_high:0};
+  fields.lastChild.value="5";fields.lastChild.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"5");
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:1,total:5,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"5",expected_total:5});
 });

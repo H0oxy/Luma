@@ -44,6 +44,19 @@ The Node tests run the embedded panel and widget scripts against a local DOM fix
 
 The last command needs a Windows desktop with Explorer, an audio output, Windows tar.exe and the built portable ZIP. It additionally exercises FFmpeg interruptions with and without duration metadata, cached playback with the origin offline, a missing stream device, deferred loudness analysis, tray registration and the packaged executable extracted into an isolated temporary directory. The packaged test uses only Windows system folders on PATH and zero player volume. Twitch API and EventSub tests use local fixtures.
 
+To smoke-test a particular portable ZIP, set `LUMA_PORTABLE_ZIP` to its
+absolute path. Run the tests one at a time, for example:
+
+```powershell
+cargo test --locked --test portable portable_active_graph_tracks_the_next_song -- --ignored --nocapture
+cargo test --locked --test portable portable_with_bundled_tools -- --ignored --nocapture
+```
+
+The graph smoke test serves two synthetic WAV files on loopback, checks
+the actual upcoming pair and changes to it, seeks, and rejects an old
+graph key after playlist editing. Both output volumes are zero. Neither
+test reads the installed user's library.
+
 ## Code map
 
 - `src/main.rs` and `src/tray.rs` handle startup, desktop integration and shutdown.

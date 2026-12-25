@@ -153,7 +153,7 @@ const Studio = (() => {
         ? L("В любых очередях Luma выбирает длительность, выравнивает громкость и ритм. Быстрая смена использует готовый звук, если полное сведение недоступно.",
             "Luma chooses timing, levels and beat alignment across queues. Immediate changes use buffered audio if a full mix is unavailable.")
         : L("Включите, чтобы Luma подбирала переход между треками в любой очереди.",
-            "Enable automatic mixing for tracks from any queue."))),...fadeNodes);
+            "Enable automatic mixing for tracks from any queue.")),button(L("Показать текущую схему","Show upcoming graph"),openCurrentGraph,"tint")),...fadeNodes);
   }
   function processing(report,time){
     const pick=(key,values)=>Object.hasOwn(values,key)?values[key]:null;
@@ -264,7 +264,7 @@ const Studio = (() => {
         :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
       (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
         :report.intro>=.05 ? L(" · начало −"," · intro −")+time(report.intro):"");
-    const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name}),bpm?h("b",{text:bpm+" BPM"}):null);
+    const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
     return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),canvas,
       song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),hint(note)];
   }
@@ -272,6 +272,9 @@ const Studio = (() => {
   // Only the active card asks for a full report. Track changes replace the
   // old graph immediately; a response for an old pair can never repaint it.
   let graphOpen=false,graphKey="",graphRequest=0;
+  function openCurrentGraph(){
+    graphOpen=true;graphChrome();go("now");return currentGraph(S);
+  }
   function graphChrome(){
     const toggle=$("mix-graph-toggle");
     const title=graphOpen?L("Громкость","Volume"):L("Схема кроссфейда","Crossfade graph");
@@ -287,11 +290,14 @@ const Studio = (() => {
       no_next:L("Нет следующего трека","No next track"),
       disabled:L("Автопереходы выключены","Automatic transitions are off"),
       switching:L("Готовится переключение","Preparing the switch"),
-      pending:L("Готовим сведение…","Preparing the transitionâ¦"),
+      no_overlap:state?.reason==="repeat"?L("Повтор трека без сведения","Repeat without overlap"):
+        state?.reason==="protected"?L("Смена без перекрытия","Switch without overlap"):
+        L("Недостаточно аудио для сведения","Not enough audio for an overlap"),
+      pending:L("Ожидаем расчёт сведения…","Waiting for the transition planâ¦"),
       prepared:L("Загружаем схему…","Loading graphâ¦"),
       live:L("Загружаем схему…","Loading graphâ¦")
     };
-    const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title})):null;
+    const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title,title})):null;
     return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:"status"},icon("transition"),
       h("span",{text:message||labels[state?.status]||labels.idle})),song(state?.title_in)].filter(Boolean);
   }
@@ -318,7 +324,7 @@ const Studio = (() => {
       // A newer engine snapshot will request the new pair.
       graphKey="";
     }else{
-      host.replaceChildren(...graphPlaceholder(state,L("Не удалось получить схему","Graph unavailable")));
+      host.replaceChildren(...graphPlaceholder(state,L("Не удалось получить схему","Graph unavailable")),button(L("Повторить","Retry"),()=>{graphKey="";return currentGraph(S);},"tint"));
     }
   }
 
@@ -597,7 +603,8 @@ const Studio = (() => {
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0;
     let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer;
-    const limited=!on&&p.tracks.length>50;
+    let limited=!on&&p.tracks.length>50;
+    const customizable=!on&&p.tracks.length>2&&!limited;
     const scopeHelp=hint("");
     const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
       maxlength:15,"aria-label":L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks")});
@@ -650,6 +657,7 @@ const Studio = (() => {
       toggle.disabled=!scopeValid;
       if(!scopeValid){
         scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
+        scopeHelp.append(" ",button(L("Повторить","Retry"),()=>previewScope(),"tint"));
         return;
       }
       scopeTotal=res.total;
@@ -671,7 +679,7 @@ const Studio = (() => {
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
     function showSwitch(message){
       const focused=controls.contains?.(document.activeElement);
-      if(controls.firstChild!==toggle||limited&&!controls.contains(scopeField)){
+      if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
         controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
         if(limited)previewScope();
       }
@@ -683,6 +691,13 @@ const Studio = (() => {
       status.textContent=message||(on
         ?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order.")
         :L("Расставит треки по темпу, тональности и звучанию.","Matches tracks by tempo, key and sound."));
+      if(customizable&&!limited){
+        status.append(" ",button(L("Ограничить анализ","Limit analysis"),()=>{
+          if(!ready()||toggle.disabled)return;
+          limited=true;
+          showSwitch();
+        },"tint"));
+      }
       if(on&&!message&&!S.crossfade_seconds&&!edits.has("crossfade_seconds")){
         const enable=button(L("Включить умный кроссфейд","Enable Smart crossfade"),async()=>{
           if(!ready()||enable.disabled)return;

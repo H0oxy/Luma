@@ -38,13 +38,13 @@ impl Pair {
     }
 }
 
-struct Ready {
+#[derive(Clone)]
+struct Inputs {
     files: [Weak<CacheFile>; 2],
     gains: [f64; 2],
-    prepared: Arc<PreparedPair>,
 }
 
-impl Ready {
+impl Inputs {
     fn valid(&self, key: &Pair, cache: &Cache) -> bool {
         key.gains(cache) == Some(self.gains)
             && key.keys.iter().zip(&self.files).all(|(k, f)| {
@@ -55,10 +55,43 @@ impl Ready {
     }
 }
 
+struct Ready {
+    inputs: Inputs,
+    prepared: Arc<PreparedPair>,
+}
+
+impl Ready {
+    fn valid(&self, key: &Pair, cache: &Cache) -> bool {
+        self.inputs.valid(key, cache)
+    }
+}
+
 struct Job {
     key: Pair,
+    attempted: Arc<OnceLock<Inputs>>,
     result: Arc<OnceLock<Ready>>,
     task: tokio::task::JoinHandle<()>,
+}
+
+impl Job {
+    fn reusable(&self, key: &Pair, cache: &Cache, paused: bool) -> bool {
+        if self.key != *key {
+            return false;
+        }
+        if let Some(ready) = self.result.get() {
+            return ready.valid(key, cache);
+        }
+        if paused {
+            return false;
+        }
+        // A failed analysis of the *same* inputs is terminal, but a replaced
+        // cache file or newly measured gain makes it eligible again.
+        !self.task.is_finished()
+            || self
+                .attempted
+                .get()
+                .is_some_and(|inputs| inputs.valid(key, cache))
+    }
 }
 
 impl Drop for Job {
@@ -123,9 +156,9 @@ impl Engine {
                 || b.resume_at != 0.
                 || b.heard != 0.
                 // These handoffs cannot use a precomputed full edge plan.
-                || super::super::crossfade::protect_request_intro(b, b.duration())
+                || super::super::crossfade::protect_request_intro(b, self.display_duration(&b.meta,Some(b)).unwrap_or_default())
                 || from.is_request() && !matches!(from.origin, Origin::Test)
-                    && from.heard + (from.duration() - self.position).max(0.) <= REFUND_BEFORE + 0.4
+                    && from.heard + (self.display_duration(&from.meta,Some(from)).unwrap_or_default() - self.position).max(0.) <= REFUND_BEFORE + 0.4
                 || from.audio_key() == b.audio_key()
             {
                 continue;
@@ -141,12 +174,10 @@ impl Engine {
             if queue.jobs.iter().any(|j| j.key == key) {
                 continue;
             }
-            if let Some(i) = previous.iter().position(|j| {
-                j.key == key
-                    && j.result
-                        .get()
-                        .map_or(!self.paused, |r| r.valid(&key, &self.cache))
-            }) {
+            if let Some(i) = previous
+                .iter()
+                .position(|j| j.reusable(&key, &self.cache, self.paused))
+            {
                 queue.jobs.push(previous.swap_remove(i));
                 continue;
             }
@@ -154,13 +185,20 @@ impl Engine {
                 continue;
             }
             let result = Arc::new(OnceLock::new());
+            let attempted = Arc::new(OnceLock::new());
             let task = tokio::spawn(prepare_pair(
                 self.cache.clone(),
                 queue.lane.clone(),
                 key.clone(),
+                attempted.clone(),
                 result.clone(),
             ));
-            queue.jobs.push(Job { key, result, task });
+            queue.jobs.push(Job {
+                key,
+                attempted,
+                result,
+                task,
+            });
         }
     }
 }
@@ -180,10 +218,12 @@ async fn prepare_pair(
     cache: Arc<Cache>,
     lane: Arc<Semaphore>,
     key: Pair,
+    attempted: Arc<OnceLock<Inputs>>,
     result: Arc<OnceLock<Ready>>,
 ) {
-    // Drop each file handle immediately. A missing neighbor must not pin
-    // audio, reserve a decoder or block the next eligible pair.
+    // Drop file handles until both cache files and their gains are available.
+    // Wait for the shared decoder budget outside the local decode timeout.
+    // A long playlist scan is not a failed pair.
     let cache = cache.as_ref();
     let wait = |k| async move {
         drop(cache.wait_for_file(k).await);
@@ -191,25 +231,37 @@ async fn prepare_pair(
             cache.wait_for_gain(k).await;
         }
     };
-    tokio::join!(wait(&key.keys[0]), wait(&key.keys[1]));
-    // Debounce edits and give the loudness pass and initial playback priority.
-    sleep(Duration::from_millis(1100)).await;
-    let lane = lane.acquire_owned().await.unwrap();
-    let decode = async {
-        let _slot = cache.analysis_slot().await;
-        let gains = key.gains(cache)?;
-        let a = cache.file(&key.keys[0])?;
-        let b = cache.file(&key.keys[1])?;
-        let files = [Arc::downgrade(&a.path), Arc::downgrade(&b.path)];
-        let left = read(a, gains[0], true).await?;
-        let right = read(b, gains[1], false).await?;
-        Some((left, right, files, gains))
+    let (permit, inputs, a, b, slot) = loop {
+        tokio::join!(wait(&key.keys[0]), wait(&key.keys[1]));
+        sleep(Duration::from_millis(1100)).await;
+        let permit = lane.clone().acquire_owned().await.unwrap();
+        let slot = cache.analysis_slot().await;
+        // A copy can have been evicted while awaiting the other file or
+        // decoder slot. Release both permits and wait for the new copy.
+        if let (Some(gains), Some(a), Some(b)) = (
+            key.gains(cache),
+            cache.file(&key.keys[0]),
+            cache.file(&key.keys[1]),
+        ) {
+            let inputs = Inputs {
+                files: [Arc::downgrade(&a.path), Arc::downgrade(&b.path)],
+                gains,
+            };
+            break (permit, inputs, a, b, slot);
+        }
     };
-    let Ok(Some(((tail, duration), (head, span), files, gains))) =
+    let _ = attempted.set(inputs.clone());
+    let decode = async {
+        let left = read(a, inputs.gains[0], true).await?;
+        let right = read(b, inputs.gains[1], false).await?;
+        Some((left, right))
+    };
+    let Ok(Some(((tail, duration), (head, span)))) =
         tokio::time::timeout(Duration::from_secs(30), decode).await
     else {
         return;
     };
+    drop(slot);
     let hints = CueHints {
         intro: key.intro,
         outro: key.outro,
@@ -220,13 +272,12 @@ async fn prepare_pair(
     // An in-flight blocking render cannot be aborted. Keep the one-worker
     // permit with it, and publish only to this job's private result cell.
     let _ = tokio::task::spawn_blocking(move || {
-        let _lane = lane;
+        let _lane = permit;
         if let Some(plan) = render_preview(&tail, &head, duration, hints, [None, None])
             && let Some(prepared) = PreparedPair::new(plan, &tail, &head)
         {
             let _ = result.set(Ready {
-                files,
-                gains,
+                inputs,
                 prepared: Arc::new(prepared),
             });
         }
