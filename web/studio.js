@@ -264,7 +264,10 @@ const Studio = (() => {
     const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
       report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
       report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
-    const heading=kind==="live"?L("Подтверждённый план","Confirmed plan"):
+    const heading=kind==="mixing"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u0438\u0434\u0451\u0442","Mixing now"):
+      kind==="mixing_paused"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"):
+      kind==="paused"?L("\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Plan on pause"):
+      kind==="live"?L("Подтверждённый план","Confirmed plan"):
       kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
     const note=legend+" "+heading+" · "+time(report.seconds)+
       (dj?" · "+dj:"")+(processing?" · "+processing:"")+(report.spectral_mix==="bass"?L(" · \u0433\u043b\u0443\u0431\u043e\u043a\u043e\u0435 \u0440\u0430\u0437\u0434\u0435\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430"," · deeper bass isolation"):"")+(report.bass_focus===true?L(" \u00b7 \u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430"," \u00b7 defined bass handoff"):"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
@@ -273,13 +276,50 @@ const Studio = (() => {
       (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
         :report.intro>=.05 ? L(" · начало −"," · intro −")+time(report.intro):"");
     const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
-    return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),canvas,
+    let picture=canvas;
+    if(kind!=="last"){
+      const line=h("span",{class:"active-mix-playhead","aria-hidden":"true"});
+      const timeLabel=h("span",{class:"active-mix-time","aria-hidden":"true"});
+      picture=h("div",{class:"active-mix-chart"},canvas,line,timeLabel);
+      graphCursor={line,timeLabel,revision:S?.active_transition?.plan_revision,progress:0,lastTime:""};
+    }
+    return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),picture,
       song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),hint(note)];
   }
 
   // Only the active card asks for a full report. Track changes replace the
   // old graph immediately; a response for an old pair can never repaint it.
-  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null;
+  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null,graphCursor=null;
+  // Called by the player's existing display-rate frame loop. Only the
+  // compositor moves the overlay; the waveforms and curves stay static.
+  function clock(el,moving){
+    const c=graphCursor,s=S?.active_transition;
+    if(!graphOpen||tab!=="now"||!c||!s?.ready||c.revision!==s.plan_revision)return;
+    const mix=s.cursor;
+    let progress=0,label="",labelKey="";
+    const mixing=Number.isFinite(mix?.elapsed)&&Number.isFinite(mix.span)&&Number.isFinite(mix.advance)&&mix.span>mix.advance&&mix.advance>=0;
+    const seconds=v=>v.toLocaleString(PanelI18n.lang,{minimumFractionDigits:1,maximumFractionDigits:1})+L(" \u0441"," s");
+    if(mixing){
+      // The sampled fade index is authoritative. Extrapolate with the
+      // same catch-up ramp as the mixer between ordinary state polls.
+      const delta=moving?Math.min(1,Math.max(0,el-(S.now?.elapsed||0))):0;
+      const t=Math.max(0,Math.min(mix.span-mix.advance,mix.elapsed+delta));
+      const caught=Math.min(1,t/.25)*mix.advance;
+      progress=Math.min(1,Math.max(0,(t+caught)/mix.span));
+      if(moving&&progress<c.progress&&c.progress-progress<.08)progress=c.progress;
+      const tenth=Math.floor(t*10);labelKey="m:"+tenth+":"+mix.span+":"+mix.advance;
+      if(labelKey!==c.lastTime)label=seconds(tenth/10)+" / "+seconds(mix.span-mix.advance);
+    }else if(Number.isFinite(s.join)){
+      const remaining=Math.max(0,s.join-el);
+      const tenth=remaining>=60?Math.ceil(remaining)*10:Math.ceil(remaining*10);labelKey="w:"+tenth;
+      if(labelKey!==c.lastTime)label=remaining>.05?L("\u0414\u043e \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f ","Mix in ")+(tenth>=600?fmt(tenth/10):seconds(tenth/10)):L("\u041d\u0430\u0447\u0430\u043b\u043e \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f","Mix start");
+    }else {labelKey="before";label=L("\u0414\u043e \u043d\u0430\u0447\u0430\u043b\u0430 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f","Before the mix");}
+    const transform="translate3d("+(78*progress).toFixed(4)+"%,0,0)";
+    if(c.line.style.transform!==transform)c.line.style.transform=transform;
+    if(c.mixing!==mixing){c.mixing=mixing;c.line.classList.toggle("waiting",!mixing);}
+    if(c.lastTime!==labelKey){c.lastTime=labelKey;c.timeLabel.textContent=label;}
+    c.progress=progress;
+  }
   function openCurrentGraph(){
     graphOpen=true;graphChrome();go("now");return currentGraph(S);
   }
@@ -301,6 +341,10 @@ const Studio = (() => {
       no_overlap:state?.reason==="repeat"?L("Повтор трека без сведения","Repeat without overlap"):
         state?.reason==="protected"?L("Смена без перекрытия","Switch without overlap"):
         L("Недостаточно аудио для сведения","Not enough audio for an overlap"),
+      mixing:L("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043c \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435\u2026","Loading the current mix…"),
+      mixing_paused:L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"),
+      paused_pending:L("\u041f\u0430\u0443\u0437\u0430 \u00b7 \u0440\u0430\u0441\u0447\u0451\u0442 \u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0438\u0442\u0441\u044f \u043f\u0440\u0438 \u0432\u043e\u0441\u043f\u0440\u043e\u0438\u0437\u0432\u0435\u0434\u0435\u043d\u0438\u0438","Paused · analysis resumes with playback"),
+      paused:L("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043c \u0441\u0445\u0435\u043c\u0443\u2026","Loading graph…"),
       pending:L("Ожидаем расчёт сведения…","Waiting for the transition planâ¦"),
       prepared:L("Загружаем схему…","Loading graphâ¦"),
       live:L("Загружаем схему…","Loading graphâ¦")
@@ -312,7 +356,7 @@ const Studio = (() => {
   async function currentGraph(s){
     const host=$("active-transition-panel");
     if(!graphOpen||tab!=="now"){
-      if(graphKey){graphKey="";graphReportKey="";graphReport=null;++graphRequest;host.replaceChildren();}
+      if(graphKey){graphKey="";graphReportKey="";graphReport=null;graphCursor=null;++graphRequest;host.replaceChildren();}
       return;
     }
     const state=s?.active_transition;
@@ -322,12 +366,13 @@ const Studio = (() => {
     const seq=++graphRequest;
     // A confirmed plan becomes preliminary while its exact PCM is
     // reopened after seeking. The underlying report is still identical.
-    const reportKey=state?.ready&&state.plan_revision?JSON.stringify([s.instance,s.now?.eid,state.plan_revision,state.title_out,state.title_in]):"";
+    const reportKey=state?.ready&&state.plan_revision?JSON.stringify([s.instance,state.plan_revision,state.title_out,state.title_in]):"";
     if(reportKey&&reportKey===graphReportKey&&graphReport){
       host.replaceChildren(...transitionNodes(graphReport,state.status));
+      clock(s.now?.elapsed||0,false);
       return;
     }
-    graphReportKey="";graphReport=null;
+    graphReportKey="";graphReport=null;graphCursor=null;
     host.replaceChildren(...graphPlaceholder(state));
     if(!state?.ready)return;
     let data;
@@ -337,6 +382,7 @@ const Studio = (() => {
     if(data?.ok&&result?.key===state.key&&result.preview){
       graphReportKey=reportKey;graphReport=result.preview;
       host.replaceChildren(...transitionNodes(result.preview,result.status));
+      clock(S?.now?.elapsed||0,false);
     }else if(result?.key&&result.key!==state.key){
       // A newer engine snapshot will request the new pair.
       graphKey="";
@@ -958,5 +1004,5 @@ const Studio = (() => {
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }
-  return {init,settings,state,currentGraph,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
+  return {init,settings,state,currentGraph,clock,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
 })();

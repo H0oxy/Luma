@@ -43,6 +43,19 @@ pub(in crate::engine) struct PendingMix {
     request: oneshot::Sender<oneshot::Sender<Start>>,
 }
 
+// Display only. A paused stream or live normalizer cannot necessarily
+// replay the exact old PCM, but need not erase the existing graph.
+pub(in crate::engine) struct FrozenMix {
+    epoch: u64,
+    outgoing: String,
+    next: Entry,
+    settings: [Value; LIVE_KEYS.len()],
+    reference: Option<Reference>,
+    range: (f64, f64, f64),
+    revision: String,
+    report: Value,
+}
+
 impl Engine {
     pub(super) fn claim_mix(&mut self, item: &Entry) -> Option<oneshot::Receiver<Start>> {
         let pending = self.pending_mix.take_if(|mix| {
@@ -210,6 +223,11 @@ impl Engine {
         if !duration.is_finite() || segment <= 0. {
             return None;
         }
+        if self.paused
+            && let Some(saved) = self.frozen_display()
+        {
+            return Some((saved.range, "prepared"));
+        }
         let (row, next, resume) = self.display_next()?;
         let smart = smart(&self.s);
         let limit = if smart && gapless(&self.s) {
@@ -266,6 +284,9 @@ impl Engine {
                 return Some((range, "prepared"));
             }
         }
+        if let Some(saved) = self.frozen_display() {
+            return Some((saved.range, "prepared"));
+        }
         if overlap < minimum {
             return fallback();
         }
@@ -315,6 +336,36 @@ impl Engine {
         let Some(old) = &self.current else {
             return json!({"key":"idle","status":"idle","ready":false});
         };
+        // A natural overlap changes current to the incoming recording at
+        // its first mixed frame. The actual pair stays visible until the
+        // last mixed frame instead of prematurely showing the next pair.
+        if self.last_mix["eid_in"].as_u64() == Some(old.id)
+            && self.last_mix["envelope"].is_array()
+            && let Some((elapsed, span, advance)) = self.playback.mix_clock()
+        {
+            let rev = self.last_mix["rev"].as_u64().unwrap_or_default();
+            let revision = self.last_mix["plan_revision"]
+                .as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("mix:{rev}"));
+            let status = if self.paused {
+                "mixing_paused"
+            } else {
+                "mixing"
+            };
+            let mut view = json!({
+                "key":format!("mix:{}:{rev}:{status}", self.track_epoch),
+                "status":status,"ready":true,"plan_revision":revision,
+                "title_out":self.last_mix["title_out"],"title_in":self.last_mix["title_in"],
+                "cursor":{"elapsed":elapsed,"span":span,"advance":advance}
+            });
+            if include_report {
+                let mut report = self.last_mix.clone();
+                report.as_object_mut().unwrap().remove("waveform");
+                view["preview"] = report;
+            }
+            return view;
+        }
         let Some((row, next, resume)) = self.display_next() else {
             return json!({"key":format!("{}:none",self.track_epoch),"status":"no_next","ready":false,
                 "title_out":old.meta["title"]});
@@ -341,13 +392,28 @@ impl Engine {
         };
         let mut revision = String::new();
         let mut report = None;
-        if self.target().is_none() {
+        let mut join = None;
+        if self.paused
+            && let Some(saved) = self.frozen_display()
+        {
+            status = "paused";
+            join = Some(saved.range.0);
+            revision = saved.revision.clone();
+            if include_report {
+                report = Some(saved.report.clone());
+            }
+        } else if self.target().is_none() {
             if let Some(graph) = self
                 .playback
                 .planned_graph()
                 .filter(|_| self.live_exit_current())
             {
                 status = "live";
+                join = self
+                    .playback
+                    .transition_status()
+                    .0
+                    .map(|(a, _, _)| self.position + a);
                 revision = format!("pair:{}", graph.revision);
                 if include_report {
                     report = Some((*graph.report).clone());
@@ -355,11 +421,14 @@ impl Engine {
             } else if let Some(next) = next {
                 if let Some(plan) = self.auto_plan(next) {
                     status = "prepared";
+                    join = self
+                        .auto_target(next)
+                        .map(|(target, _)| duration - crate::audio::pcm_time(target * 4).0);
                     revision = format!("auto:{}", next.id);
                     if include_report {
                         report = Some(plan.graph_report());
                     }
-                } else if let Some((prepared, _)) = self.prepared_for_display(
+                } else if let Some((prepared, range)) = self.prepared_for_display(
                     old,
                     next,
                     duration,
@@ -369,11 +438,22 @@ impl Engine {
                     paid_budget,
                 ) {
                     status = "prepared";
+                    join = Some(range.0);
                     revision = format!("pair:{}", prepared.revision);
                     if include_report {
                         report = Some(prepared.plan.graph_report());
                     }
                 }
+            }
+        }
+        if status == "pending"
+            && let Some(saved) = self.frozen_display()
+        {
+            status = if self.paused { "paused" } else { "prepared" };
+            join = Some(saved.range.0);
+            revision = saved.revision.clone();
+            if include_report {
+                report = Some(saved.report.clone());
             }
         }
         let mut reason = "";
@@ -398,6 +478,8 @@ impl Engine {
             };
             if !reason.is_empty() {
                 status = "no_overlap";
+            } else if self.paused {
+                status = "paused_pending";
             }
         }
         let title_out = string(&old.meta, "title");
@@ -418,9 +500,12 @@ impl Engine {
             .hash(&mut token);
         let key = format!("{:016x}", token.finish());
         let mut view = json!({"key":key,"status":status,"reason":reason,"title_out":title_out,"title_in":title_in,
-            "ready":matches!(status,"prepared"|"live")});
-        if revision.starts_with("pair:") {
+            "ready":matches!(status,"prepared"|"live"|"paused")});
+        if !revision.is_empty() {
             view["plan_revision"] = json!(revision);
+        }
+        if let Some(join) = join.filter(|x| x.is_finite() && *x >= 0.) {
+            view["join"] = json!(join);
         }
         if let Some(mut report) = report {
             report["title_out"] = json!(title_out);
@@ -439,27 +524,34 @@ impl Engine {
         let Some(mix) = &self.pending_mix else {
             return false;
         };
+        self.mix_candidate_current(&mix.item, &mix.settings, mix.reference)
+    }
+
+    fn mix_candidate_current(
+        &self,
+        item: &Entry,
+        settings: &[Value; LIVE_KEYS.len()],
+        reference: Option<Reference>,
+    ) -> bool {
         if LIVE_KEYS
             .iter()
-            .zip(&mix.settings)
+            .zip(settings)
             .any(|(key, value)| !same_live_option(key, &self.s[*key], value, smart(&self.s)))
         {
             return false;
         }
         if let Some(next) = self.orders.front() {
-            return same(&mix.item, next)
-                && mix.item.audio_key() == next.audio_key()
-                && intro(&mix.item) == intro(next)
-                && mix.reference == self.reference(next);
+            return same(item, next)
+                && item.audio_key() == next.audio_key()
+                && intro(item) == intro(next)
+                && reference == self.reference(next);
         }
         let Some((p, i)) = self.lib.peek() else {
             return false;
         };
         let row = &p.tracks[i];
         let url = string(row, "url");
-        if !matches!(&mix.item.origin, Origin::Playlist(pid) if pid == &p.id)
-            || mix.item.url() != url
-        {
+        if !matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id) || item.url() != url {
             return false;
         }
         let (resume, heard) = self
@@ -476,19 +568,100 @@ impl Engine {
                     .map(|point| (point.at, point.heard))
             })
             .unwrap_or_default();
-        let reference = self.current.as_ref().and_then(|old| {
+        let current_reference = self.current.as_ref().and_then(|old| {
             (matches!(&old.origin, Origin::Playlist(pid) if pid == &p.id)
                 && smart(&self.s)
                 && p.smart_mix()
                 && old.audio_key() == old.key()
-                && mix.item.audio_key() == mix.item.key())
+                && item.audio_key() == item.key())
             .then(|| Reference::pair(&old.meta, row))
             .flatten()
         });
-        mix.item.resume_at == resume
-            && mix.item.heard == heard
-            && intro(&mix.item) == cue(&mix.item, &row["mix_intro"])
-            && mix.reference == reference
+        item.resume_at == resume
+            && item.heard == heard
+            && intro(item) == cue(item, &row["mix_intro"])
+            && reference == current_reference
+    }
+
+    fn frozen_display(&self) -> Option<&FrozenMix> {
+        let saved = self.frozen_mix.as_ref()?;
+        let old = self.current.as_ref()?;
+        let (row, next, resume) = self.display_next()?;
+        if self.target().is_some()
+            || saved.next.url() != string(row, "url")
+            || saved.next.resume_at != resume
+            || next
+                .is_some_and(|n| !same(&saved.next, n) || saved.next.audio_key() != n.audio_key())
+            || saved.epoch != self.track_epoch
+            || saved.outgoing != old.audio_key()
+            || self.elapsed() >= saved.range.0
+            || !self.mix_candidate_current(&saved.next, &saved.settings, saved.reference)
+        {
+            return None;
+        }
+        let paid = old.is_request() && !matches!(old.origin, Origin::Test);
+        if paid
+            && old.heard + self.playback.heard() + (saved.range.0 - self.elapsed()).max(0.)
+                < REFUND_BEFORE
+        {
+            return None;
+        }
+        Some(saved)
+    }
+
+    pub(in crate::engine) fn freeze_display_mix(&mut self) {
+        let graph = self.active_transition(true);
+        if graph["ready"] != true
+            || !matches!(
+                graph["status"].as_str(),
+                Some("live" | "prepared" | "paused")
+            )
+        {
+            self.frozen_mix = None;
+            return;
+        }
+        let Some(revision) = graph["plan_revision"]
+            .as_str()
+            .filter(|s| s.starts_with("pair:"))
+        else {
+            return;
+        };
+        let report = graph["preview"].clone();
+        if !report["envelope"].is_array() {
+            return;
+        }
+        let Some(old) = &self.current else { return };
+        let (next, range) = if graph["status"] == "live" {
+            let Some(mix) = &self.pending_mix else { return };
+            let (Some((a, b, cut)), _, true, _) = self.playback.transition_status() else {
+                return;
+            };
+            (
+                mix.item.clone(),
+                (self.position + a, self.position + b, cut),
+            )
+        } else {
+            let Some((_, Some(next), _)) = self.display_next() else {
+                return;
+            };
+            let Some((range, "prepared")) = self.forecast_exit() else {
+                return;
+            };
+            (next.clone(), range)
+        };
+        if !range.0.is_finite() || self.elapsed() >= range.0 {
+            return;
+        }
+        self.frozen_mix = Some(FrozenMix {
+            epoch: self.track_epoch,
+            outgoing: old.audio_key(),
+            reference: self.reference(&next),
+            next,
+            settings: live_settings(&self.s),
+            range,
+            revision: revision.to_owned(),
+            report,
+        });
     }
 
     // An unopened next source must never make the outgoing volume jump.
@@ -1479,6 +1652,153 @@ fn a_live_marker_cannot_describe_the_old_queue_head() {
     assert_eq!(transition["exit"], json!([175., 180., 0.]));
     e.orders.clear();
     assert!(e.snapshot()["now"]["transition"]["exit"].is_null());
+}
+
+#[test]
+fn active_graph_uses_actual_fade_clock_until_overlap_ends() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let incoming = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","title":"B","duration":180.}),
+        String::new(),
+    );
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/c","title":"C","duration":180.}),
+        String::new(),
+    );
+    e.select_entry(incoming, 1.);
+    e.paused = false;
+    e.orders.push_back(next);
+    e.last_mix = json!({"eid_in":e.current.as_ref().unwrap().id,"rev":7,"plan_revision":"pair:17","title_out":"A","title_in":"B",
+        "seconds":4.,"envelope":[[1.,0.,1.,0.,0.,0.],[0.,1.,0.,1.,0.,0.]]});
+    e.playback.mock_mix_clock(1., 4., 0.02);
+    let first = e.active_transition(false);
+    assert_eq!(first["status"], "mixing");
+    assert_eq!(first["title_out"], "A");
+    assert_eq!(first["title_in"], "B");
+    assert_eq!(first["plan_revision"], "pair:17");
+    assert_eq!(first["cursor"]["elapsed"], 1.);
+    assert_eq!(first["cursor"]["advance"], 0.02);
+    assert!(first["cursor"]["span"].as_f64().unwrap() > 4.);
+    assert!(first.get("preview").is_none());
+    let full = e.active_transition(true);
+    assert_eq!(full["preview"]["envelope"], e.last_mix["envelope"]);
+    e.playback.mock_mix_clock(2., 4., 0.02);
+    assert_eq!(e.active_transition(false)["key"], first["key"]);
+    assert_eq!(e.active_transition(false)["cursor"]["elapsed"], 2.);
+    e.command(&json!({"cmd":"pause"}));
+    let paused = e.active_transition(true);
+    assert_eq!(paused["status"], "mixing_paused");
+    assert_eq!(paused["cursor"]["elapsed"], 2.);
+    assert_eq!(paused["preview"]["envelope"], full["preview"]["envelope"]);
+    e.command(&json!({"cmd":"pause"}));
+    assert_eq!(e.active_transition(false)["cursor"]["elapsed"], 2.);
+    e.playback.mock_mix_clock(4., 4., 0.02);
+    let after = e.active_transition(false);
+    assert_eq!(after["title_out"], "B");
+    assert_eq!(after["title_in"], "C");
+    assert!(after.get("cursor").is_none());
+}
+
+#[test]
+fn live_graph_survives_pause_without_a_reusable_pcm_pair() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["normalize"] = json!(true);
+    e.s["orders_first"] = json!(false);
+    let old = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/a","duration":180.,"title":"A"}),
+        String::new(),
+    );
+    let next = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/b","duration":180.,"title":"B"}),
+        String::new(),
+    );
+    let other = e.entry(
+        Origin::Manual,
+        json!({"url":"https://example.test/c","duration":180.,"title":"C"}),
+        String::new(),
+    );
+    e.select_entry(old, 0.);
+    e.paused = false;
+    e.orders.extend([next.clone(), other]);
+    let show_live = |e: &mut Engine| {
+        let (request, _requested) = oneshot::channel();
+        e.pending_mix = Some(PendingMix {
+            item: next.clone(),
+            proxy: e.proxy.clone(),
+            normalize: true,
+            settings: live_settings(&e.s),
+            reference: None,
+            request,
+        });
+        e.playback.mock_planned_graph((165., 180., 10.));
+    };
+    show_live(&mut e);
+    assert!(
+        e.playback.planned_pair().is_none(),
+        "simulate a live normalizer or uncached source"
+    );
+    let before = e.active_transition(true);
+    assert_eq!(before["status"], "live");
+    assert!(before["preview"]["envelope"].is_array());
+
+    e.command(&json!({"cmd":"pause"}));
+    assert!(e.paused);
+    assert!(e.playback.planned_graph().is_none());
+    let paused = e.active_transition(true);
+    assert_eq!(paused["status"], "paused");
+    assert_eq!(paused["ready"], true);
+    assert_eq!(paused["plan_revision"], before["plan_revision"]);
+    assert_eq!(paused["preview"]["envelope"], before["preview"]["envelope"]);
+    assert!(e.active_transition(false).get("preview").is_none());
+    assert_eq!(e.forecast_exit(), Some(((165., 180., 10.), "prepared")));
+    assert!(
+        e.prepared_mix(
+            &e.current.as_ref().unwrap().meta,
+            &next.meta,
+            CueHints::default()
+        )
+        .is_none(),
+        "a display snapshot must never become an executable PCM plan"
+    );
+
+    e.command(&json!({"cmd":"pause"}));
+    assert!(!e.paused);
+    let resumed = e.active_transition(true);
+    assert_eq!(resumed["status"], "prepared");
+    assert_eq!(resumed["plan_revision"], before["plan_revision"]);
+    assert_eq!(
+        resumed["preview"]["envelope"],
+        before["preview"]["envelope"]
+    );
+    // The next actual plan must replace the display-only snapshot.
+    show_live(&mut e);
+    let new = e.active_transition(true);
+    assert_eq!(new["status"], "live");
+    assert_ne!(new["plan_revision"], before["plan_revision"]);
+    e.command(&json!({"cmd":"pause"}));
+    assert_eq!(
+        e.active_transition(true)["plan_revision"],
+        new["plan_revision"]
+    );
+    // Reordering a paused queue never shows the old pair's graph.
+    e.orders.swap(0, 1);
+    let changed = e.active_transition(true);
+    assert_eq!(changed["title_in"], "C");
+    assert_eq!(changed["status"], "paused_pending");
+    assert!(changed.get("preview").is_none());
+    e.orders.swap(0, 1);
+    e.command(&json!({"cmd":"seek","t":30.}));
+    assert!(e.frozen_mix.is_none());
+    assert_eq!(e.active_transition(false)["status"], "paused_pending");
 }
 
 #[test]

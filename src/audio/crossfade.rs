@@ -182,7 +182,7 @@ impl Playback {
         };
         let head = head.to_vec();
         let incoming = incoming.map(|g| g.0.lock().clone());
-        let (plan, saved) = tokio::task::spawn_blocking(move || {
+        let (mut plan, saved) = tokio::task::spawn_blocking(move || {
             let _slot = slot;
             // A live normalizer can change across a seek. Only fixed-gain
             // PCM may keep a confirmed plan with its exact edge hashes.
@@ -226,6 +226,8 @@ impl Playback {
         } else {
             plan.transition_graph()
         };
+        // Reuse the displayed report when these exact curves begin playing.
+        plan.info["plan_revision"] = format!("pair:{}", graph.revision).into();
         self.wait_fade_graph(plan.exit_window(), Some(graph), saved.map(|p| (p, hints)))
             .await;
         Some(plan)
@@ -638,6 +640,9 @@ impl Plan {
         }
         if old.bridge.is_some() {
             new.bridge = Some(crate::bridge::Sender::open()?);
+        }
+        if late > 0 {
+            self.info.as_object_mut()?.remove("plan_revision");
         }
         // Advance the incoming beat by exactly the rendered frame count.
         // Never sacrifice a long opening to compensate for a stalled task.

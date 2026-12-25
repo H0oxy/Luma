@@ -285,6 +285,7 @@ pub struct Engine {
     playback: Playback,
     draining: bool,
     pending_mix: Option<playback::PendingMix>,
+    frozen_mix: Option<playback::FrozenMix>,
     auto_mix: Option<Box<playback::AutoMix>>,
     prepared: Option<Start>,
     selection: Option<Selection>,
@@ -347,6 +348,7 @@ impl Engine {
             playback: Playback::new(),
             draining: false,
             pending_mix: None,
+            frozen_mix: None,
             auto_mix: None,
             prepared: None,
             selection: None,
@@ -459,6 +461,7 @@ impl Engine {
         }
         self.prepared = None;
         self.pending_mix = None;
+        self.frozen_mix = None;
         self.auto_mix = None;
         self.selection = None;
         self.reconnecting = false;
@@ -1471,13 +1474,16 @@ impl Engine {
             "pause" => {
                 if !self.paused {
                     self.remember_live_mix();
+                    self.freeze_display_mix();
                 }
                 self.paused = !self.paused;
                 self.fails = 0;
                 let (played, fade) = self.playback.park();
                 let auto = self.auto_mix.take();
                 let entry_mix = self.entry_mix;
+                let frozen = self.frozen_mix.take();
                 self.interrupt(self.position + played);
+                self.frozen_mix = frozen;
                 self.entry_mix = entry_mix;
                 self.auto_mix = auto;
                 self.playback.resume_fade(fade);

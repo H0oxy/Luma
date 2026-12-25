@@ -241,6 +241,11 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         assert_eq!(e.transition_preview()["rev"], 1);
         let overlap = e.last_mix["seconds"].as_f64().expect("expected overlap");
         assert_eq!(snapshot["now"]["transition"]["blending"], true);
+        let graph = &snapshot["active_transition"];
+        assert_eq!(graph["status"], "mixing");
+        assert_eq!(graph["ready"], true);
+        let cursor = graph["cursor"]["elapsed"].as_f64().unwrap();
+        assert!(cursor > 0. && cursor < overlap);
         let range = &snapshot["now"]["transition"]["entry"];
         assert!((range[1].as_f64().unwrap() - e.position - overlap).abs() < 0.01);
         overlap
@@ -284,7 +289,7 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         server.abort();
         return;
     }
-    let paused = {
+    let (paused, cursor) = {
         let mut e = app.inner.lock();
         if smart {
             assert!((e.position - 0.16).abs() < 0.011);
@@ -296,13 +301,16 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         assert!(e.playback.crossfade_active());
         assert!(e.orders.is_empty());
         e.command(&json!({"cmd":"pause"}));
-        e.position
+        let graph = e.active_transition(false);
+        assert_eq!(graph["status"], "mixing_paused");
+        (e.position, graph["cursor"]["elapsed"].clone())
     };
     sleep(Duration::from_millis(160)).await;
     {
         let mut e = app.inner.lock();
         assert!(e.paused);
         assert_eq!(e.elapsed(), paused);
+        assert_eq!(e.active_transition(false)["cursor"]["elapsed"], cursor);
         e.command(&json!({"cmd":"pause"}));
     }
     let resumed = live(&app.inner, &b).await;

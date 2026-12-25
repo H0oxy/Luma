@@ -69,7 +69,12 @@ original handoff for that playback occurrence, surviving seek and pause
 without applying the sound effect again. A new queue head invalidates the
 outgoing projection. Snapshot reads allocate no media decoders, do not
 request a preview, and do not schedule analysis. A completed plan survives
-pause if still valid; no new preparation starts while paused.
+pause if still valid; no new preparation starts while paused. If a live
+normalizer or an uncached decoder prevents exact PCM reuse, pause freezes
+only the compact displayed report and absolute range, labeled as a paused
+plan rather than a new confirmed mix. Resume keeps that preliminary graph
+until a freshly verified plan supersedes it. A changed successor, settings,
+source or seek invalidates the snapshot; it never becomes a playback plan.
 The compact player keeps the zones on its existing scrubber.
 
 Smart crossfade

@@ -6,7 +6,7 @@ mod crossfade;
 pub(super) use auto::AutoMix;
 pub(crate) use auto::AutoSource;
 mod endings;
-pub(super) use crossfade::PendingMix;
+pub(super) use crossfade::{FrozenMix, PendingMix};
 pub(super) use endings::Endings;
 
 pub(super) struct Start {

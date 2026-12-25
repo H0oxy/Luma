@@ -46,6 +46,17 @@ yellow shows bass and violet dashes show filter amount. For independent
 three-band control, mint shows midrange gain and lilac shows high-band gain. Both sides share a
 scale. The shaded margins compress time around the central overlap.
 Only graph data reaches the panel. The device clock places the cursor.
+The Now-player graph shows the start countdown before overlap. Once the
+incoming track takes over, keep the actual outgoing/incoming pair visible
+until the mixer's last mixed frame, even when there is no further queue
+entry. The small state descriptor samples the real fade index, its span and
+late-start catch-up, not a second clock or an independently generated plan.
+The existing animation-frame loop extrapolates only between state updates
+and moves a composited overlay at the display refresh rate. It does not
+redraw the waveform or request the report on each frame. A pause freezes
+the device index and the graph; a seek discards it. Reuse an identical
+plan revision across the actual handoff rather than displaying a loading
+placeholder. Switch to the next pair after the overlap ends.
 At a handoff, fetch `transition_preview` on a new transition revision.
 Check the outgoing playlist and URL and the incoming occurrence ID.
 Follow the actual overlap until the incoming clock reaches the intro

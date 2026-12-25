@@ -2243,6 +2243,7 @@ function frame() {
   if ($("np-el").textContent !== elapsed) $("np-el").textContent = elapsed;
   if ($("np-dur").textContent !== duration) $("np-dur").textContent = duration;
   if (detail) MixPreview.clock(el);
+  if (tab === "now") Studio.clock(seekTo===null?el:(S?.now?.elapsed||0),moving&&seekTo===null);
   if (moving && seekTo === null) {
     if (tab === "now") scheduleFrame();
     else miniTimer=setTimeout(scheduleFrame,200);

@@ -175,6 +175,22 @@ impl Playback {
         b.fade.as_ref().map_or(b.edges.attack, |f| f.frames as u64) as f64 / RATE as f64
     }
 
+    // Read the mixer's actual envelope clock, not the catalogue time or
+    // an estimated overlap. Seconds include the late-join catch-up.
+    pub(crate) fn mix_clock(&self) -> Option<(f64, f64, f64)> {
+        let b = self.buffers.lock();
+        let f = b.fade.as_ref()?;
+        if f.index >= f.frames || f.frames < 2 {
+            return None;
+        }
+        let seconds = |n: usize| n as f64 / RATE as f64;
+        Some((
+            seconds(f.index),
+            seconds(f.frames + f.advance - 1),
+            seconds(f.advance),
+        ))
+    }
+
     pub(crate) fn transition_status(&self) -> (Option<(f64, f64, f64)>, bool, bool, bool) {
         let b = self.buffers.lock();
         let exit = b.planned_exit.or_else(|| {
@@ -198,6 +214,34 @@ impl Playback {
     #[cfg(test)]
     pub(crate) fn mock_planned_exit(&self, range: (f64, f64, f64)) {
         self.buffers.lock().planned_exit = Some(range);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_planned_graph(&self, range: (f64, f64, f64)) {
+        let mut b = self.buffers.lock();
+        b.planned_exit = Some(range);
+        b.planned_graph = Some(Plan::plain(5 * RATE).unwrap().transition_graph());
+    }
+
+    #[cfg(test)]
+    pub(crate) fn mock_mix_clock(&self, seconds: f64, duration: f64, late: f64) {
+        let frames = (duration * RATE as f64) as usize;
+        let advance = (late * RATE as f64) as usize;
+        let mut b = self.buffers.lock();
+        b.fade = Some(Fade {
+            pcm: VecDeque::new(),
+            gain: None,
+            edges: Default::default(),
+            index: (seconds * RATE as f64) as usize,
+            advance,
+            frames,
+            recovery: 0,
+            curve: Plan::plain(frames + advance).unwrap().curve,
+            sweep: None,
+            processing: Default::default(),
+            low: [[0.; 2]; 2],
+            limit: 1.,
+        });
     }
 
     pub(crate) fn has_release(&self) -> bool {
