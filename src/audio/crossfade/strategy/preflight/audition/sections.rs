@@ -133,11 +133,32 @@ fn rate(
         let new = Trial::measure(later, tail, head, levels);
         let lock = !matched && later.info["matched"] == true;
         let saved = (masking(&old.stems) - masking(&new.stems)).clamp(0., 2.);
-        let score = new.score - 0.5 * saved;
+        let score = new.score - 0.5 * saved + 0.55 * new.continuity;
+        let incumbent = old.score + 0.55 * old.continuity;
+        // A small additional mid-band coexistence can be worthwhile when
+        // a real section eliminates a large sag and both local steps fall.
+        // Never allow a substantial vocal collision to buy a louder mix.
+        let stable_body = new.continuity + 1.5 < old.continuity
+            && new.steps.iter().all(|&step| step <= 3.)
+            && new.collision < 0.1
+            && new.jump <= old.jump + 0.04;
+        let collision_margin = if stable_body
+            || (new.continuity + 1.5 < old.continuity
+                && new.steps.iter().zip(old.steps).all(|(&x, y)| x < y)
+                && new.collision < 0.12)
+        {
+            0.035
+        } else {
+            0.02
+        };
         #[cfg(test)]
         if std::env::var_os("LUMA_CUE_TRACE").is_some() {
             eprintln!(
-                "cue comparison: score {:.3}->{:.3}, adjusted {:.3}; peak {:.0}->{:.0}; collision {:.3}->{:.3}; steps {:?}->{:?}; jump {:.3}->{:.3}; lock {}",
+                "cue {:.2} -> {}; continuity {:.2}->{:.2}, score {:.3}->{:.3}, adjusted {:.3}; peak {:.0}->{:.0}; collision {:.3}->{:.3}; steps {:?}->{:?}; jump {:.3}->{:.3}; lock {}",
+                later.offset(),
+                later.info["cue_at"],
+                old.continuity,
+                new.continuity,
                 old.score,
                 new.score,
                 score,
@@ -153,12 +174,14 @@ fn rate(
             );
         }
         return (new.stems.peak <= old.stems.peak.max(31000.)
-            && new.collision <= old.collision + 0.02
-            && new.steps[0] <= old.steps[0] + 0.75
-            && new.steps[1] <= old.steps[1] + 0.65
+            && new.collision <= old.collision + collision_margin
+            && new.steps[0] <= old.steps[0] + if stable_body { 0.95 } else { 0.75 }
+            && new.steps[1] <= old.steps[1] + if stable_body { 0.95 } else { 0.65 }
             && new.jump <= old.jump + 0.12
-            && (score + 0.12 < old.score
-                || lock && score <= old.score + 0.10 && new.jump <= old.jump + 0.08))
+            && new.continuity <= old.continuity + 0.35
+            && (later.info["cue_quiet_entry"] != true || new.continuity + 1.5 < old.continuity)
+            && (score + 0.12 < incumbent
+                || lock && score <= incumbent + 0.10 && new.jump <= old.jump + 0.08))
             .then_some(score);
     }
     let original = (later.info["entry_section"] != "rise").then(|| later.clone());

@@ -151,18 +151,27 @@ owns one compact 10 ms feature and landmark index at its exact fixed
 gain, including a negative result. Eviction or a changed gain invalidates
 the index; it stores no audio beyond the existing media cache.
 
-Look for sustained bass/energy entrances, supported bar boundaries and
+Look for sustained bass/energy entrances, supported bar boundaries (including stable repeated passages) and
 a possible lead entrance. Independently check up to three overlapping
-local pulse windows, so a change of metre in an opening cannot become
-a fictitious global rhythm. Keep only the strongest eight landmarks, use
-four-, eight- or sixteen-beat pickup windows, compare incoming and outgoing
+local pulse windows, and up to four local windows around independently
+measured spectral changes, so a change of metre in an opening cannot
+become a fictitious global rhythm. Keep the strongest eight rhythmic
+landmarks and four independent energy landmarks. Use four-, eight- or
+sixteen-beat pickup windows (32 beats only with supported bar starts and
+the existing 18-second ceiling), compare incoming and outgoing
 accent patterns and verify alignment against the actual stretched PCM.
 The decoder starts before the selected landmark; the low-band handoff
 can meet the drop while the existing lead envelope protects a likely vocal
 entrance. These are signal heuristics, not lyric or stem recognition.
 A landmark can also be reached from the existing entrance without
-skipping any extra music. Only a repeating opening with no earlier
-prominent centre lead may be shortened, and at most 24 seconds or one sixth of the incoming recording.
+skipping any extra music. Only personal tracks can shorten a repeating or consistently quieter
+pickup, at most 30 seconds or one sixth of the incoming recording.
+A confirmed earlier lead blocks extra cuts. An ambiguous prominent
+centre is not proof of an instrument or vocal: only a much stronger
+sustained spectral entrance may reach comparison, and it must improve
+the measured dry-shoulder level difference by more than 1.5 dB. This
+personal-track DJ operation can omit quiet sung introductions. Viewer
+requests do not acquire this extra cut policy.
 Keep the outgoing end of the incumbent, protect the one-third overlap
 budget, and reject insufficient context or a worse mixed result. When both tonal
 windows contain reliable pitch evidence, reject a substantially more
@@ -199,3 +208,79 @@ accept a weaker musical cut, and reuse after a seek took approximately
 12 ms per pair. Earlier checks of three other local pairs also retained
 the incumbent. This is a conservative signal-based comparison, not a
 claim that the newly selected cue is audible on every recording.
+
+## Reference comparison with actual rendered audio (2026-12-25)
+
+The supplied desktop recording was inspected locally. Compare source
+anchors using repeated short waveform correlations, not the absolute
+recording clock or absolute recorded loudness. The examples demonstrate
+multiple styles rather than a single preset:
+
+- 01:47.09, 130 to 136 BPM, two bars: the incoming source enters near
+  27.01 s, with a large sustained low-band entrance around 28.35 s.
+  Both displayed faders are high, but the outgoing source actually
+  dominates until the middle, followed by the incoming source.
+- 00:56.18, 148 to 148 BPM, four bars: a strong incoming bass attack
+  occurs near 13.17 s of the source, only about 30 ms after the
+  displayed transition centre.
+- 00:24.20, 120 to 117 BPM, eight bars: a long filtered overlap,
+  with the incoming source starting around 12.29 s.
+- 02:59.30, 180 to 184 BPM, four bars: the source pickup is only
+  about 2.71 s. Its recorded level change is deliberate, so matching
+  a single fixed loudness curve would be inappropriate.
+
+The algorithm does not store any of these positions, titles or tempos.
+It independently measures the actual decoded recordings and compares
+local rhythm, spectral changes, adjacent listening-band level steps
+and the longer dry-shoulder level difference. A candidate may have
+original-speed playback when the two clocks cannot be verified.
+Only with a clearly better shoulder difference, controlled small
+local steps and limited foreground competition may a slight increase
+in overlap be allowed. The previous confirmed mix is the fallback.
+A moderate high-pass spectral candidate keeps most of the incumbent
+fader curve instead of forcing both sources to full gain, and is
+accepted only by the existing actual-render guards.
+
+The offline `render_local_pair` test can now use `LUMA_PAIR_DEEP=1`
+to rehearse the same background candidate path as a verified local
+queue. It writes the resulting PCM and report into a user-authorized
+local test directory and verifies exact continuation of the incoming
+source. It does not open a playback device. Numerical comparisons
+below combine cue and mix changes, not a controlled claim about EQ
+alone; no subjective listening rating was available.
+
+Final local render results, with the same fixed normalization on each
+before/after pair:
+
+| Pair | Ordinary entry | Chosen entry | Overlap | Reference entry |
+| --- | ---: | ---: | ---: | ---: |
+| 0026 to 0027, new supplied MP3s | 0.63 s | 26.87 s | 3.52 s | about 27.01 s |
+| 0019 to 0020 | 0.17 s | 10.05 s | 6.50 s | about 9.92 s |
+| 0036 to 0037 | 0.00 s | unchanged | 8.52 s | about 2.71 s |
+| 0009 to 0010 | 3.75 s | unchanged | 5.63 s | about 12.29 s |
+
+For the first pair, the seven-window broadband range decreased from
+5.61 to 2.63 dB, and the low-band range from 18.47 to 5.26 dB. The
+before-to-after low-band loss decreased from 16.85 to 1.53 dB; the
+reference loss was approximately 1.7 dB. The confirmed new cue is
+28.37 s. The selected mix did not verify beat synchronization; it kept
+both source clocks at their original speeds. The high-pass and
+cue-anchored alternatives were compared at that same selected window,
+but a worse measured low-band dip or other quality guard correctly
+rejected them. Filter settings are not copied from the recording.
+
+For the second pair, the new cue is 13.05 s; the actual summed low-band
+attack around the independently measured incoming 13.169 s event rose
+by approximately 6.70 dB over adjacent 120 ms windows, compared with
+about 6.68 dB in the reference. The mixed source is not declared
+tempo-matched. The dry-shoulder level difference improved from
+2.01 to 1.13 dB. Refusing a more excessive filter can preserve the
+attack rather than artificially flattening it.
+
+Two held-out local pairs (0015 to 0016 and 0023 to 0024 in Random-Songs-500)
+were preselected before freezing the scoring rules. Neither exact
+recording was used for this reference tuning. Both kept their existing
+entries (0.00 and 4.00 s), and the prepared pair survived decoder seek
+revalidation in 18 and 12 ms respectively in a debug run. Their one-time
+landmark indexes took about 221 and 244 ms. These checks are finite
+examples, not a proof of identical subjective audio on every song.

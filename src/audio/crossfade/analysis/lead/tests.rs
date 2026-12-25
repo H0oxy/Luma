@@ -49,6 +49,11 @@ fn an_earlier_prominent_lead_guards_the_discarded_prefix() {
         protected_prefix(&Edge::new(&wide, true, 0).unwrap()),
         usize::MAX
     );
+    let steady = blocks(Pattern::Steady, 400, 2500);
+    assert_eq!(
+        protected_prefix(&Edge::new(&steady, true, 0).unwrap()),
+        usize::MAX
+    );
 }
 
 #[test]

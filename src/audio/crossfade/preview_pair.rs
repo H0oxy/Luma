@@ -89,7 +89,7 @@ pub(crate) fn render_preview_with_cues(
         && let Some(cues) = cues
     {
         let levels = (None, None);
-        let max = (limit * RATE as f64) as usize;
+        let max = (budget.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize;
         let candidates = cues.candidates(&plan, tail, head, max, length, hints.incoming_seconds);
         let has_candidates = !candidates.is_empty();
         let base_harmony = has_candidates

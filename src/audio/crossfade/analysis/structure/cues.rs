@@ -29,6 +29,7 @@ pub(crate) struct CueIndex {
     treble: Vec<f32>,
     grids: Vec<Rhythm>,
     points: Vec<(usize, Kind, f32, usize)>,
+    energy_points: Vec<(usize, Kind, f32)>,
     protected: usize,
     first_lead: Option<usize>,
 }
@@ -47,7 +48,7 @@ impl CueIndex {
                     .map(|(at, kind, score)| (at, kind, score, idx)),
             );
             if let Some(at) = first_lead.filter(|&at| {
-                (300..=3200).contains(&at)
+                (300..=3400).contains(&at)
                     && grid.hits.first().is_some_and(|&h| h <= at)
                     && grid.hits.last().is_some_and(|&h| at <= h + 150)
             }) {
@@ -66,12 +67,32 @@ impl CueIndex {
                 add(grid);
             }
         }
+        // Find sustained spectral entrances independently of the global
+        // grid, then check a bounded local rhythm through each entrance.
+        // A quiet or irregular pickup may otherwise mask the later pulse.
+        let energy_points = energy_landmarks(&edge);
+        for &(at, kind, score) in &energy_points {
+            if let Some(grid) = local_rhythm(
+                &edge,
+                at.saturating_sub(400),
+                (at + 1000).min(edge.levels.len()),
+            ) && let Some(&hit) = grid
+                .hits
+                .iter()
+                .filter(|&&h| h.abs_diff(at) as f64 <= 0.24 * grid.beat)
+                .min_by_key(|&&h| h.abs_diff(at))
+            {
+                let idx = grids.len();
+                grids.push(grid);
+                points.push((hit, kind, score, idx));
+            }
+        }
         points.sort_by(|a, b| b.2.total_cmp(&a.2));
         let mut unique: Vec<(usize, Kind, f32, usize)> = vec![];
         for point in points {
             if unique
                 .iter()
-                .any(|p| p.1 == point.1 && p.0.abs_diff(point.0) <= 10)
+                .any(|p| p.1 == point.1 && p.0.abs_diff(point.0) <= 120)
             {
                 continue;
             }
@@ -80,10 +101,22 @@ impl CueIndex {
                 break;
             }
         }
-        if unique.is_empty() {
+        if unique.is_empty() && energy_points.is_empty() {
             return None;
         }
         let protected = lead::protected_prefix(&edge);
+        #[cfg(test)]
+        if std::env::var_os("LUMA_CUE_TRACE").is_some() {
+            println!(
+                "  indexed cues {:?}, protected {:?}, lead {:?}",
+                unique
+                    .iter()
+                    .map(|(at, k, _, g)| (*at as f64 / 100., k, grids[*g].bpm()))
+                    .collect::<Vec<_>>(),
+                (protected != usize::MAX).then_some(protected as f64 / 100.),
+                first_lead.map(|p| p as f64 / 100.)
+            );
+        }
         Some(Self {
             quiet: edge.quiet,
             levels: edge.levels,
@@ -91,6 +124,7 @@ impl CueIndex {
             treble: edge.treble,
             grids,
             points: unique,
+            energy_points,
             protected,
             first_lead,
         })
@@ -110,23 +144,52 @@ impl CueIndex {
         })
     }
 
-    // Only repeated material may be passed over. A later landmark does
-    // not by itself authorize dropping a unique opening or a lead.
-    fn repeat_prefix(&self, skip: usize, beat: f64) -> bool {
-        if skip > self.protected || skip < 150 {
+    // A landmark alone never authorizes skipping a musical opening:
+    // require repeating material or a strong sustained spectral change.
+    fn can_skip_prefix(&self, skip: usize, at: usize, beat: f64) -> bool {
+        if skip < 150 || self.first_lead.is_some_and(|lead| lead < skip) {
             return false;
         }
-        [4., 8., 16.].into_iter().any(|beats| {
-            let period = (beats * beat).round() as usize;
-            period >= 100
-                && skip >= period
-                && skip + period + 2 <= self.levels.len()
-                && [&self.levels, &self.bass, &self.treble]
-                    .into_iter()
-                    .filter(|s| entrance::similar(s, skip, period, 0.12, 0.64))
-                    .nth(1)
-                    .is_some()
-        })
+        let ambiguous = skip > self.protected;
+        // A possibly voiced centre is not an instrumental-repeat licence.
+        // On personal tracks only, allow a much stronger, sustained spectral
+        // change to reach the comparison; require extra level proof there.
+        let repeated = !ambiguous
+            && [4., 8., 16.].into_iter().any(|beats| {
+                let period = (beats * beat).round() as usize;
+                period >= 100
+                    && skip >= period
+                    && skip + period + 2 <= self.levels.len()
+                    && [&self.levels, &self.bass, &self.treble]
+                        .into_iter()
+                        .filter(|s| entrance::similar(s, skip, period, 0.12, 0.64))
+                        .nth(1)
+                        .is_some()
+            });
+        if repeated {
+            return true;
+        }
+        // A quiet instrumental pickup need not repeat before the drop.
+        // Permit it only if the whole discarded section is materially
+        // weaker than the sustained incoming body, not merely one loud hit.
+        let end = (at + 400).min(self.levels.len());
+        if end.saturating_sub(at) < 200 {
+            return false;
+        }
+        let body = rms(&self.levels[at..end]);
+        let prefix = rms(&self.levels[..skip]);
+        let low = rms(&self.bass[at..end]);
+        let band_ratio = if ambiguous { 3. } else { 1.5 };
+        body > 350.
+            && body > (if ambiguous { 1.45 } else { 1.4 }) * prefix.max(100.)
+            && (low > band_ratio * rms(&self.bass[..skip]).max(80.)
+                || rms(&self.treble[at..end]) > band_ratio * rms(&self.treble[..skip]).max(50.))
+            && self.levels[..skip]
+                .chunks(100)
+                .all(|part| rms(part) < 0.9 * body)
+            && self.levels[at..end]
+                .chunks(100)
+                .all(|part| rms(part) > 0.65 * body)
     }
 
     pub(in crate::audio::crossfade) fn candidates(
@@ -150,33 +213,46 @@ impl CueIndex {
             return vec![];
         };
         let n = old.levels.len();
+        if old.quiet != 0 {
+            return vec![];
+        }
         let Some(a) = old
             .rhythm()
             .filter(Rhythm::steady)
             .or_else(|| local_rhythm(&old, n.saturating_sub(1600), n))
         else {
-            return vec![];
+            return self.energy_candidates(base, &old, &new, max, duration, incoming);
         };
-        if old.quiet != 0 {
-            return vec![];
-        }
         let incoming_frames = (incoming * RATE as f64) as usize;
+        #[cfg(test)]
+        if std::env::var_os("LUMA_CUE_TRACE").is_some() {
+            println!(
+                "  cues: {:?}; protected {:?}; first lead {:?}; old pulse {}",
+                self.points
+                    .iter()
+                    .map(|(at, k, _, g)| (*at as f64 / 100., k, self.grids[*g].bpm()))
+                    .collect::<Vec<_>>(),
+                (self.protected != usize::MAX).then_some(self.protected as f64 / 100.),
+                self.first_lead.map(|p| p as f64 / 100.),
+                a.bpm()
+            );
+        }
         let mut ranked = vec![];
         for &(y, kind, strength, grid) in &self.points {
             let b = &self.grids[grid];
-            if !(300..=3200).contains(&y) || !can_retime(a.beat, b.beat) {
+            if !(300..=3400).contains(&y) || !can_retime(a.beat, b.beat) {
                 continue;
             }
             // Give the new section its pickup; start the decoder before
             // the musical landmark instead of cutting on the drop itself.
-            for beats in [4., 8., 16.] {
+            for beats in [4., 8., 16., 32.] {
                 let half = (beats * a.beat / 2.).round() as usize;
                 if half >= n || half < 75 {
                     continue;
                 }
                 let near = n - half;
                 for &x in &a.hits {
-                    if x.abs_diff(near) as f64 > a.beat * 0.26 || x >= n {
+                    if x.abs_diff(near) as f64 > a.beat * 0.50 || x >= n {
                         continue;
                     }
                     let source = 2 * (n - x) * HOP;
@@ -195,6 +271,17 @@ impl CueIndex {
                     {
                         continue;
                     }
+                    // Only a supported eight-bar phrase can exceed the
+                    // ordinary 12-second ceiling. The live cache has the
+                    // same existing 18-second upper bound.
+                    if source.max(frames) > crate::audio::crossfade::MAX_SECONDS as usize * RATE
+                        && (beats != 32.
+                            || kind == Kind::Lead
+                            || dj::phase(&a, x as f64, dj::bar_phase(&a)) != Some(0)
+                            || dj::phase(b, y as f64, dj::bar_phase(b)) != Some(0))
+                    {
+                        continue;
+                    }
                     let span = frames / HOP;
                     let before = if kind == Kind::Lead {
                         span.saturating_sub(65)
@@ -208,13 +295,13 @@ impl CueIndex {
                     // A real musical boundary may also be reached from the
                     // original entrance. Do not cut content just to get a cue.
                     let extra_cut = leading > base.leading + RATE / 10;
-                    if leading > 24 * RATE
+                    if leading > 30 * RATE
                         || leading > incoming_frames / 6
                         || skip + span + 100 > self.levels.len()
                         || leading + 3 * frames > incoming_frames
                         || (extra_cut
                             && (leading <= base.leading + RATE
-                                || !self.repeat_prefix(skip, b.beat)))
+                                || !self.can_skip_prefix(skip, y, b.beat)))
                         || (kind != Kind::Lead && self.first_lead.is_some_and(|at| at <= y))
                     {
                         continue;
@@ -311,13 +398,165 @@ impl CueIndex {
             plan.trailing += base.trailing;
             plan.info["outro"] = (plan.trailing as f64 / RATE as f64).into();
             plan.info["musical_entry"] = true.into();
+            if skip > self.protected && plan.leading > base.leading + RATE / 10 {
+                plan.info["cue_quiet_entry"] = true.into();
+            }
             plan.info["entry_section"] = kind.name().into();
             plan.info["cue_at"] = ((self.quiet + y * HOP) as f64 / RATE as f64).into();
             last_point = Some(y);
             selected.push(plan);
         }
-        selected
+        if selected.is_empty() {
+            self.energy_candidates(base, &old, &new, max, duration, incoming)
+        } else {
+            selected
+        }
     }
+
+    // A musical entrance can improve the spectral/level handoff even if
+    // the outgoing pulse is unclear. Never pretend that those clocks
+    // match: the short relay runs at the recordings' original speeds.
+    fn energy_candidates(
+        &self,
+        base: &Plan,
+        old: &Edge<'_>,
+        new: &Edge<'_>,
+        max: usize,
+        duration: usize,
+        incoming: f64,
+    ) -> Vec<Plan> {
+        let span = base
+            .frames
+            .min(13 * RATE / 2)
+            .min(max)
+            .min(duration.saturating_sub(base.trailing) / 3);
+        if span < 2 * RATE || span + RATE / 2 > old.pcm.len() {
+            return vec![];
+        }
+        let frames = span / HOP * HOP;
+        let incoming_frames = (incoming * RATE as f64) as usize;
+        let before = (frames / 2 / HOP).min(if frames >= 6 * RATE { 300 } else { 150 });
+        let mut result = vec![];
+        let mut points: Vec<_> = self
+            .points
+            .iter()
+            .map(|&(at, kind, strength, grid)| (at, kind, strength, Some(grid)))
+            .collect();
+        points.extend(
+            self.energy_points
+                .iter()
+                .map(|&(at, kind, score)| (at, kind, score, None)),
+        );
+        points.sort_by(|a, b| b.2.total_cmp(&a.2));
+        let mut previous = None;
+        for (at, kind, strength, grid) in points {
+            if previous.is_some_and(|p: usize| p.abs_diff(at) < 80) {
+                continue;
+            }
+            if kind == Kind::Lead || strength < 0.8 || self.first_lead.is_some_and(|p| p <= at) {
+                continue;
+            }
+            let Some(skip) = at.checked_sub(before) else {
+                continue;
+            };
+            let leading = self.quiet + skip * HOP;
+            if leading <= base.leading + RATE
+                || leading > 30 * RATE
+                || leading > incoming_frames / 6
+                || leading + 3 * frames > incoming_frames
+                || skip + frames / HOP + 100 > self.levels.len()
+                || !self.can_skip_prefix(skip, at, grid.map_or(0., |g| self.grids[g].beat))
+            {
+                continue;
+            }
+            let join = Join {
+                cut: 0,
+                skip,
+                frames,
+                source: frames,
+                blend: None,
+            };
+            let Some(mut plan) = Plan::compose(
+                old,
+                new,
+                (None, grid.map(|g| self.grids[g].clone())),
+                (frames, false),
+                Some(join),
+                None,
+                None,
+            ) else {
+                continue;
+            };
+            plan.trailing += base.trailing;
+            plan.info["outro"] = (plan.trailing as f64 / RATE as f64).into();
+            plan.info["musical_entry"] = true.into();
+            if skip > self.protected && plan.leading > base.leading + RATE / 10 {
+                plan.info["cue_quiet_entry"] = true.into();
+            }
+            plan.info["entry_section"] = kind.name().into();
+            plan.info["cue_at"] = ((self.quiet + at * HOP) as f64 / RATE as f64).into();
+            previous = Some(at);
+            result.push(plan);
+            if result.len() == 2 {
+                break;
+            }
+        }
+        result
+    }
+}
+
+fn energy_landmarks(e: &Edge<'_>) -> Vec<(usize, Kind, f32)> {
+    let n = e.levels.len();
+    let mut ranked = vec![];
+    for at in (300..n.saturating_sub(180).min(3400)).step_by(2) {
+        let level = rms(&e.levels[at..at + 45]) / rms(&e.levels[at - 45..at]).max(100.);
+        if level < 0.95 {
+            continue;
+        }
+        for (band, kind) in [(&e.bass, Kind::Drop), (&e.treble, Kind::Phrase)] {
+            let after = rms(&band[at..at + 45]);
+            let ratio = after / rms(&band[at - 45..at]).max(80.);
+            let attack = rms(&band[at..at + 12]) / rms(&band[at - 12..at]).max(80.);
+            if ratio > 1.8
+                && attack > 1.35
+                && after > 150.
+                && rms(&band[at + 45..at + 130]) > 0.7 * after
+                && (level > 1.1 || ratio > 2.8)
+            {
+                ranked.push((at, kind, 0.65 + 0.23 * ratio.min(4.) + 0.12 * level.min(2.)));
+            }
+        }
+    }
+    ranked.sort_by(|a, b| b.2.total_cmp(&a.2));
+    let mut result: Vec<(usize, Kind, f32)> = vec![];
+    for mut p in ranked {
+        if result.iter().any(|q| q.0.abs_diff(p.0) < 100) {
+            continue;
+        }
+        // The broad energy envelope can lead a strong attack by half
+        // a beat. Refine only the shortlist, at 10 ms resolution.
+        let band = if p.1 == Kind::Drop {
+            &e.bass
+        } else {
+            &e.treble
+        };
+        let latest = (p.0 + 50).min(n.saturating_sub(130)).min(3400);
+        let rise = |at: usize| rms(&band[at..at + 12]) / rms(&band[at - 12..at]).max(80.);
+        if let Some(at) = (p.0.saturating_sub(15).max(12)..=latest)
+            .filter(|&at| rms(&band[at + 45..at + 130]) > 0.65 * rms(&band[at..at + 45]))
+            .max_by(|&a, &b| rise(a).total_cmp(&rise(b)))
+        {
+            p.0 = at;
+        }
+        if result.iter().any(|q| q.0.abs_diff(p.0) < 100) {
+            continue;
+        }
+        result.push(p);
+        if result.len() == 4 {
+            break;
+        }
+    }
+    result
 }
 
 fn local_rhythm(e: &Edge<'_>, start: usize, end: usize) -> Option<Rhythm> {
@@ -342,7 +581,7 @@ fn landmarks(e: &Edge<'_>, grid: &Rhythm) -> Vec<(usize, Kind, f32)> {
     let bar = dj::bar_phase(grid);
     let mut result = vec![];
     for &at in &grid.hits {
-        if !(300..=3200).contains(&at) || at < span || at + 2 * span >= n {
+        if !(300..=3400).contains(&at) || at < span || at + 2 * span >= n {
             continue;
         }
         let before = rms(&e.bass[at - span..at]);
@@ -358,10 +597,32 @@ fn landmarks(e: &Edge<'_>, grid: &Rhythm) -> Vec<(usize, Kind, f32)> {
             && rms(&e.bass[at + span..at + 2 * span]) > 0.75 * after
         {
             result.push((at, Kind::Drop, low.min(3.) * 0.35 + level.min(2.) * 0.3));
-        } else if dj::phase(grid, at as f64, bar) == Some(0) {
-            let upper = rms(&e.treble[at..at + span]) / rms(&e.treble[at - span..at]).max(50.);
-            if (upper > 1.3 || level > 1.3 || low > 1.3) && attack > 1.15 {
-                result.push((at, Kind::Phrase, 0.65 + 0.15 * upper.min(2.)));
+        } else {
+            let upper_after = rms(&e.treble[at..at + span]);
+            let upper = upper_after / rms(&e.treble[at - span..at]).max(50.);
+            let upper_attack = rms(&e.treble[at..at + 10]) / rms(&e.treble[at - 10..at]).max(50.);
+            if upper > 1.8
+                && level > 1.12
+                && upper_attack > 1.35
+                && rms(&e.treble[at + span..at + 2 * span]) > 0.75 * upper_after
+            {
+                result.push((at, Kind::Phrase, 0.8 + 0.2 * upper.min(3.)));
+                continue;
+            }
+            if dj::phase(grid, at as f64, bar) != Some(0) {
+                continue;
+            }
+            if attack > 1.15 {
+                let changed = upper > 1.3 || level > 1.3 || low > 1.3;
+                // A verified strong bar is also a possible musical pickup
+                // without a volume rise. A later cut still needs the repeat
+                // and lead-protection checks plus better rendered audio.
+                let score = if changed {
+                    0.65 + 0.15 * upper.min(2.)
+                } else {
+                    0.45
+                };
+                result.push((at, Kind::Phrase, score));
             }
         }
     }
@@ -387,6 +648,36 @@ mod tests {
                     .repeat(HOP)
             })
             .collect()
+    }
+
+    #[test]
+    fn ambiguous_quiet_pickup_needs_strong_change_and_no_confirmed_lead() {
+        let grid = Rhythm {
+            beat: 50.,
+            hits: (0..80).map(|i| i * 50).collect(),
+            accents: vec![1.; 80],
+        };
+        let mut levels = vec![900.; 4000];
+        let mut bass = vec![180.; 4000];
+        levels[2800..].fill(2000.);
+        bass[2800..].fill(1500.);
+        let mut index = CueIndex {
+            quiet: 0,
+            treble: levels.clone(),
+            levels,
+            bass,
+            grids: vec![grid],
+            points: vec![],
+            energy_points: vec![],
+            protected: 0,
+            first_lead: None,
+        };
+        assert!(index.can_skip_prefix(2650, 2800, 50.));
+        index.first_lead = Some(350);
+        assert!(!index.can_skip_prefix(2650, 2800, 50.));
+        index.first_lead = None;
+        index.levels[200..300].fill(1900.);
+        assert!(!index.can_skip_prefix(2650, 2800, 50.));
     }
 
     #[test]
@@ -496,6 +787,29 @@ mod tests {
         let later = local_rhythm(&edge, 1800, 3500).unwrap();
         assert!((later.beat - 70.).abs() < 1.);
         assert!(later.hits.iter().all(|&h| (1800..3500).contains(&h)));
+    }
+
+    #[test]
+    fn energy_boundary_does_not_require_a_globally_detectable_beat() {
+        let levels: Vec<_> = (0..4000)
+            .map(|i| if i < 1300 { 500. } else { 1500. })
+            .collect();
+        let bass: Vec<_> = (0..4000)
+            .map(|i| if i < 1300 { 100. } else { 1200. })
+            .collect();
+        let e = Edge {
+            pcm: &[],
+            quiet: 0,
+            levels,
+            bass,
+            treble: vec![200.; 4000],
+        };
+        let found = energy_landmarks(&e);
+        assert!(
+            found
+                .iter()
+                .any(|(at, k, _)| at.abs_diff(1300) < 15 && *k == Kind::Drop)
+        );
     }
 
     #[test]

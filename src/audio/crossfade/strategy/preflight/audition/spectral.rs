@@ -11,8 +11,10 @@ use crate::audio::crossfade::{
 #[derive(Clone, Copy)]
 enum Shape {
     Filter(Filter),
+    Balanced,
     Bands,
     BassOnly,
+    CueBass,
 }
 
 fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
@@ -39,15 +41,20 @@ fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
             Shape::Filter(Filter::HighOut | Filter::LowOut) => smooth(t / hit),
             _ => smooth(t / edge),
         };
-        let room = if matches!(mode, Shape::Filter(_)) {
+        let room = if matches!(mode, Shape::Filter(_) | Shape::Balanced) {
             (1. + 0.6 * (old * new).powi(2)).sqrt().recip()
         } else {
             1.
         };
-        let (a, b) = if matches!(mode, Shape::BassOnly) {
-            (row[0], row[1])
-        } else {
-            (start * old * room, end * new * room)
+        let (a, b) = match mode {
+            Shape::BassOnly | Shape::CueBass => (row[0], row[1]),
+            // Let the filters carry the extra musical overlap without
+            // forcing both faders to full gain on dense recordings.
+            Shape::Balanced => (
+                0.65 * row[0] + 0.35 * start * old * room,
+                0.65 * row[1] + 0.35 * end * new * room,
+            ),
+            _ => (start * old * room, end * new * room),
         };
 
         let transfer = smooth(0.5 + (t - pivot) / width);
@@ -58,7 +65,7 @@ fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
     plan.info["bass_focus"] = true.into();
     plan.info["pivot"] = pivot.into();
     plan.info["bass_width"] = width.into();
-    if matches!(mode, Shape::BassOnly) {
+    if matches!(mode, Shape::BassOnly | Shape::CueBass) {
         // Keep the existing main and upper-band controls; sharpen only
         // low-band authority and compare the resulting stereo waveform.
         plan.info["spectral_mix"] = "bass".into();
@@ -79,8 +86,16 @@ fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
         plan.info.as_object_mut().unwrap().remove(key);
     }
     match mode {
-        Shape::Filter(filter) => {
-            plan.sweep = Some(Sweep::new(filter, hit, n + 1));
+        Shape::Filter(_) | Shape::Balanced => {
+            let filter = match mode {
+                Shape::Filter(f) => f,
+                _ => Filter::HighBoth,
+            };
+            plan.sweep = Some(if matches!(mode, Shape::Balanced) {
+                Sweep::with_strength(filter, hit, n + 1, 0.55)
+            } else {
+                Sweep::new(filter, hit, n + 1)
+            });
             plan.info["filter_mode"] = filter.name().into();
             plan.info["eq_mode"] = "middle".into();
             plan.info["spectral_mix"] = "filter".into();
@@ -90,7 +105,7 @@ fn shape(plan: &mut Plan, hit: f32, period: f32, rhythmic: bool, mode: Shape) {
             plan.info["eq_mode"] = "three_band".into();
             plan.info["spectral_mix"] = "bands".into();
         }
-        Shape::BassOnly => unreachable!(),
+        Shape::BassOnly | Shape::CueBass => unreachable!(),
     }
     plan.info["volume_mode"] = "spectral".into();
 }
@@ -180,6 +195,14 @@ pub(in crate::audio::crossfade) fn spectral_mix(
     {
         return;
     }
+    let cue = plan.info["cue_at"]
+        .as_f64()
+        .map(|at| ((at - plan.offset()) / (plan.frames as f64 / RATE as f64)) as f32)
+        .filter(|&t| (0.25..=0.75).contains(&t));
+    // Keep the measured incoming landmark separate from both clocks'
+    // synchronization. A low-band relay may follow that attack without
+    // declaring the two tracks beat-matched.
+    let measure_at = cue.unwrap_or(hit);
     let base = Trial::measure(plan, tail, head, levels);
     let score = |t: &Trial| {
         let (jump, reverse) = foreground(&t.stems);
@@ -189,12 +212,12 @@ pub(in crate::audio::crossfade) fn spectral_mix(
             + 4. * t.collision
             + 0.90 * masking(&t.stems)
             + 0.80 * bass_overlap(&t.stems)
-            + 0.15 * bass_dip(&t.stems, hit)
+            + 0.15 * bass_dip(&t.stems, measure_at)
     };
     let base_foreground = foreground(&base.stems).0;
     let base_mask = masking(&base.stems);
     let base_bass = bass_overlap(&base.stems);
-    let base_dip = bass_dip(&base.stems, hit);
+    let base_dip = bass_dip(&base.stems, measure_at);
     let valid = |check: &Trial| {
         check.cost <= base.cost + 0.40
             && check
@@ -216,7 +239,7 @@ pub(in crate::audio::crossfade) fn spectral_mix(
             && check.collision <= base.collision + 0.018
             && masking(&check.stems) <= base_mask + 0.10
             && bass_overlap(&check.stems) <= base_bass + 0.05
-            && bass_dip(&check.stems, hit) <= base_dip + 0.6
+            && bass_dip(&check.stems, measure_at) <= base_dip + 0.6
             && check.stems.peak <= base.stems.peak.max(31000.)
     };
     let mut best = score(&base);
@@ -232,17 +255,38 @@ pub(in crate::audio::crossfade) fn spectral_mix(
         Some("high_in_low_out") => Filter::HighInLowOut,
         _ => Filter::LowBoth,
     };
-    for mode in [Shape::Filter(filter), Shape::Bands, Shape::BassOnly] {
+    for mode in [
+        Shape::Balanced,
+        Shape::Filter(filter),
+        Shape::Bands,
+        Shape::BassOnly,
+        Shape::CueBass,
+    ] {
         // If a full spectral attempt was rejected, try its cleaner bass
         // split with the existing gain and filter arrangement untouched.
         if matches!(mode, Shape::BassOnly) && (picked.is_some() || base_bass < 0.08) {
             continue;
         }
-        if !rhythmic && matches!(mode, Shape::Filter(_)) {
+        if !rhythmic
+            && (matches!(mode, Shape::Filter(_))
+                || matches!(mode, Shape::Balanced) && cue.is_none())
+        {
             continue;
         }
+        let (position, anchored) = if matches!(mode, Shape::Balanced) && !rhythmic {
+            // A measured musical entrance can support a modest high-pass
+            // relay even without a verified two-source rhythm lock.
+            (cue.unwrap(), true)
+        } else if matches!(mode, Shape::CueBass) {
+            let Some(t) = cue.filter(|&t| (hit - t).abs() > 0.07) else {
+                continue;
+            };
+            (t, true)
+        } else {
+            (hit, rhythmic)
+        };
         let mut candidate = plan.clone();
-        shape(&mut candidate, hit, period, rhythmic, mode);
+        shape(&mut candidate, position, period, anchored, mode);
         let mut check = Trial::measure(&candidate, tail, head, levels);
         let mut value = score(&check);
         // Try one shared correction, and only if there is already a useful
@@ -283,8 +327,13 @@ pub(in crate::audio::crossfade) fn spectral_mix(
         #[cfg(test)]
         if std::env::var_os("LUMA_SPECTRAL_TRACE").is_some() {
             println!(
-                "  {} score {:.2}->{:.2}, cost {:.2}->{:.2}, steps {:?}->{:?}, jump {:.2}->{:.2}, foreground {:.2}->{:.2}, collision {:.3}->{:.3}, mid {:.2}->{:.2}, bass {:.2}->{:.2}, dip {:.2}->{:.2}, peak {:.0}->{:.0}",
+                "  {}{} score {:.2}->{:.2}, cost {:.2}->{:.2}, steps {:?}->{:?}, jump {:.2}->{:.2}, foreground {:.2}->{:.2}, collision {:.3}->{:.3}, mid {:.2}->{:.2}, bass {:.2}->{:.2}, dip {:.2}->{:.2}, peak {:.0}->{:.0}",
                 candidate.info["spectral_mix"],
+                if matches!(mode, Shape::Balanced) {
+                    " (balanced)"
+                } else {
+                    ""
+                },
                 score(&base),
                 value,
                 base.cost,
@@ -301,8 +350,8 @@ pub(in crate::audio::crossfade) fn spectral_mix(
                 masking(&check.stems),
                 bass_overlap(&base.stems),
                 bass_overlap(&check.stems),
-                bass_dip(&base.stems, hit),
-                bass_dip(&check.stems, hit),
+                bass_dip(&base.stems, measure_at),
+                bass_dip(&check.stems, measure_at),
                 base.stems.peak,
                 check.stems.peak
             );
@@ -310,10 +359,10 @@ pub(in crate::audio::crossfade) fn spectral_mix(
         // Judge the combined EQ/volume/filters in stereo, not merely
         // their intended shapes. A quiet intro is not a reason to boost it.
         let bass_improved = bass_overlap(&check.stems) + 0.05 < base_bass
-            || bass_dip(&check.stems, hit) + 0.5 < base_dip;
+            || bass_dip(&check.stems, measure_at) + 0.5 < base_dip;
         if value + 0.10 < best
             && valid(&check)
-            && (!matches!(mode, Shape::BassOnly) || bass_improved)
+            && (!matches!(mode, Shape::BassOnly | Shape::CueBass) || bass_improved)
         {
             best = value;
             picked = Some(candidate);

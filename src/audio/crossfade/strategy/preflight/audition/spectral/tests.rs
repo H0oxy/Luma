@@ -107,6 +107,51 @@ fn spectrum_shapes_hold_faders_and_pass_the_bass_on_the_attack() {
 }
 
 #[test]
+fn balanced_filter_preserves_endpoints_and_limits_fader_overlap() {
+    let mut moderate = matched();
+    let mut full = moderate.clone();
+    let original = moderate.curve.clone();
+    shape(&mut moderate, 0.5, 0.0625, true, Shape::Balanced);
+    shape(
+        &mut full,
+        0.5,
+        0.0625,
+        true,
+        Shape::Filter(Filter::HighBoth),
+    );
+    assert_eq!(moderate.curve.first(), original.first());
+    assert_eq!(moderate.curve.last(), original.last());
+    let at = original.len() / 2;
+    for side in 0..2 {
+        let (a, b) = (original[at][side], full.curve[at][side]);
+        assert!((moderate.curve[at][side] - (0.65 * a + 0.35 * b)).abs() < 1e-5);
+    }
+    assert_eq!(moderate.info["filter_mode"], "high_both");
+    assert_eq!(moderate.info["bass_focus"], true);
+    moderate.record_envelope();
+    assert!(
+        moderate.info["envelope"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row[4].as_f64().unwrap() <= 0.551 && row[5].as_f64().unwrap() <= 0.551)
+    );
+}
+
+#[test]
+fn cue_bass_can_follow_an_incoming_attack_without_claiming_beat_match() {
+    let mut p = matched();
+    p.info["matched"] = false.into();
+    p.center_beat = None;
+    let original = p.curve.clone();
+    shape(&mut p, 0.6, 0.10, true, Shape::CueBass);
+    assert_eq!(p.info["matched"], false);
+    assert!(p.curve.iter().zip(original).all(|(a, b)| a[..2] == b[..2]));
+    let finish = p.info["pivot"].as_f64().unwrap() + 0.5 * p.info["bass_width"].as_f64().unwrap();
+    assert!((finish - 0.6).abs() < 1e-5);
+}
+
+#[test]
 fn late_spectral_plan_drops_filters_and_extended_graph() {
     let a = source(550., 0);
     let b = source(670., 1);

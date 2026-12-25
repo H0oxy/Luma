@@ -90,20 +90,27 @@ fn voiced(edge: &Edge<'_>, at: usize) -> bool {
     support[0] >= 3 && support[1] >= 3 && changing >= 4
 }
 
-// A possible lead already audible in the discarded prefix is reason to
-// retain it, even when the more specific entrance detector cannot label it.
+// Centred drums and steady instruments alone do not prove a vocal.
+// Protect a sustained prominent centre when its one-second PCM also
+// supports the existing voice-like periodicity test. Unknown or occluded
+// vocal material is not a stem classification.
 pub(super) fn protected_prefix(edge: &Edge<'_>) -> usize {
-    bands(edge, edge.levels.len())
-        .chunks(50)
+    let band = bands(edge, edge.levels.len());
+    band.chunks(50)
         .enumerate()
         .find(|(i, part)| {
-            part.len() >= 30
+            let start = *i * 50;
+            // A 30-second cut ceiling makes later blocks irrelevant.
+            start <= 3000
+                && part.len() >= 30
                 && part
                     .iter()
                     .enumerate()
-                    .filter(|(j, b)| b.prominent(edge.levels[*i * 50 + *j]))
+                    .filter(|(j, b)| b.prominent(edge.levels[start + *j]))
                     .count()
                     >= 25
+                && edge.pcm.len() >= (start + 100) * HOP
+                && voiced(edge, start)
         })
         .map_or(usize::MAX, |(i, _)| i * 50)
 }

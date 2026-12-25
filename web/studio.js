@@ -304,7 +304,8 @@ const Studio = (() => {
         h("b",{class:"mix-report-duration",text:time(report.seconds)})),
       cue!==null?row(L("\u0412\u0445\u043e\u0434 \u0432 \u0442\u0440\u0435\u043a","Musical entry"),[
         L("\u0421\u0442\u0430\u0440\u0442 ","Start ")+timestamp(report.intro),
-        cueKind+" · "+timestamp(report.cue_at)],"highlights"):null,
+        cueKind+" · "+timestamp(report.cue_at),
+        report.cue_quiet_entry===true?L("\u0412\u0445\u043e\u0434 \u0432 \u043d\u0430\u0441\u044b\u0449\u0435\u043d\u043d\u0443\u044e \u0447\u0430\u0441\u0442\u044c","Fuller musical section"):""],"highlights"):null,
       row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
       row(L("Особенности","Highlights"),[
         report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",

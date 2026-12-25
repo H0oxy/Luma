@@ -51,10 +51,30 @@ fn render_local_pair() {
         .min(lookahead)
         .max(hints.reference.map_or(0., |r| r.head()))
         .max((hints.intro + window).min(hints.incoming_seconds - 1.25));
-    let head = &second[..head_bytes(head_seconds).min(second.len())];
+    let deep = std::env::var_os("LUMA_PAIR_DEEP").is_some();
+    let head = if deep {
+        &second[..]
+    } else {
+        &second[..head_bytes(head_seconds).min(second.len())]
+    };
     let max = (lookahead.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize;
-    let mut plan = Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
-        .expect("no automatic transition");
+    let mut plan = if deep {
+        // Rehearse the same background plan the local queue uses, including
+        // musical landmarks. The full prefix is only read in this test.
+        hints.deep_entry = true;
+        let index = CueIndex::new(head);
+        render_preview_with_cues(
+            &first,
+            head,
+            track_frames as f64 / RATE as f64,
+            hints,
+            [None, None],
+            index.as_ref(),
+        )
+    } else {
+        Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
+    }
+    .expect("no automatic transition");
     let join = length - plan.target();
     let mut old = Buffers {
         pcm: first[join * FRAME..].to_vec().into(),
@@ -98,7 +118,7 @@ fn render_local_pair() {
         .unwrap();
     pcm.write_all(&second[rest..]).unwrap();
     serde_json::to_writer_pretty(&mut report, &plan.info).unwrap();
-    for k in ["incoming", "outgoing", "envelope"] {
+    for k in ["incoming", "outgoing", "envelope", "waveform"] {
         plan.info.as_object_mut().unwrap().remove(k);
     }
     println!("{}", plan.info);

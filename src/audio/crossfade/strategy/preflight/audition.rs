@@ -52,6 +52,7 @@ impl Stems {
 pub(super) struct Trial {
     stems: Stems,
     cost: f32,
+    continuity: f32,
     steps: [f32; 2],
     jump: f32,
     collision: f32,
@@ -94,6 +95,7 @@ impl Trial {
         Self {
             stems,
             cost,
+            continuity: mix.continuity(),
             steps,
             jump,
             collision,

@@ -224,7 +224,12 @@ impl Sweep {
     }
 
     pub(super) fn new(mode: Filter, center: f32, count: usize) -> Self {
+        Self::with_strength(mode, center, count, 1.)
+    }
+
+    pub(super) fn with_strength(mode: Filter, center: f32, count: usize, strength: f32) -> Self {
         use Filter::*;
+        let strength = strength.clamp(0., 1.);
         let highpass = [
             matches!(
                 mode,
@@ -235,6 +240,7 @@ impl Sweep {
         let points = (0..count)
             .map(|i| {
                 let (out, input) = mode.amounts(i as f32 / (count - 1) as f32, center);
+                let (out, input) = (out * strength, input * strength);
                 let wet = input + out;
                 let hz = if mode == AirOut {
                     // Use the recording's own cymbals and room sound.

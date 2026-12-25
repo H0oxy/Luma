@@ -423,6 +423,43 @@ pub(super) fn verified_sync(plan: &mut Plan, old: &Edge<'_>, incoming: &Rhythm) 
     (median <= 2).then_some(median as f32 * 10.)
 }
 
+// A fade, change of instruments or a quiet pickup can hide a pulse
+// across the full window. Retry only near the real boundary. Keep measured
+// hits in source coordinates; the later stereo trial still verifies sync.
+fn boundary_grid(edge: &Edge<'_>, head: bool) -> Option<Rhythm> {
+    edge.rhythm().filter(Rhythm::steady).or_else(|| {
+        for hops in [1200, 800, 1600] {
+            let n = edge.levels.len();
+            if n < hops {
+                continue;
+            }
+            let start = if head { 0 } else { n - hops };
+            let end = start + hops;
+            let Some(mut grid) = super::edge_rhythm(
+                &edge.levels[start..end],
+                &edge.bass[start..end],
+                &edge.treble[start..end],
+            )
+            .filter(Rhythm::steady) else {
+                continue;
+            };
+            let distance = if head {
+                grid.hits[0]
+            } else {
+                hops - grid.hits.last().copied()?
+            };
+            if distance as f64 > 2.5 * grid.beat {
+                continue;
+            }
+            for hit in &mut grid.hits {
+                *hit += start;
+            }
+            return Some(grid);
+        }
+        None
+    })
+}
+
 pub(in crate::audio::crossfade) fn choose(
     base: &Plan,
     tail: &[u8],
@@ -459,8 +496,16 @@ pub(in crate::audio::crossfade) fn choose(
     {
         return None;
     }
-    let a = old.rhythm().filter(Rhythm::steady);
-    let b = new.rhythm().filter(Rhythm::steady);
+    let a = boundary_grid(&old, false);
+    let b = boundary_grid(&new, true);
+    #[cfg(test)]
+    if std::env::var_os("LUMA_SPECTRAL_TRACE").is_some() {
+        println!(
+            "  boundary grids: {:?} -> {:?}",
+            a.as_ref().map(Rhythm::bpm),
+            b.as_ref().map(Rhythm::bpm)
+        );
+    }
     let pair = a.as_ref().zip(b.as_ref()).map(|(a, b)| Pair {
         a,
         b,
@@ -713,6 +758,33 @@ pub(in crate::audio::crossfade) fn choose(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn boundary_grid_recovers_a_local_pulse_in_a_changing_tail() {
+        let levels: Vec<_> = (0..2800)
+            .map(|i| {
+                if i < 1600 {
+                    // A changing earlier passage does not define the handoff.
+                    let at = i % (50 + i / 160);
+                    if at < 4 { 2500. } else { 350. }
+                } else if (i - 1600) % 41 < 5 {
+                    3500.
+                } else {
+                    500.
+                }
+            })
+            .collect();
+        let edge = Edge {
+            pcm: &[],
+            quiet: 0,
+            levels: levels.clone(),
+            bass: levels.clone(),
+            treble: levels,
+        };
+        let grid = boundary_grid(&edge, false).unwrap();
+        assert!((grid.beat - 41.).abs() < 1.);
+        assert!(grid.hits.iter().any(|&h| h > 2700));
+    }
+
     fn grid(period: f64, first: usize, n: usize, metered: bool) -> Rhythm {
         Rhythm {
             beat: period,

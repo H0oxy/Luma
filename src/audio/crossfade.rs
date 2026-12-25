@@ -734,6 +734,7 @@ impl Plan {
                 "rhythmic_exit",
                 "musical_entry",
                 "cue_at",
+                "cue_quiet_entry",
                 "entry_section",
                 "section_db",
                 "dj_strategy",
