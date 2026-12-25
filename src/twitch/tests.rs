@@ -374,7 +374,7 @@ async fn points_ineligible_waits_for_explicit_retry_and_preserves_login() -> Res
 
 #[test]
 fn reward_options() -> Result<()> {
-    let body = reward_body(&json!({"title":"а".repeat(60), "cost":0, "cooldown":30, "prompt":""}))?;
+    let body = reward_body(&json!({"title":"а".repeat(60), "cooldown":30, "prompt":""}))?;
     assert_eq!(body["title"], "а".repeat(45));
     assert_eq!(body["cost"], 1);
     assert_eq!(body["global_cooldown_seconds"], 30);
@@ -385,6 +385,96 @@ fn reward_options() -> Result<()> {
     );
     assert_ne!(body["prompt"], "");
     assert!(reward_body(&json!({"title":"  "})).is_err());
+    for cost in [json!(500.5), json!(0), json!(-1), json!("100"), Value::Null] {
+        assert!(reward_body(&json!({"title":"Song","cost":cost})).is_err());
+    }
+    for cd in [
+        json!(1.5),
+        json!(-1),
+        json!(604801),
+        json!("10"),
+        Value::Null,
+    ] {
+        assert!(reward_body(&json!({"title":"Song","cooldown":cd})).is_err());
+    }
+    assert_eq!(
+        reward_body(&json!({"title":"Song","cooldown":604800}))?["global_cooldown_seconds"],
+        604800
+    );
+    Ok(())
+}
+
+#[tokio::test]
+async fn queued_dock_commands_recheck_the_session_after_an_account_change() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (tw, api) = mock_twitch(dir.path(), Router::new()).await?;
+    let previous = tw.state();
+    let logout = json!({"cmd":"tw_logout","instance":previous["instance"],"session_id":previous["session_id"]});
+    let guard = tw.commands.lock().await;
+    let waiting = tw.panel_command(&logout);
+    tokio::pin!(waiting);
+    tokio::select! {
+        biased;
+        _ = &mut waiting => panic!("logout bypassed an in-flight command"),
+        _ = tokio::task::yield_now() => {}
+    }
+    tw.state.lock().reset();
+    tw.state.lock().api = Some(api.clone());
+    drop(guard);
+    assert!(waiting.await.is_err());
+    let mut create = logout.clone();
+    create["cmd"] = json!("tw_create");
+    create["title"] = json!("Song");
+    assert_eq!(
+        tw.panel_command(&create).await.unwrap_err().to_string(),
+        crate::i18n::text("Обновите вкладку Twitch", "Refresh the Twitch tab")
+    );
+    assert!(Arc::ptr_eq(tw.state.lock().api.as_ref().unwrap(), &api));
+    Ok(())
+}
+
+#[tokio::test]
+async fn purchase_before_create_response_is_recovered_once_without_reconnecting() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let (begin, wait) = (started.clone(), release.clone());
+    let event = json!({"id":"first","reward":{"id":"new"},"user_input":"Song"});
+    let purchase = event.clone();
+    let routes = Router::new()
+        .route(
+            REWARDS,
+            post(move || async move {
+                begin.notify_one();
+                wait.notified().await;
+                Json(json!({"data":[{"id":"new"}]}))
+            }),
+        )
+        .route(
+            REDEMPTIONS,
+            get(move |Query(q): Query<HashMap<String, String>>| async move {
+                assert_eq!(q["reward_id"], "new");
+                Json(json!({"data":[purchase]}))
+            }),
+        );
+    let (tw, api) = mock_twitch(dir.path(), routes).await?;
+    tw.state.lock().rewards.clear();
+    let create = json!({"cmd":"tw_create","title":"Song"});
+    let request = tw.command(&create);
+    tokio::pin!(request);
+    tokio::select! {
+        _ = &mut request => panic!("reward creation did not wait for Helix"),
+        result = timeout(Duration::from_secs(3), started.notified()) => result?,
+    }
+    assert!(tw.redeem(&event).is_none());
+    release.notify_one();
+    request.await?;
+    timeout(Duration::from_secs(1), tw.rescan.notified()).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    eventsub::Inbox::new(&tx).merge(&tw, tw.scan(&api).await.0);
+    assert_eq!(rx.try_recv()?.0, "first");
+    assert!(tw.redeem(&event).is_none());
+    assert!(rx.try_recv().is_err());
     Ok(())
 }
 

@@ -1020,6 +1020,25 @@ test("late imports respect navigation and a new playlist selects its explicit ID
   assert.equal(run("viewPl"),"new");
 });
 
+test("rapid back and next share the last acknowledged destination across both players",async()=>{
+  const state={instance:3,rev:0,queue:[],notices:[],now:{eid:9,title:"D",duration:100,elapsed:0}};
+  const reply={ok:true,navigation_eid:10};
+  const {get,posts,run,tick}=await page("panel",{"/api/state":state,"/api/cmd":reply});
+  const first=get("b-back").onclick(), second=get("mini-back").onclick();
+  assert.equal(posts.length,1);
+  await Promise.all([first,second]);
+  assert.deepEqual(posts,[{cmd:"back",instance:3,eid:9},{cmd:"back",instance:3,eid:9,after_eid:10}]);
+  await get("mini-next").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"skip",instance:3,eid:9,after_eid:10});
+  state.instance=4;
+  await tick();
+  await get("b-back").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"back",instance:4,eid:9});
+  const row=run('newTrackRow({kind:"replay",title:"D",eid:10,user:"Viewer"},null,4)');
+  assert.equal(row.children[2].lastChild.textContent,"Повтор");
+  assert.doesNotMatch(row.lastChild.firstChild.title,/возврат/);
+});
+
 test("seek gestures never retarget the next song and ban uses the displayed identity", async () => {
   const state = {instance: 3, rev:0, notices:[], queue:[], now:{eid:7, title:"A", duration:100, elapsed:0}};
   const {get,posts,tick} = await page("panel",{"/api/state":state,"/api/cmd":{ok:true}});
@@ -1073,7 +1092,8 @@ test("the bottom player shares the timeline and monitor with Now and follows the
   await get("mini-like").onclick();
   await get("mini-play").onclick();
   await get("mini-next").onclick();
-  assert.deepEqual(posts.slice(-4),["open_track","like","pause","skip"].map(cmd=>({cmd,instance:7,eid:42})));
+  assert.deepEqual(posts.slice(-4),["open_track","like","pause","skip"].map(cmd=>
+    ({cmd,instance:7,eid:42,...(cmd==="like"?{library_rev:0}:{})})));
   bar.onpointerdown({button:0,clientX:81});
   run("go('now');frame()");
   bar.onpointerup();
@@ -1285,6 +1305,38 @@ test("stream history exports the selected OBS session without sending track URLs
   assert.equal(op.session,"one");
   assert.equal(op.instance,42);
   assert.ok(!op.tracks);
+});
+
+test("incomplete interaction settings keep valid commands and discard invalid hidden limits",async()=>{
+  const command={name:"!next",on:true,access:"followers",follow_days:5,action:"skip",cooldown:5,reply:"",vote_percent:25,vote_min:3};
+  const {run,get,posts}=await page("panel",{"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/twitch":{login:"demo",chat_access:true,role_scopes:[]},
+    "/api/cmd":{ok:true,instance:22,lists:[],config:{enabled:true,commands:[null,command]}}});
+  run('openSheet("social")');
+  await new Promise(resolve=>setImmediate(resolve));
+  const host=get("extra-tools"),rules=host.children[6];
+  assert.equal(rules.children.length,1);
+  const opts=rules.firstChild.children[4];
+  const select=(el,value)=>{el.value=value;el.onchange();};
+  const clear=el=>{el.value="";el.oninput();};
+  clear(opts.firstChild.lastChild.lastChild);
+  select(opts.firstChild.firstChild.lastChild,"mods");
+  clear(opts.children[3].lastChild);
+  select(opts.children[1].lastChild,"direct");
+  await host.lastChild.lastChild.onclick();
+  const {roulette,commands}=posts.at(-1).config;
+  assert.equal(roulette.points,false);
+  assert.equal(commands[0].name,"!next");
+  assert.equal(commands[0].access,"mods");
+  assert.equal(commands[0].vote_percent,0);
+  assert.ok(!("follow_days" in commands[0]) && !("vote_min" in commands[0]));
+  select(opts.children[1].lastChild,"vote");
+  clear(opts.children[2].lastChild);
+  select(rules.firstChild.children[3].lastChild,"track");
+  await host.lastChild.lastChild.onclick();
+  const updated=posts.at(-1).config.commands[0];
+  assert.equal(updated.action,"track");
+  assert.ok(!("vote_percent" in updated) && !("vote_min" in updated));
 });
 
 test("chat vote threshold, follower ages and point access save independently",async()=>{
@@ -1568,9 +1620,12 @@ test("smart mode has one switch and never fabricates a graph before the first mi
   smart.checked=true;smart.onchange();
   assert.equal(graph().length,0);
   assert.match(host.lastChild.textContent,/После первого сведения/);
-  assert.match(host.children[2].lastChild.textContent,/сама выбирает/);
-  assert.equal(host.children[2].children.length,2);
-  assert.equal(host.children[2].lastChild.children.length,0);
+  const [toggleRow,description,upcoming]=host.children[2].children;
+  assert.equal(toggleRow.firstChild.checked,true);
+  assert.match(description.textContent,/Luma выбирает длительность/);
+  assert.equal(description.children.length,0);
+  assert.equal(upcoming.textContent,"Показать текущую схему");
+  assert.equal(typeof upcoming.onclick,"function");
   const toggle=host.children[2].firstChild.firstChild;
   toggle.checked=false;toggle.onchange();
   assert.equal(get("fade-badge").textContent,"5 с");
@@ -1770,7 +1825,7 @@ test("The on-air overlap stays visible on B only for its actual playback occurre
   const now={...tracks[1],playlist_id:"p",kind:"playlist",eid:2,elapsed:6};
   const report={eid_in:2,rev:3,playlist_out:"p",url_out:"a",title_out:"Updated title",seconds:5,intro:5.5,
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
-  const data={"/api/state":{instance:4,rev:1,now,transition_rev:3,queue:[],notices:[]},
+  const data={"/api/state":{instance:4,rev:1,now,transition_rev:3,active_transition:{status:"mixing"},queue:[],notices:[]},
     "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
     "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,preview:report}};
   const {get,run}=await page("panel",data);
@@ -1778,11 +1833,23 @@ test("The on-air overlap stays visible on B only for its actual playback occurre
   await new Promise(resolve=>setImmediate(resolve));
   const list=get("pl-tracks");
   assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  run("S.paused=true;S.active_transition.status='mixing_paused';MixPreview.state(S)");
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  // A seek discards the overlap without changing the song ID or the historical report.
+  run("S.now.elapsed=6.1;S.active_transition.status='paused';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.children[1].pairButton["aria-pressed"],"true");
+  run("S.paused=false;S.active_transition.status='mixing';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
   run("MixPreview.clock(10.49)");
   assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
   run("MixPreview.clock(10.5)");
   assert.equal(list.children[1].pairButton["aria-pressed"],"true");
-  run("S.now.eid=3;MixPreview.state(S)");
+  run("S.now.elapsed=6;S.active_transition.status='prepared';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.children[1].pairButton["aria-pressed"],"true");
+  run("S.now.eid=3;S.active_transition.status='mixing';MixPreview.state(S)");
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(list.children[1].pairButton["aria-pressed"],"true");
   run("lib.lists[0].smart_mix=false;renderLists()");
@@ -2630,11 +2697,11 @@ test("canvas setup saves only the changed preference and clears a pasted OBS pas
   secret.oninput({inputType:"insertFromPaste"});
   await run("drainEdits()");
   assert.equal(secret.value,"");
-  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"test-key"});
+  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"test-key",expected_obs_port:4456});
   run("obsStatus('ready')");
   assert.equal(get("obs-setup").open,false);
   await get("obs-forget").onclick();
-  assert.deepEqual(posts.at(-1),{instance:7,obs_password:""});
+  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"",expected_obs_port:4456});
 });
 
 test("stop list and Twitch sheets leave the dock and settings scroll position in place", async () => {
@@ -3401,7 +3468,7 @@ test("island retains the cover through loading and only animates a new song once
 test("stop list shows track titles, looks up missing names only on open and keeps the deletion key",async()=>{
   const entry="https://youtu.be/jirQpN2wr9A?si=123", known="https://soundcloud.com/artist/track";
   const data={"/api/state":{instance:5,rev:1,queue:[],notices:[]},
-    "/api/library":{instance:5,rev:1,lists:[],blacklist:["слово*",known,entry],blacklist_titles:{[known]:"Known"}},
+    "/api/library":{instance:5,rev:1,lists:[],blacklist:["AC/DC","слово*",known,entry],blacklist_titles:{[known]:"Known"}},
     "/api/cmd":{ok:true,title:"<Зомби апокалипсис>"}};
   const {get,posts,run}=await page("panel",data);
   const rows=get("bl-list"), label=i=>rows.children[i].children[1].firstChild;
@@ -3414,6 +3481,7 @@ test("stop list shows track titles, looks up missing names only on open and keep
   assert.equal(label(0).title,entry);
   assert.equal(label(1).textContent,"Known");
   assert.equal(label(2).textContent,"слово*");
+  assert.equal(label(3).textContent,"AC/DC");
   run("renderBlacklist()");
   assert.equal(posts.length,1);
   await rows.firstChild.lastChild.firstChild.onclick();
@@ -3818,4 +3886,74 @@ test("small playlists can opt into a custom scope and retry failed estimates",as
   data["/api/cmd"]={ok:true,state:"running",pid:"x",job:1,total:5,processed:0};
   await controls.firstChild.onclick();
   assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"5",expected_total:5});
+});
+
+test("Twitch rejects fractional reward fields and uses the displayed player and session for every write", async () => {
+  const ref = {instance:7,session_id:9};
+  const snapshot = {...ref,login:"A",client_id:"client",rewards:[]};
+  const data = {"/api/state":{instance:7,rev:1,queue:[],notices:[]},
+    "/api/twitch":snapshot,"/api/cmd":{ok:true}};
+  const {get,run,posts} = await page("panel",data);
+  await run("loadTwitch()");
+  get("tw-title").value = "Song";
+  for (const [cost,cd] of [["500.5","1"],["500","1.5"],["500","604801"],["0","1"],["","1"],["500",""]]) {
+    get("tw-cost").value = cost;
+    get("tw-cd").value = cd;
+    await get("tw-save").onclick();
+    assert.equal(posts.length,0);
+    assert.match(get("toasts").lastChild.textContent,/Проверьте название/);
+  }
+  get("tw-cost").value = "500";
+  get("tw-cd").value = "60";
+  await get("tw-save").onclick();
+  assert.deepEqual(posts[0],{cmd:"tw_create",...ref,title:"Song",cost:500,cooldown:60,prompt:""});
+  data["/api/twitch"] = {...snapshot,instance:8,session_id:10,login:"B"};
+  await run("loadTwitch()");
+  assert.equal(run("tw.login"),"A");
+  await get("tw-logout").onclick();
+  assert.deepEqual(posts[1],{cmd:"tw_logout",...ref});
+});
+
+test("Twitch switches, removed rewards and failed edits leave the editor reusable", async () => {
+  const reward = {id:"r",title:"Old",cost:500,cooldown:60,prompt:"private draft"};
+  const data = {"/api/state":{instance:7,rev:1,queue:[],notices:[]},
+    "/api/twitch":{instance:7,session_id:9,login:"A",rewards:[reward]},
+    "/api/cmd":{ok:false,error:"Награда не найдена"}};
+  const {get,run,posts,timers} = await page("panel",data);
+  get("tw-form").scrollIntoView = () => {};
+  const edit = () => {
+    run("editReward(tw.rewards[0])");
+    get("tw-title").value = "Changed";
+    get("tw-title").oninput();
+  };
+  await run("loadTwitch()");
+  edit();
+  assert.ok(timers.has(700));
+  data["/api/twitch"] = {...data["/api/twitch"],session_id:10,login:"B",rewards:[{...reward,id:"b"}]};
+  await run("loadTwitch()");
+  await run("flushEdits()");
+  assert.equal(posts.length,0);
+  assert.equal(timers.has(700),false);
+  assert.equal(run("editRid"),null);
+  assert.equal(get("tw-save").classList.contains("hidden"),false);
+  assert.equal(get("tw-prompt").value,"");
+  edit();
+  await timers.get(700)();
+  assert.equal(posts[0].rid,"b");
+  assert.equal(posts[0].session_id,10);
+  assert.equal(posts[0].instance,7);
+  assert.equal(get("tw-cancel").textContent,"Отменить");
+  const retry = get("reward-status-retry").onclick;
+  await get("tw-cancel").onclick();
+  assert.equal(get("tw-title")["aria-invalid"],undefined);
+  assert.equal(run('edits.has("reward")'),false);
+  await retry();
+  assert.equal(posts.length,1);
+  edit();
+  data["/api/twitch"] = {...data["/api/twitch"],rewards:[]};
+  await run("loadTwitch()");
+  assert.equal(run("editRid"),null);
+  assert.equal(run('edits.has("reward")'),false);
+  assert.equal(get("tw-save").classList.contains("hidden"),false);
+  assert.equal(posts.length,1);
 });

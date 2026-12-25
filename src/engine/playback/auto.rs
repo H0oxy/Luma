@@ -72,7 +72,11 @@ impl AutoSource {
             gain,
         } = self.source;
         policy(item, &track, expected, settings).ok()?;
-        item.ready = Arc::new(OnceCell::new_with(Some(Ok(track.clone()))));
+        if track.proxy == string(settings, "music_proxy") {
+            item.ready = Arc::new(OnceCell::new_with(Some(Ok(track.clone()))));
+        } else if local.is_none() {
+            return None;
+        }
         Some(Start {
             capture: None,
             key: item.key(),

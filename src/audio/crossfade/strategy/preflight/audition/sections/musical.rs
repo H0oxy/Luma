@@ -16,7 +16,9 @@ fn profile(pcm: &[u8]) -> Vec<Dry> {
     let mut meters = [Meter::default(), Meter::default()];
     pcm.as_chunks::<FRAME>()
         .0
-        .chunks_exact(HOP)
+        .as_chunks::<HOP>()
+        .0
+        .iter()
         .map(|part| {
             let mut e = Energy::default();
             let mut w = Dry::default();

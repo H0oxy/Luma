@@ -2,12 +2,16 @@
 
 CP Player is a Rust music player for Windows with Twitch song requests and an OBS widget.
 
-Run `cargo run --locked` for development. Check changes with `cargo test --locked` and `node --test tests/web.test.cjs`. Build both Windows packages with `build_installer.bat`.
+Run `cargo run --locked` for development. Check changes with `cargo test --locked` and `node --test tests/web.test.cjs tests/spotify.test.cjs`. Build both Windows packages with `build_installer.bat`.
 
 For every GitHub release, follow the [release notes instructions](docs/development.md#github-release-notes) and compare the update with the previous stable version.
 
 - [Development](docs/development.md) covers setup, tests, packaging and releases.
 - [Bugs](docs/bugs.md) records symptoms, fixes and verification.
+- [Playback navigation and settings](docs/bugs-navigation.md) covers rapid clicks, forward playback, panel settings and the earlier audit records.
+- [Library recovery](docs/bugs-library-recovery.md) covers playlist files, identity, likes, the stop list and imports.
+- [Playback recovery](docs/bugs-playback-recovery.md) covers short requests, proxies, trimmed intros, loops and the live graph.
+- [Paid request recovery](docs/bugs-requests-recovery.md) covers Twitch sessions, rewards, DonatePay, DonateX and receipts.
 - [Track transitions](docs/crossfade.md) covers buffering, timing and playback.
 - [Drum alignment](docs/crossfade-drums.md) covers matching active percussion before a quiet ending.
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.

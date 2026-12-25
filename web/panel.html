@@ -2342,11 +2342,11 @@ function markPlaylistRow(row) {
   cover.lastChild.replaceChildren(icon(current && !paused ? "pause" : "play",true));
 }
 function newTrackRow(t, pid, instance, current=false, mixed=false) {
-  const q = pid == null, manual = t.kind === "manual" || t.kind === "test";
+  const q = pid == null, manual = t.kind === "manual" || t.kind === "test" || t.kind === "replay";
   const identity = q ? {eid:t.eid,instance} : {id:pid,url:t.url,instance};
   const key = q ? {"data-eid":t.eid} : {"data-pid":pid,"data-url":t.url};
   const play = () => cmd(q ? "play_now" : "pl_play",identity);
-  const user = t.kind === "test" ? tr("Тестовый заказ") : t.kind === "donation" ? (t.donation_test ? tr("Тест DonateX · ") : tr("Донат · "))+t.user : manual ? tr("Вручную") : t.user;
+  const user = t.kind === "replay" ? tr("Повтор") : t.kind === "test" ? tr("Тестовый заказ") : t.kind === "donation" ? (t.donation_test ? tr("Тест DonateX · ") : tr("Донат · "))+t.user : manual ? tr("Вручную") : t.user;
   const paid = t.kind === "donation";
   const flag = q && !manual && !paid && t.refundable === false ? tr("Без возврата баллов") : "";
   const line = h("li",{class:"item song"+(q?" request":""),"data-lane":q?"queue":"list","data-instance":instance,...key});
@@ -2355,7 +2355,7 @@ function newTrackRow(t, pid, instance, current=false, mixed=false) {
   if (facts) line.classList.add("analyzed");
   const remove = q ? paid ? tr("Убрать без возврата денег") : manual ? tr("Убрать из очереди") : flag ? tr("Убрать без возврата баллов") : tr("Убрать и запросить возврат баллов") : tr("Убрать из плейлиста");
   const deleteTrack = () => {
-    if (t.kind === "manual" && q) return cmd("remove",identity);
+    if ((t.kind === "manual" || t.kind === "replay") && q) return cmd("remove",identity);
     confirmAction(t.title,remove,() => cmd(q ? "remove" : "pl_remove",identity));
   };
   const actions = () => {
@@ -2654,10 +2654,26 @@ sk.onkeydown = ev => {
 };
 
 $("b-play").onclick = () => cmd("pause", currentTrack());
+let navigation, lastStep;
 function changeTrack(event, forward) {
   const glyph = event?.currentTarget?.firstElementChild;
   if (glyph) animate(glyph, [{translate:"0"}, {translate:(forward ? 4 : -4)+"px",scale:".83"}, {translate:"0",scale:"1"}], 210);
-  return cmd(forward ? "skip" : "back", currentTrack());
+  const track = currentTrack(), at = Date.now();
+  // Both players share the same click order. SSE can still show the old
+  // cover after the decoder has committed the previous click.
+  const step = async () => {
+    if (lastStep && at - lastStep.at < 1000 && lastStep.instance === track.instance &&
+        (lastStep.eid === track.eid || lastStep.destination === track.eid)) {
+      track.after_eid = lastStep.destination;
+    }
+    const result = await cmd(forward ? "skip" : "back", track);
+    lastStep = result.ok && result.navigation_eid != null
+      ? {instance:track.instance, eid:track.eid, destination:result.navigation_eid, at} : null;
+    return result;
+  };
+  const pending = navigation ? navigation.then(step, step) : step();
+  navigation = pending;
+  return pending.finally(() => { if (navigation === pending) navigation = null; });
 }
 $("b-skip").onclick = event => changeTrack(event,true);
 $("b-back").onclick = event => changeTrack(event,false);
@@ -2676,7 +2692,7 @@ function burst(el) {
 }
 let likeTarget;
 async function like(name) {
-  if (!name) likeTarget = currentTrack();
+  if (!name) likeTarget = {...currentTrack(), library_rev:S?.rev};
   const target = likeTarget, adding = !S?.now?.liked;
   const r = await cmd("like", {...target, name});
   if (target.instance !== S?.instance || target.eid !== S?.now?.eid) return;
@@ -3007,7 +3023,7 @@ function markCurrent(force = false) {
 }
 function trackUrl(text) {
   if (/^https?:\/\//i.test(text)) return text.replace(/^https?/i, scheme => scheme.toLowerCase());
-  return /^[\w-]+(\.[\w-]+)+\/\S*$/.test(text) ? "https://" + text : null;
+  return /^[\w-]+(\.[\w-]+)+(?::\d+)?\/\S*$/.test(text) ? "https://" + text : null;
 }
 function resultRow(t, add, source) {
   const details = [t.artist, t.duration ? fmt(t.duration) : ""].filter(Boolean).join(" · ");
@@ -3298,7 +3314,7 @@ function renderBlacklist() {
   $("bl-count").textContent = bl.length;
   text("s-banned",bl.length ? String(bl.length) : tr("Пусто"));
   $("bl-list").replaceChildren(...bl.slice().reverse().map(x => {
-    const link = x.includes("/"), name = link && lib.blacklist_titles?.[x];
+    const link = trackUrl(x.trim()), name = link && lib.blacklist_titles?.[x];
     const label = h("div", {class:"t", text:link ? name || blockedFallback(x) : x, title:x});
     if (link && !name) missing.push([x, label]);
     return h("li", {class:"item"},
@@ -3320,13 +3336,20 @@ $("bl-entry").onkeydown = e => { if (e.key === "Enter") addBan(); };
 
 /* --- Twitch --- */
 let tw = null, twKey = "", twClientId = null, editRid = null, confirmRw = {rid: null, at: 0};
-let twitchRequest = 0, twitchApplied = 0, savingReward = false;
+let twitchRequest = 0, twitchApplied = 0, savingReward = null;
+function twitchRef(snapshot = tw) {
+  return {instance:snapshot?.instance, session_id:snapshot?.session_id};
+}
+function sameTwitchSession(a, b) {
+  return a?.instance === b?.instance && a?.session_id === b?.session_id
+    && a?.client_id === b?.client_id && a?.login === b?.login;
+}
 function rewardWarning(r) {
   return r.auto_fulfill ? h("div", {class:"reward-alert", text:tr("Баллы вернуть нельзя. Twitch сразу считает заказ выполненным.")}) : null;
 }
 $("tw-retry").onclick = async () => {
   $("tw-retry").disabled = true;
-  const result = await cmd("tw_save");
+  const result = await cmd("tw_save", twitchRef());
   if (result.ok) toast(tr("Привязка наград сохранена"));
   $("tw-retry").disabled = false;
 };
@@ -3334,11 +3357,17 @@ async function loadTwitch() {
   const request = ++twitchRequest;
   let latest;
   try { latest = await read("/api/twitch"); } catch (e) { return; }
-  if (request < twitchApplied) return;
+  if (request < twitchApplied || (latest?.instance != null && latest.instance !== S?.instance)) return;
   twitchApplied = request;
   if (!Array.isArray(latest?.rewards)) return;
-  if (latest.client_id !== tw?.client_id || !latest.secret_required) $("tw-secret").value = "";
-  tw = latest;
+  const changed = tw && !sameTwitchSession(tw, latest);
+  if (changed || !latest.secret_required) $("tw-secret").value = "";
+  if (changed) {
+    savingReward = null;
+    confirmRw.rid = null;
+  }
+  if (changed || (editRid && !latest.rewards.some(r => r.id === editRid))) discardReward();
+  tw = {...latest};
   $("tw-secret-settings").classList.toggle("hidden", !tw.secret_required);
   if (!edits.has("client_id") && (tw.client_id || "") !== twClientId) {
     if (document.activeElement !== $("tw-client-id")) $("tw-client-id").value = tw.client_id || "";
@@ -3363,10 +3392,10 @@ async function loadTwitch() {
   $("tw-form").classList.toggle("hidden", !tw.login || noPoints);
   $("tw-count").textContent = tw.rewards.length;
   $("tw-unsaved").classList.toggle("hidden", !tw.unsaved);
-  $("tw-save").disabled = savingReward || !!tw.unsaved;
+  $("tw-save").disabled = !!savingReward || !!tw.unsaved;
   const unlinked = tw.unlinked || [];
   $("tw-discovered").classList.toggle("hidden", noPoints || !unlinked.length);
-  const key = JSON.stringify([tw.rewards, unlinked, tw.unsaved, confirmRw.rid, tw.login]);
+  const key = JSON.stringify([tw.rewards, unlinked, tw.unsaved, confirmRw.rid, tw.login, twitchRef()]);
   if (key === twKey) return;
   twKey = key;
   $("tw-unlinked").replaceChildren(...unlinked.map(r => h("li", {class:"item"},
@@ -3375,7 +3404,7 @@ async function loadTwitch() {
     h("button", {class:"gbtn", text:tr("Привязать"), disabled: tw.unsaved, onclick: async e => {
       const b = e.currentTarget;
       b.disabled = true;
-      const result = await cmd("tw_link", {rid:r.id});
+      const result = await cmd("tw_link", {...twitchRef(latest), rid:r.id});
       if (!result.ok) b.disabled = false;
     }}))));
   $("tw-list").replaceChildren(...tw.rewards.map(r => h("li", {class: "item" + (r.enabled ? "" : " off")},
@@ -3385,10 +3414,10 @@ async function loadTwitch() {
     h("div", {class: "acts"},
       h("button", {class: "mini", title: tr("Изменить"), onclick: () => editReward(r)}, icon("pen")),
       h("button", {class: "mini del", title: confirmRw.rid === r.id ? tr("Нажмите ещё раз — удалить") : tr("Удалить награду"),
-        onclick: () => delReward(r)}, icon(confirmRw.rid === r.id ? "check" : "trash"))),
+        onclick: () => delReward(r, latest)}, icon(confirmRw.rid === r.id ? "check" : "trash"))),
     h("button", {class: "sw" + (r.enabled ? " on" : ""), role: "switch", "aria-checked": String(r.enabled),
       title: r.enabled ? tr("Включена — выключить") : tr("Выключена — включить"),
-      onclick: () => cmd("tw_toggle", {rid: r.id, enabled: !r.enabled})}))));
+      onclick: () => cmd("tw_toggle", {...twitchRef(latest), rid: r.id, enabled: !r.enabled})}))));
   if (!tw.rewards.length) $("tw-list").replaceChildren(h("li", {class: "empty",
     text: tw.login ? tr("Наград ещё нет — создайте ниже.") : tr("Сначала войдите в Twitch.")}));
 }
@@ -3408,9 +3437,21 @@ function resetForm() {
   $("tw-save").classList.remove("hidden");
   $("tw-form-title").textContent = tr("Новая награда"); $("tw-cancel").classList.add("hidden");
 }
-function delReward(r) {  // два нажатия: confirm() в доке OBS может не работать
+function discardReward() {
+  const draft = edits.get("reward");
+  if (draft) {
+    clearTimeout(draft.timer);
+    draft.field.removeAttribute("aria-invalid");
+    edits.delete("reward");
+  }
+  for (const id of ["tw-title","tw-cost","tw-cd","tw-prompt"]) $(id).value = $(id).defaultValue || "";
+  resetForm();
+  saveStatus();
+}
+function delReward(r, owner = tw) {  // два нажатия: confirm() в доке OBS может не работать
+  if (!sameTwitchSession(owner, tw)) return;
   if (edits.get("reward")?.body.rid === r.id) return toast(tr("Дождитесь сохранения награды или исправьте ошибку"));
-  if (confirmRw.rid === r.id && Date.now() - confirmRw.at < 4000) { confirmRw.rid = null; cmd("tw_delete", {rid: r.id}); return; }
+  if (confirmRw.rid === r.id && Date.now() - confirmRw.at < 4000) { confirmRw.rid = null; cmd("tw_delete", {...twitchRef(owner), rid: r.id}); return; }
   confirmRw = {rid: r.id, at: Date.now()};
   twKey = "";
   loadTwitch();
@@ -3423,17 +3464,18 @@ function renderTwitchIdEdit() {
   $("tw-login").disabled = !tw || tw.busy || changed || edits.has("client_id");
 }
 $("tw-login").onclick = async () => {
-  const instance = S?.instance, id = $("tw-client-id").value.trim();
+  const owner = tw, instance = S?.instance, id = $("tw-client-id").value.trim();
   if (twClientId === null || id !== twClientId) return;
   const repair = tw?.secret_required && id === tw.client_id;
   const secret = $("tw-secret").value.trim();
   $("tw-secret").value = "";
   await flushEdits();
   if (edits.has("client_id") || instance !== S?.instance || id !== twClientId || id !== $("tw-client-id").value.trim()) return;
-  return cmd("tw_login", {instance, client_id:id, ...(repair ? {client_secret:secret} : {})});
+  if (!sameTwitchSession(owner, tw)) return;
+  return cmd("tw_login", {...twitchRef(owner), instance, client_id:id, ...(repair ? {client_secret:secret} : {})});
 };
-$("tw-logout").onclick = () => cmd("tw_logout");
-$("tw-recheck").onclick = () => cmd("tw_retry_points", {instance:S.instance});
+$("tw-logout").onclick = () => cmd("tw_logout", twitchRef());
+$("tw-recheck").onclick = () => cmd("tw_retry_points", {...twitchRef(), instance:S.instance});
 $("tw-test-send").onclick = async () => {
   const button = $("tw-test-send"), input = $("tw-test-query"), query = input.value.trim();
   if (button.disabled || !S) return;
@@ -3446,25 +3488,34 @@ $("tw-test-send").onclick = async () => {
   if (result.ok && input.value.trim() === query) input.value = "";
 };
 $("tw-test-query").onkeydown = e => { if (e.key === "Enter") $("tw-test-send").click(); };
-$("tw-open").onclick = () => cmd("tw_open");  // браузер открывает Плеер: док OBS ссылки в новом окне не открывает
+$("tw-open").onclick = () => cmd("tw_open", twitchRef());  // браузер открывает Плеер: док OBS ссылки в новом окне не открывает
 $("tw-cancel").onclick = async () => {
-  const rid = editRid;
+  if (edits.get("reward")?.error) return discardReward();
+  const owner = tw, rid = editRid;
   await flushEdits();
-  if (editRid === rid && !edits.has("reward")) resetForm();
+  if (sameTwitchSession(owner, tw) && editRid === rid && !edits.has("reward")) resetForm();
 };
 function rewardBody() {
-  return {title: $("tw-title").value, cost: +$("tw-cost").value || 1, cooldown: +$("tw-cd").value || 0,
+  return {title: $("tw-title").value, cost: +$("tw-cost").value, cooldown: +$("tw-cd").value,
                 prompt: $("tw-prompt").value,...($("tw-no-input").checked?{no_input:true}:{})};
 }
+function validReward(value) {
+  return value.title.trim() && value.cost >= 1 && Number.isSafeInteger(value.cost)
+    && $("tw-cd").value !== "" && value.cooldown >= 0 && value.cooldown <= 604800 && Number.isSafeInteger(value.cooldown);
+}
 $("tw-save").onclick = async () => {
-  if (editRid) return;
-  const btn = $("tw-save");
-  btn.disabled = savingReward = true;
-  const r = await cmd("tw_create", rewardBody());
-  savingReward = false;
+  if (editRid || savingReward || tw?.unsaved) return;
+  if (!tw) return toast(tr("Плеер не отвечает"));
+  const btn = $("tw-save"), owner = tw, value = rewardBody();
+  if (!validReward(value)) return toast(tr("Проверьте название, цену и перезарядку"));
+  btn.disabled = true;
+  savingReward = owner;
+  const r = await cmd("tw_create", {...twitchRef(owner), ...value});
   if (!r.ok) await loadTwitch();
+  if (savingReward !== owner) return;
+  savingReward = null;
   btn.disabled = !!tw?.unsaved;
-  if (r.ok) { toast(tr("Награда создана — видна зрителям")); resetForm(); }
+  if (r.ok) { toast(tr("Награда создана — видна зрителям")); if (!editRid) resetForm(); }
 };
 
 /* --- настройки --- */
@@ -3531,6 +3582,7 @@ const edits = new Map();
 let writing = null;
 function saveStatus() {
   const message = e => typeof e?.error === "function" ? e.error() : e?.error || "";
+  text("tw-cancel",edits.get("reward")?.error ? tr("Отменить") : tr("Готово"));
   text("paid-error",message(edits.get("donation_rules")));
   for (const key of ["music_min_views","music_min_likes","music_max_minutes","music_sites","music_proxy"]) {
     text("error-"+key,message(edits.get(key)));
@@ -3554,8 +3606,11 @@ function discardEdits() {
   edits.clear();
   settingsInstance = null;
   if (sheet.open) sheet.close();
-  resetForm();
-  saveStatus();
+  twitchApplied = ++twitchRequest;
+  tw = savingReward = null;
+  twKey = $("tw-secret").value = "";
+  confirmRw.rid = null;
+  discardReward();
 }
 function flushEdits() {
   for (const e of edits.values()) {
@@ -3611,7 +3666,8 @@ function queueEdit(field, key, value, delay, error = "") {
   const instance = field.id.startsWith("s-") ? settingsInstance : S?.instance;
   if (instance == null || (S && instance !== S.instance)) return;
   const reward = key === "reward";
-  const body = reward ? {cmd:"tw_update", instance, rid:editRid, ...value} : {instance, [key]:value};
+  const body = reward ? {cmd:"tw_update", ...twitchRef(), instance, rid:editRid, ...value} : {instance, [key]:value};
+  if (key === "obs_password") body.expected_obs_port = Number($("s-obs-port").value);
   const status = reward ? "reward-status" : (field === gallery || field.id.startsWith("s-")) ? "s-status" : "tw-status";
   const old = edits.get(key);
   if (old) {
@@ -4211,9 +4267,7 @@ for (const id of ["tw-title","tw-cost","tw-cd","tw-prompt","tw-no-input"]) {
   field.oninput = () => {
     if (!editRid) return;
     const value = rewardBody();
-    const valid = value.title.trim() && +$("tw-cost").value >= 1 && Number.isInteger(value.cost)
-      && value.cooldown >= 0 && value.cooldown <= 604800 && Number.isInteger(value.cooldown);
-    return queueEdit(field,"reward",value,700,valid ? "" : () => tr("Проверьте название, цену и перезарядку"));
+    return queueEdit(field,"reward",value,700,validReward(value) ? "" : () => tr("Проверьте название, цену и перезарядку"));
   };
 }
 addEventListener("pagehide",flushEdits);

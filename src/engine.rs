@@ -99,6 +99,8 @@ struct Entry {
     alternative: Option<String>,
     // Audio actually rendered across pauses, seeks and requeues. A seek is not listening time.
     heard: f64,
+    // Until the refund threshold, a complete play must also cover the source timeline.
+    heard_ranges: Vec<(f64, f64)>,
     resume_at: f64,
     gain: Option<f64>,
     live_gain: Option<crate::audio::LiveGain>,
@@ -122,6 +124,37 @@ impl Entry {
             self.origin,
             Origin::Order(_) | Origin::Donation(_) | Origin::Test
         )
+    }
+    fn credit_audio(&mut self, start: f64, playback: &Playback) {
+        let cursor = playback.resume_position();
+        let seconds = playback.heard();
+        self.heard += seconds;
+        if self.heard >= REFUND_BEFORE {
+            self.heard_ranges.clear();
+        } else if seconds > 0. && seconds >= cursor && self.is_request() {
+            // A lagging mirror can drop frames anywhere in a segment. Its total
+            // still counts above, but it cannot prove continuous source coverage.
+            self.heard_ranges.push((start, start + seconds));
+        }
+    }
+
+    fn heard_full_track(&mut self, end: f64) -> bool {
+        // A replay counts towards the 30 seconds, but cannot fill a different gap.
+        self.heard_ranges
+            .sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut covered = 0.;
+        let mut cursor: f64 = 0.;
+        for &(from, to) in &self.heard_ranges {
+            covered += (to.min(end) - cursor.max(from)).max(0.);
+            cursor = cursor.max(to);
+        }
+        covered > 0. && covered + 0.05 >= end
+    }
+
+    fn remember_stream(&self, track: &Arc<Track>, settings: &Value) {
+        if track.proxy == string(settings, "music_proxy") {
+            let _ = self.ready.set(Ok(track.clone()));
+        }
     }
     fn kind(&self) -> &str {
         match self.origin {
@@ -301,6 +334,8 @@ pub struct Engine {
     auto_attack_ms: u64,
     // Absolute source range of the actual incoming transition (including a trimmed intro).
     entry_mix: Option<(f64, f64, f64)>,
+    // A seek into the trimmed intro restores it for Previous, while the graph keeps its mark.
+    entry_rewound: bool,
     // Only the exact personal track promoted at a natural EOF may use
     // a verified intro when its overlap was not ready in time.
     natural_intro_for: Option<u64>,
@@ -363,6 +398,7 @@ impl Engine {
             track_epoch: 0,
             auto_attack_ms: 0,
             entry_mix: None,
+            entry_rewound: false,
             natural_intro_for: None,
             changed: Arc::new(Notify::new()),
             interrupted: Arc::new(Notify::new()),
@@ -398,6 +434,7 @@ impl Engine {
             search: None,
             alternative: None,
             heard: 0.,
+            heard_ranges: Vec::new(),
             resume_at: 0.,
             gain: None,
             live_gain: None,
@@ -458,7 +495,7 @@ impl Engine {
         self.natural_intro_for = None;
         self.close_airtime_segment();
         if let Some(item) = &mut self.current {
-            item.heard += self.playback.heard();
+            item.credit_audio(self.position, &self.playback);
         }
         self.prepared = None;
         self.pending_mix = None;
@@ -692,8 +729,7 @@ impl Engine {
             .into_iter()
             .flatten()
             .filter_map(Value::as_str)
-            .filter(|v| v.contains('/'))
-            .map(url_key)
+            .filter_map(store::blacklist_key)
             .collect();
         for (row, key) in items.iter_mut().zip(&keys) {
             row["blocked"] = json!(blocked.contains(key));
@@ -758,6 +794,7 @@ impl Engine {
         }
         self.interrupt(pos);
         self.track_epoch += 1;
+        self.entry_rewound = false;
         self.current = Some(e);
     }
 
@@ -1213,15 +1250,18 @@ impl Engine {
 
     fn finish_current(&mut self, completed: bool) {
         self.close_airtime_segment();
-        let Some(e) = self.current.take() else { return };
-        let played = e.heard + self.playback.heard();
+        let Some(mut e) = self.current.take() else {
+            return;
+        };
+        e.credit_audio(self.position, &self.playback);
+        let played = e.heard;
         if completed || played > 5. {
             self.fails = 0;
         }
         // The source cursor includes forward seeks and dropped mirror frames.
         // Only a genuinely complete short play can waive the 30-second rule.
-        let ok = played >= REFUND_BEFORE
-            || (completed && played > 0. && played + 0.05 >= self.elapsed());
+        let ok = played >= REFUND_BEFORE || (completed && e.heard_full_track(self.elapsed()));
+        e.heard_ranges.clear();
         self.answer(
             &e,
             ok,
@@ -1236,13 +1276,15 @@ impl Engine {
                 crate::i18n::text("пропущен стримером", "skipped by the streamer")
             },
         );
-        if !matches!(e.origin, Origin::Replay(_)) {
-            if self.previous.len() >= interact::MAX_AVOID {
-                self.previous.pop_front();
-            }
-            self.previous.push_back(e);
-        }
+        self.remember_previous(e);
         self.interrupt(0.);
+    }
+
+    fn remember_previous(&mut self, item: Entry) {
+        if self.previous.len() >= interact::MAX_AVOID {
+            self.previous.pop_front();
+        }
+        self.previous.push_back(item);
     }
 
     fn failed(&mut self, reason: &str) {
@@ -1299,7 +1341,7 @@ impl Engine {
                 e.gain = None;
                 e.live_gain = None;
             } else {
-                e.heard += self.playback.heard();
+                e.credit_audio(self.position, &self.playback);
             }
             match &e.origin {
                 Origin::Order(_) | Origin::Donation(_) | Origin::Manual | Origin::Test => {
@@ -1312,6 +1354,16 @@ impl Engine {
                         self.personal_start()
                     };
                     self.orders.insert(at, e);
+                }
+                Origin::Playlist(pid)
+                    if restart_personal
+                        && (self.personal_start() < self.orders.len()
+                            || *pid != self.lib.active
+                            || self.lib.find(pid, e.url()).is_none()) =>
+                {
+                    // A playlist resume would run after every manual addition
+                    // or disappear altogether if the playlist had changed.
+                    self.queue_replay(e);
                 }
                 Origin::Playlist(pid) => {
                     if *pid == self.lib.active
@@ -1338,6 +1390,7 @@ impl Engine {
                         }
                     }
                 }
+                Origin::Replay(_) if restart_personal => self.queue_replay(e),
                 Origin::Replay(_) => {}
             }
         }
@@ -1395,7 +1448,18 @@ impl Engine {
         self.select_entry(next, at);
     }
     fn back(&mut self) {
-        let played_from_entry = self.elapsed() - self.entry_mix.map_or(0., |(_, _, cut)| cut);
+        // While the decoder opens, the audible entry and history have not
+        // moved yet. Step from the requested position, including a restart.
+        match self.selection.as_ref().map(|s| s.mode) {
+            Some(Mode::Previous(depth)) => return self.select_previous(depth + 1),
+            Some(Mode::Restart) if !self.previous.is_empty() => return self.select_previous(1),
+            _ => {}
+        }
+        let played_from_entry = self.elapsed()
+            - self
+                .entry_mix
+                .filter(|_| !self.entry_rewound)
+                .map_or(0., |(_, _, cut)| cut);
         if self.current.is_some() && (played_from_entry > 3. || self.previous.is_empty()) {
             if self.playback.live()
                 && let Some(mut item) = self.current.clone()
@@ -1405,25 +1469,8 @@ impl Engine {
             } else {
                 self.interrupt(0.);
             }
-        } else if let Some(mut item) = self.previous.back().cloned() {
-            item.origin = Origin::Replay(match item.origin {
-                Origin::Playlist(pid) => Some(pid),
-                _ => None,
-            });
-            item.heard = 0.;
-            item.received = None;
-            item.gain = None;
-            item.live_gain = None;
-            item.id = self.id();
-            item.resume_at = 0.;
-            if self.playback.live() {
-                self.arm(Mode::Previous, item);
-                return;
-            }
-            self.previous.pop_back();
-            self.requeue(0., true);
-            self.paused = false;
-            self.select_entry(item, 0.);
+        } else {
+            self.select_previous(1);
         }
     }
     fn play_at(&mut self, pid: &str, index: usize) {
@@ -1441,6 +1488,9 @@ impl Engine {
             unreachable!()
         };
         self.lib.select(pid);
+        // A direct selection starts a new path. Keep explicit queue additions.
+        self.orders
+            .retain(|e| !matches!(e.origin, Origin::Replay(_)));
         if matches!(
             self.current.as_ref().map(|e| &e.origin),
             Some(Origin::Order(_) | Origin::Donation(_) | Origin::Manual | Origin::Test)
@@ -1459,6 +1509,14 @@ impl Engine {
         let error = |ru, en| json!({"error":crate::i18n::text(ru, en)});
         let cmd = string(d, "cmd");
         let id = d["eid"].as_u64().unwrap_or_default();
+        // The last acknowledged click may have committed between two frames.
+        // Only a navigation command can follow that exact destination.
+        let continued = matches!(cmd, "back" | "skip")
+            && d["instance"] == self.instance
+            && self
+                .current
+                .as_ref()
+                .is_some_and(|e| d["after_eid"] == e.id);
         if matches!(
             cmd,
             "seek"
@@ -1477,7 +1535,8 @@ impl Engine {
             .is_some_and(|instance| *instance != self.instance)
             || (matches!(cmd, "seek" | "skip" | "ban" | "pause" | "back" | "like")
                 && d.get("eid").is_some()
-                && self.current.as_ref().map_or(0, |e| e.id) != id))
+                && self.current.as_ref().map_or(0, |e| e.id) != id
+                && !continued))
         {
             return Some(error(
                 "Трек уже сменился. Обновите панель",
@@ -1524,6 +1583,7 @@ impl Engine {
                         t
                     };
                     let entry_mix = self.entry_mix;
+                    self.entry_rewound |= entry_mix.is_some_and(|(_, _, cut)| pos < cut);
                     self.remember_live_mix();
                     self.adopt_prepared_gain_on_seek(pos);
                     self.interrupt(pos);
@@ -1537,19 +1597,12 @@ impl Engine {
                     let url = e.url().to_owned();
                     let title = string(&e.meta, "title").to_owned();
                     let old = self.s.clone();
-                    if let Some(list) = self.s["blacklist"].as_array_mut() {
-                        let added = !list.iter().any(|entry| entry == &url);
-                        if added {
-                            list.push(json!(url));
+                    if store::add_blacklist_entry(&mut self.s, &url, Some(&title)) {
+                        if let Err(err) = self.try_save_settings() {
+                            self.s = old;
+                            return Some(json!({"error": format!("{err:#}")}));
                         }
-                        let named = store::set_blacklist_title(&mut self.s, &url, Some(&title));
-                        if added || named {
-                            if let Err(err) = self.try_save_settings() {
-                                self.s = old;
-                                return Some(json!({"error": format!("{err:#}")}));
-                            }
-                            self.lib.rev += 1;
-                        }
+                        self.lib.rev += 1;
                     }
                     self.notice(crate::tr!(
                         "«{title}» в чёрном списке",
@@ -1741,7 +1794,12 @@ impl Engine {
         if self.paused || cur.id != eid || !seek.is_finite() {
             return None;
         }
-        clip(cur.track()?, seek, self.s["widget_mode"] == "auto")
+        clip(self.clip_track(cur)?, seek, self.s["widget_mode"] == "auto")
+    }
+
+    fn clip_track<'a>(&self, item: &'a Entry) -> Option<&'a Arc<Track>> {
+        item.track()
+            .filter(|track| track.video.is_some() && track.proxy == string(&self.s, "music_proxy"))
     }
 
     fn now(&self, panel: bool) -> Option<Value> {
@@ -1758,7 +1816,7 @@ impl Engine {
             view["loading"] = json!(!self.paused && !live);
             view["reconnecting"] = json!(self.reconnecting && !live);
             view["playlist"] = json!(playlist.map(|p| p.name.as_str()).unwrap_or_default());
-            view["clip"] = json!(track.is_some_and(|t| t.video.is_some()));
+            view["clip"] = json!(self.clip_track(e).is_some());
             view["session"] = json!(self.session);
             if !panel {
                 if matches!(e.origin, Origin::Test | Origin::Donation(_)) {
@@ -1928,7 +1986,7 @@ impl Engine {
                     view["donation_test"] = json!(true);
                 }
                 queue.push(view);
-            } else if matches!(item.origin, Origin::Manual) {
+            } else if matches!(item.origin, Origin::Manual | Origin::Replay(_)) {
                 personal.push(item.view());
             }
         }
@@ -1973,7 +2031,6 @@ impl Engine {
     fn retry(&mut self, attempt: u8, error: &anyhow::Error) -> bool {
         self.close_airtime_segment();
         let pos = self.position + self.playback.resume_position();
-        let heard = self.playback.heard();
         crate::log(crate::tr!(
             "Сеанс {}: {pos:.3} с, попытка {}: {error}",
             "Session {}: {pos:.3} s, attempt {}: {error}",
@@ -1983,10 +2040,10 @@ impl Engine {
         let Some(e) = &mut self.current else {
             return false;
         };
+        e.credit_audio(self.position, &self.playback);
         self.position = pos;
         self.playback = self.playback.successor();
         self.draining = false;
-        e.heard += heard;
         let interrupted = pos > 0. || e.heard > 0.;
         // An offline start must not silently consume the queue. A permanent
         // rejection is still final, and skip or pause cancels the retry.

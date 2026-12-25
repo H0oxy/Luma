@@ -311,7 +311,7 @@ impl Engine {
             // live gain may require revalidation. Its provisional marker
             // must describe the very same range, not a generic maximum.
             if let Some((_, range)) =
-                self.prepared_for_display(old, next, duration, segment, span, resume, paid_budget)
+                self.prepared_for_display(next, duration, segment, span, resume, paid_budget)
             {
                 return Some((range, "prepared"));
             }
@@ -358,7 +358,7 @@ impl Engine {
             .unwrap_or_default();
         let paid_budget = paid_overlap_budget(old, self.playback.heard() + segment);
         if self
-            .prepared_for_display(old, next, duration, segment, span, resume, paid_budget)
+            .prepared_for_display(next, duration, segment, span, resume, paid_budget)
             .is_some()
         {
             // Only at a user seek, not during uninterrupted playback or
@@ -372,7 +372,6 @@ impl Engine {
 
     fn prepared_for_display(
         &self,
-        old: &Entry,
         next: &Entry,
         duration: f64,
         segment: f64,
@@ -380,6 +379,7 @@ impl Engine {
         resume: f64,
         paid_budget: f64,
     ) -> Option<(Arc<crate::audio::crossfade::PreparedPair>, (f64, f64, f64))> {
+        let old = self.current.as_ref()?;
         if !smart(&self.s)
             || !gapless(&self.s)
             || resume != 0.
@@ -505,15 +505,9 @@ impl Engine {
                     if include_report {
                         report = Some(plan.graph_report());
                     }
-                } else if let Some((prepared, range)) = self.prepared_for_display(
-                    old,
-                    next,
-                    duration,
-                    segment,
-                    span,
-                    resume,
-                    paid_budget,
-                ) {
+                } else if let Some((prepared, range)) =
+                    self.prepared_for_display(next, duration, segment, span, resume, paid_budget)
+                {
                     status = "prepared";
                     join = Some(range.0);
                     revision = format!("pair:{}", prepared.revision);

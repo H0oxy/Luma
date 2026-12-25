@@ -155,7 +155,7 @@ impl ReceiptBook {
         }
         if changed {
             Self::trim(&mut next);
-            store::write_json(&self.path, &next)?;
+            store::write_synced_json(&self.path, &next)?;
             *saved = next;
         }
         Ok(())
@@ -167,6 +167,7 @@ pub struct Hub {
     links: BTreeMap<&'static str, Link>,
     enabled: watch::Sender<bool>,
     dx: Mutex<donatex::Session>,
+    dx_rotation: tokio::sync::Mutex<()>,
     last: Mutex<String>,
     stop: tokio::sync::Notify,
     tx: mpsc::Sender<Request>,
@@ -232,6 +233,7 @@ impl Hub {
             links,
             enabled: watch::channel(enabled).0,
             dx: Mutex::new(dx),
+            dx_rotation: Default::default(),
             last: Mutex::default(),
             stop: Default::default(),
             tx,
@@ -320,6 +322,9 @@ impl Hub {
         // close rejects new permits, recv waits for a submission that already
         // reserved space and is still committing its receipt on disk.
         rx.close();
+        // A refresh can spend the previous token before its response arrives.
+        // Wait for that bounded exchange and prevent another one during shutdown.
+        let _rotation = self.dx_rotation.lock().await;
         feeds.shutdown().await;
         while rx.recv().await.is_some() {}
         // Include recovered requests and submissions not yet handled, but never
@@ -353,7 +358,7 @@ impl Hub {
             *link.status.lock() = "connecting";
             let started = Instant::now();
             let failed_refresh = if provider == "donatex" {
-                match donatex::renew(&self.dx, link, &token).await {
+                match donatex::renew(&self, &token, donatex::TOKEN_URL).await {
                     Ok(true) => continue,
                     Ok(false) => false,
                     Err(_) => true,
@@ -618,7 +623,7 @@ impl Hub {
         let mut next = seen.clone();
         next.push_back(Receipt::Pending(request.clone()));
         ReceiptBook::trim(&mut next);
-        store::write_json(&self.receipts.path, &next).context(crate::i18n::text(
+        store::write_synced_json(&self.receipts.path, &next).context(crate::i18n::text(
             "Не удалось сохранить номер доната",
             "Could not save the donation ID",
         ))?;

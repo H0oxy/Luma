@@ -453,6 +453,33 @@ fn previous_after_intro_trim_restarts_personal_successor_but_keeps_paid_credit()
     }
 }
 
+#[tokio::test]
+async fn previous_restarts_after_listening_inside_a_previously_trimmed_intro() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let playback = {
+        let mut e = app.inner.lock();
+        let old = e.entry(Origin::Manual, track(1), String::new());
+        e.previous.push_back(old);
+        let song = e.entry(Origin::Manual, track(2), String::new());
+        e.select_entry(song, 6.);
+        e.mark_entry_mix(6., true);
+        e.paused = false;
+        e.command(&json!({"cmd":"seek","t":0.}));
+        e.meter()
+    };
+    playback.test_mirror(5, 1).await;
+    let mut e = app.inner.lock();
+    e.command(&json!({"cmd":"pause"}));
+    assert_eq!(e.elapsed(), 5.);
+    assert_eq!(e.entry_mix.unwrap().2, 6.);
+    e.command(&json!({"cmd":"back"}));
+    assert_eq!(e.current.as_ref().unwrap().url(), string(&track(2), "url"));
+    assert_eq!(e.position, 0.);
+    e.command(&json!({"cmd":"back"}));
+    assert_eq!(e.current.as_ref().unwrap().url(), string(&track(1), "url"));
+}
+
 #[test]
 fn youtube_verification_keeps_the_current_song_for_retry_or_skip() {
     let dir = tempfile::tempdir().unwrap();
@@ -995,6 +1022,8 @@ async fn check_recovery(duration: f64) {
 
 #[path = "latency.rs"]
 mod latency;
+#[path = "navigation.rs"]
+mod navigation;
 #[path = "regression.rs"]
 mod regression;
 #[path = "switching.rs"]

@@ -66,6 +66,7 @@ pub struct Twitch {
 
 #[derive(Default)]
 struct State {
+    session_id: u32,
     api: Option<Arc<Api>>,
     // The grant may already have rotated while startup is still validating it.
     starting_api: Option<Api>,
@@ -84,6 +85,15 @@ struct State {
     fulfilled_before_add: VecDeque<String>,
     pending: HashMap<String, Pending>,
     restoring: HashSet<String>,
+}
+
+impl State {
+    fn reset(&mut self) {
+        *self = Self {
+            session_id: self.session_id.wrapping_add(1),
+            ..Self::default()
+        };
+    }
 }
 
 fn reward_body(d: &Value) -> Result<Value> {
@@ -110,9 +120,22 @@ fn reward_body(d: &Value) -> Result<Value> {
         .chars()
         .take(200)
         .collect();
-    let cooldown = d["cooldown"].as_i64().unwrap_or(0).clamp(0, 604800);
+    let invalid = crate::i18n::text(
+        "Проверьте название, цену и перезарядку",
+        "Check the title, cost and cooldown",
+    );
+    let cost = d
+        .get("cost")
+        .map_or(Some(1), Value::as_u64)
+        .filter(|&n| n > 0)
+        .context(invalid)?;
+    let cooldown = d
+        .get("cooldown")
+        .map_or(Some(0), Value::as_u64)
+        .filter(|&n| n <= 604800)
+        .context(invalid)?;
     let mut body = json!({
-        "title": title, "prompt": prompt, "cost": d["cost"].as_i64().unwrap_or(1).max(1),
+        "title": title, "prompt": prompt, "cost": cost,
         "is_user_input_required": d["no_input"] != true, "is_global_cooldown_enabled": cooldown > 0
     });
     if cooldown > 0 {
@@ -169,10 +192,12 @@ impl Twitch {
     }
 
     pub fn state(&self) -> Value {
+        let instance = self.engine.lock().instance;
         let client_id = self.client_id();
         let s = self.state.lock();
         let login = s.api.as_ref().map_or("", |api| api.login.as_str());
         json!({
+            "instance":instance, "session_id":s.session_id,
             "login":login, "online":s.online, "busy":s.busy, "code":s.code, "client_id":client_id,
             "client_issue":s.client_issue.map(|issue| issue.to_string()),
             "secret_required":matches!(s.client_issue, Some(ClientIssue::MissingSecret | ClientIssue::InvalidSecret)),
@@ -206,6 +231,7 @@ impl Twitch {
         if cid.is_empty() || state.busy || state.api.is_some() {
             return;
         }
+        state.session_id = state.session_id.wrapping_add(1);
         state.busy = true;
         state.client_issue = None;
         let this = self.clone();
@@ -240,11 +266,12 @@ impl Twitch {
                     let _rotation = this.rotation.lock().await;
                     this.state.lock().session.take();
                     this.engine.lock().cancel_orders();
-                    *this.state.lock() = State {
-                        client_issue: issue,
-                        starting_api: issue.map(|_| (*api).clone()),
-                        ..State::default()
-                    };
+                    {
+                        let mut state = this.state.lock();
+                        state.reset();
+                        state.client_issue = issue;
+                        state.starting_api = issue.map(|_| (*api).clone());
+                    }
                     if let Some(problem) = issue {
                         this.notice(problem);
                         return;
@@ -541,14 +568,28 @@ impl Twitch {
                 }
             }
         }
+        if cmd == "tw_create" {
+            // EventSub may have delivered the first purchase before the POST
+            // returned the new ID. Recover it even if saving the ID fails.
+            self.rescan.notify_one();
+        }
         if cmd == "tw_create" || cmd == "tw_delete" {
             self.save_ids(ids)?;
         }
         Ok(())
     }
 
-    pub async fn command(&self, d: &Value) -> Result<Value> {
+    pub async fn panel_command(&self, d: &Value) -> Result<Value> {
         let _guard = self.commands.lock().await;
+        // A logout or Client ID change can finish while another dock is waiting.
+        ensure!(
+            d["session_id"] == self.state.lock().session_id,
+            crate::i18n::text("Обновите вкладку Twitch", "Refresh the Twitch tab")
+        );
+        self.command(d).await
+    }
+
+    async fn command(&self, d: &Value) -> Result<Value> {
         match d["cmd"].as_str().unwrap_or("") {
             "tw_login" => {
                 if let Some(secret) = d["client_secret"].as_str() {
@@ -666,7 +707,7 @@ impl Twitch {
                 "Could not save your Twitch sign-in: {e}"
             ));
         }
-        *self.state.lock() = State::default();
+        self.state.lock().reset();
     }
 
     async fn logout(&self) -> Result<()> {

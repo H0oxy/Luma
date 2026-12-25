@@ -35,12 +35,14 @@ Run the following checks from the project root.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-node --test tests/web.test.cjs
+node --test tests/web.test.cjs tests/spotify.test.cjs
 .\build_installer.bat
 cargo test --locked -- --include-ignored
 ```
 
-The Node tests run the embedded panel and widget scripts against a local DOM fixture without npm packages. Node is only required for this developer check.
+For a low-load Rust run, use `cargo test --locked --jobs 1 -- --test-threads=1`. The two options limit compilation and test execution separately.
+
+The Node tests run the embedded panel, widget and Spotify scripts against local fixtures without npm packages. Node is only required for this developer check.
 
 The last command needs a Windows desktop with Explorer, an audio output, Windows tar.exe and the built portable ZIP. It additionally exercises FFmpeg interruptions with and without duration metadata, cached playback with the origin offline, a missing stream device, deferred loudness analysis, tray registration and the packaged executable extracted into an isolated temporary directory. The packaged test uses only Windows system folders on PATH and zero player volume. Twitch API and EventSub tests use local fixtures.
 

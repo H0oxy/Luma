@@ -946,8 +946,7 @@ impl Fade {
                         [low[0][ch], low[1][ch]],
                         [a, b],
                         ch,
-                        at,
-                        frac,
+                        (at, frac),
                     );
                 }
                 if let Some(filter) = sweep {

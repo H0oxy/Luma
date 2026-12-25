@@ -81,7 +81,7 @@ async fn prepare(
     let original_key = item.audio_key();
     let cached = cache.file(&original_key);
     let track = if let Some(c) = &cached {
-        let _ = item.ready.set(Ok(c.track.clone()));
+        item.remember_stream(&c.track, &settings);
         c.track.clone()
     } else {
         let mode = if requested > 0. || item.heard > 0. {
@@ -96,7 +96,7 @@ async fn prepare(
             result = music::URGENT.scope(item.trace(), item.resolve(&settings, mode, login)) =>
                 result.map_err(Failure::Stream)?,
             copy = cache.wait_for_file(&original_key) => {
-                let _ = item.ready.set(Ok(copy.track.clone()));
+                item.remember_stream(&copy.track, &settings);
                 copy.track
             }
         }
@@ -113,11 +113,15 @@ async fn prepare(
             .unwrap_or(item.duration());
         if let Some(copy) = &cached
             && known > 0.
-            && crate::media::check_duration(copy.seconds, known).is_err()
+            && let Err(error) = crate::media::check_duration(copy.seconds, known)
         {
             // A download can finish after a later metadata probe exposed
             // the true duration. Never seek into a known partial recording.
             cache.invalidate(&key);
+            if track.proxy != string(&settings, "music_proxy") {
+                // Retry with fresh URLs rather than opening the old route remotely.
+                return Err(Failure::Stream(error));
+            }
             cached = None;
         }
         let local = cached.is_some();
@@ -475,7 +479,7 @@ async fn attempt(
                 "YouTube is unavailable. Found this track on SoundCloud",
             ));
         }
-        let same_route = track.proxy == e.proxy;
+        let same_route = track.proxy == string(&e.s, "music_proxy");
         let current = e.current.as_mut().unwrap();
         if alternate {
             current.alternative = Some(string(&track.meta, "url").to_owned());
@@ -630,7 +634,7 @@ async fn attempt(
     // YouTube open may already have started the same job in prepare().
     let first = async {
         playback.first_output().await;
-        {
+        let same_route = {
             let mut e = inner.lock();
             if e.generation != generation {
                 return;
@@ -643,8 +647,16 @@ async fn attempt(
                 ));
             }
             e.wake();
-        }
+            track.proxy == string(&e.s, "music_proxy")
+        };
         timing(item.trace(), "first_output");
+        if !same_route {
+            // An evicted local copy must never restart a download via its former route.
+            if local && settings["normalize"] == true {
+                cache.ensure_cached_gain(&key).await;
+            }
+            return;
+        }
         cache.fetch(
             key.clone(),
             track.clone(),

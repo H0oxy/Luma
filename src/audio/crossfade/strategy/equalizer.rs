@@ -193,8 +193,7 @@ impl Treble {
         bass: [f32; 2],
         gain: [f32; 2],
         ch: usize,
-        at: usize,
-        frac: f32,
+        (at, frac): (usize, f32),
     ) {
         for side in 0..2 {
             let low = &mut self.state[side][ch];

@@ -130,6 +130,7 @@ async fn alerts(client: &reqwest::Client, sink: &Sink, token: &str) -> Result<()
     };
     feed.run(
         sink,
+        None,
         |id| {
             client
                 .post("https://www.donationalerts.com/api/v1/centrifuge/subscribe")
@@ -154,6 +155,7 @@ impl Centrifuge<'_> {
     pub async fn run(
         &self,
         sink: &Sink,
+        subscribed: Option<tokio::sync::watch::Sender<()>>,
         sign: impl Fn(&str) -> reqwest::RequestBuilder,
         mut receive: impl FnMut(&Value) -> Result<()>,
     ) -> Result<()> {
@@ -206,6 +208,9 @@ impl Centrifuge<'_> {
                 {
                     step = 3;
                     sink.connected();
+                    if let Some(ready) = &subscribed {
+                        let _ = ready.send(());
+                    }
                 } else if step == 3
                     && let Some(data) = alert(&event, self.channel)
                 {

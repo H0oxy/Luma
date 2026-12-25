@@ -293,10 +293,14 @@ fn pitches(pcm: &[[u8; FRAME]]) -> Vec<Option<Pitch>> {
     let hann: Vec<_> = (0..N)
         .map(|i| 0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / N as f32).cos())
         .collect();
-    pcm.chunks_exact(BLOCK)
+    pcm.as_chunks::<BLOCK>()
+        .0
+        .iter()
         .map(|block| {
             let mut values: Vec<f32> = block
-                .chunks_exact(DECIMATE)
+                .as_chunks::<DECIMATE>()
+                .0
+                .iter()
                 .map(|frames| {
                     frames
                         .iter()
@@ -449,12 +453,13 @@ pub(super) fn verified_sync(
             continue;
         }
         total += 1;
-        if let Some((other, _)) = nearest(incoming, hit as f64) {
-            if (other as f64) < limit && hit.abs_diff(other) <= 3 {
-                errors.push(hit.abs_diff(other));
-                first = first.min(hit);
-                last = last.max(hit);
-            }
+        if let Some((other, _)) = nearest(incoming, hit as f64)
+            && (other as f64) < limit
+            && hit.abs_diff(other) <= 3
+        {
+            errors.push(hit.abs_diff(other));
+            first = first.min(hit);
+            last = last.max(hit);
         }
     }
     if errors.len() < 3 || errors.len() * 3 < total * 2 || last - first < plan.frames / (3 * HOP) {
@@ -663,24 +668,23 @@ pub(in crate::audio::crossfade) fn choose(
                     .as_ref()
                     .zip(b.as_ref())
                     .and_then(|(a, b)| nearest(a, x).zip(nearest(b, y)))
+                    && let Some((l, r)) = old.attack(left.0).zip(new.attack(right.0))
                 {
-                    if let Some((l, r)) = old.attack(left.0).zip(new.attack(right.0)) {
-                        let speed = w.source as f64 / w.frames as f64;
-                        let shift = (r as f64 * speed).round() as isize - l as isize;
-                        if let Some(source) = w.source.checked_add_signed(shift) {
-                            let frames = (source as f64 / speed).round() as usize;
-                            if source.min(frames) >= 2 * RATE
-                                && source.max(frames) <= max
-                                && (source.max(frames)
-                                    <= crate::audio::crossfade::MAX_SECONDS as usize * RATE
-                                    || w.beats == 32)
-                                && source <= old.pcm.len()
-                                && frames + RATE / 5 <= new.pcm.len()
-                            {
-                                w.source = source;
-                                w.frames = frames;
-                                w.center = (right.0 * HOP + r) as f32 / frames as f32;
-                            }
+                    let speed = w.source as f64 / w.frames as f64;
+                    let shift = (r as f64 * speed).round() as isize - l as isize;
+                    if let Some(source) = w.source.checked_add_signed(shift) {
+                        let frames = (source as f64 / speed).round() as usize;
+                        if source.min(frames) >= 2 * RATE
+                            && source.max(frames) <= max
+                            && (source.max(frames)
+                                <= crate::audio::crossfade::MAX_SECONDS as usize * RATE
+                                || w.beats == 32)
+                            && source <= old.pcm.len()
+                            && frames + RATE / 5 <= new.pcm.len()
+                        {
+                            w.source = source;
+                            w.frames = frames;
+                            w.center = (right.0 * HOP + r) as f32 / frames as f32;
                         }
                     }
                 }
@@ -915,7 +919,13 @@ mod tests {
                 let age = phase.fract() * 60. / bpm;
                 let kick = (std::f64::consts::TAU * 78. * age).sin() * (-38. * age).exp();
                 let tone = (std::f64::consts::TAU * hz * t).sin();
-                let v = (backing * tone + kick * if beat % 4 == 0 { 10500. } else { 7000. }) as i16;
+                let v = (backing * tone
+                    + kick
+                        * if beat.is_multiple_of(4) {
+                            10500.
+                        } else {
+                            7000.
+                        }) as i16;
                 let mut f = [0u8; FRAME];
                 f[channel * 2..channel * 2 + 2].copy_from_slice(&v.to_le_bytes());
                 f

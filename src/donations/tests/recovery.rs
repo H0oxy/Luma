@@ -26,6 +26,33 @@ fn inaccessible_history_does_not_consume_a_payment_id() {
 }
 
 #[test]
+fn failed_receipt_publication_neither_queues_nor_completes_an_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    app.inner.lock().s["donation_rules"] = rules("command", "!трек");
+    let receipts = &app.donations.receipts;
+    let mut orders = app.donations.rx.lock().take().unwrap();
+    std::fs::create_dir(&receipts.path).unwrap();
+    assert!(submit(&app, "first").is_err());
+    assert!(orders.try_recv().is_err());
+    assert!(receipts.pending().is_empty());
+    std::fs::remove_dir(&receipts.path).unwrap();
+    assert_eq!(submit(&app, "first").unwrap()["accepted"], true);
+    let order = orders.try_recv().unwrap();
+    let ids = HashSet::from([order.id.as_str()]);
+    let backup = dir.path().join("previous.json");
+    std::fs::rename(&receipts.path, &backup).unwrap();
+    std::fs::create_dir(&receipts.path).unwrap();
+    assert!(receipts.complete(&ids).is_err());
+    assert!(receipts.is_pending(&order.id));
+    std::fs::remove_dir(&receipts.path).unwrap();
+    std::fs::rename(backup, &receipts.path).unwrap();
+    receipts.complete(&ids).unwrap();
+    assert!(ReceiptBook::new(dir.path()).pending().is_empty());
+    assert_eq!(submit(&app, "first").unwrap()["duplicate"], true);
+}
+
+#[test]
 fn receipt_recovery_preserves_old_ids_and_resumes_intake_without_a_restart() {
     let dir = tempfile::tempdir().unwrap();
     let file = dir.path().join("donation-receipts.json");

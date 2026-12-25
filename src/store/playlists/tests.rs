@@ -2,6 +2,82 @@ use super::*;
 use tempfile::tempdir;
 
 #[test]
+fn deleted_roulette_target_survives_as_a_missing_id_after_restart() -> Result<()> {
+    let temp = tempdir()?;
+    let index = temp.path().join("playlists.json");
+    write_json(
+        &index,
+        &json!({"active":"1","lists":[
+            {"id":"1","name":"A","tracks":[]},
+            {"id":"2","name":"B","tracks":[{"url":"old"}]}
+        ]}),
+    )?;
+    let mut lib = Library::load(temp.path());
+    lib.delete("2");
+    let mut lib = Library::load(temp.path());
+    let other = lib.create("B", false, "");
+    lib.add(&other, vec![json!({"url":"new"})]);
+    assert!(lib.get("2").is_none());
+    assert!(lib.get("1").is_some());
+    lib.delete(&other);
+    let mut lib = Library::load(temp.path());
+    assert_ne!(lib.create("B", false, ""), other);
+    assert!(lib.save_error().is_none());
+    Ok(())
+}
+
+#[test]
+fn interrupted_first_write_retries_only_with_an_empty_directory() -> Result<()> {
+    for empty in [true, false] {
+        let temp = tempdir()?;
+        let index = temp.path().join("playlists.json");
+        let dir = folder(&index);
+        fs::create_dir(&dir)?;
+        let file = dir.join("orphan.json");
+        if !empty {
+            fs::write(&file, b"other")?;
+        }
+        let lib = Library::load(temp.path());
+        assert_eq!(lib.save_error().is_none(), empty);
+        assert_eq!(index.is_file(), empty);
+        if empty {
+            assert!(Library::load(temp.path()).save_error().is_none());
+        } else {
+            assert_eq!(fs::read(&file)?, b"other");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn saving_another_playlist_repairs_a_missing_or_replaced_file() -> Result<()> {
+    for replaced in [true, false] {
+        let temp = tempdir()?;
+        let mut lib = Library::load(temp.path());
+        let a = lib.active.clone();
+        lib.add(&a, vec![json!({"url":"A"})]);
+        let b = lib.create("B", false, "");
+        let mut lib = Library::load(temp.path());
+        let file = temp.path().join("Playlists").join(&lib.files[&a].file);
+        if replaced {
+            fs::write(&file, b"external")?;
+        } else {
+            fs::remove_file(&file)?;
+        }
+        lib.add(&b, vec![json!({"url":"B"})]);
+        assert!(lib.save_error().is_none());
+        let saved = Library::load(temp.path());
+        assert!(saved.save_error().is_none());
+        assert_eq!(saved.get(&a).unwrap().tracks[0]["url"], "A");
+        assert_eq!(saved.get(&b).unwrap().tracks[0]["url"], "B");
+        if replaced {
+            assert_eq!(fs::read(file)?, b"external");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn mix_survives_restart_and_restores_edits_and_cursor_in_place() -> Result<()> {
     let temp = tempdir()?;
     let mut lib = Library::load(temp.path());

@@ -353,8 +353,11 @@ pub fn router(app: App) -> Router {
 
 async fn guard(State(port): State<u64>, req: Request, next: Next) -> Result<Response, StatusCode> {
     let h = req.headers();
-    let local =
-        |host: &str| host == format!("127.0.0.1:{port}") || host == format!("localhost:{port}");
+    let local = |host: &str| {
+        host == format!("127.0.0.1:{port}")
+            || host == format!("localhost:{port}")
+            || port == 80 && matches!(host, "127.0.0.1" | "localhost")
+    };
     if !h
         .get(header::HOST)
         .and_then(|v| v.to_str().ok())
@@ -749,9 +752,12 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
         return Ok(error(restarted()));
     }
     if fields.contains_key("obs_password")
-        && fields
-            .keys()
-            .any(|key| !matches!(key.as_str(), "obs_password" | "instance"))
+        && fields.keys().any(|key| {
+            !matches!(
+                key.as_str(),
+                "obs_password" | "expected_obs_port" | "instance"
+            )
+        })
     {
         return Ok(error(crate::i18n::text(
             "Сохраните пароль OBS отдельно от других настроек",
@@ -784,6 +790,14 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
             .ok_or(StatusCode::BAD_REQUEST)?;
         let (key, signal) = {
             let e = server.app.inner.lock();
+            if d.get("expected_obs_port")
+                .is_some_and(|port| port != &e.s["obs_port"])
+            {
+                return Ok(error(crate::i18n::text(
+                    "Порт OBS изменился. Проверьте порт перед изменением пароля.",
+                    "The OBS port changed. Check the port before changing the password.",
+                )));
+            }
             (crate::obs::credential(&e), e.obs.changed.clone())
         };
         let password = password.to_owned();
@@ -834,8 +848,11 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
         changes.insert("music_sites".into(), store::music_sites(sites));
     }
     if let Some(v) = d.get("music_proxy") {
-        let proxy = text(v).trim();
-        if !proxy.is_empty() && !proxy.starts_with("http://") {
+        let proxy = v.as_str().ok_or(StatusCode::BAD_REQUEST)?.trim();
+        if !proxy.is_empty()
+            && !(proxy.starts_with("http://")
+                && url::Url::parse(proxy).is_ok_and(|url| url.has_host()))
+        {
             return Ok(error(crate::i18n::text(
                 "Прокси — только http://хост:порт",
                 "Use the proxy format http://host:port",
@@ -879,7 +896,13 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
         if let Some(v) = d.get(k) {
             changes.insert(
                 k.into(),
-                json!(text(v).chars().take(200).collect::<String>()),
+                json!(
+                    v.as_str()
+                        .ok_or(StatusCode::BAD_REQUEST)?
+                        .chars()
+                        .take(200)
+                        .collect::<String>()
+                ),
             );
         }
     }
@@ -920,7 +943,7 @@ async fn blocked_title(app: &App, d: &Value) -> Reply {
         if d["instance"] != e.instance {
             return Ok(error(restarted()));
         }
-        if !entry.contains('/')
+        if !store::blacklist_link(entry)
             || !e.s["blacklist"]
                 .as_array()
                 .is_some_and(|list| list.iter().any(|v| v == entry))
@@ -1212,12 +1235,10 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
         return Ok(result);
     }
     if cmd.starts_with("tw_") {
-        if d.get("instance")
-            .is_some_and(|id| *id != app.inner.lock().instance)
-        {
+        if d["instance"] != app.inner.lock().instance {
             return Ok(error(restarted()));
         }
-        return Ok(match app.twitch.command(&d).await {
+        return Ok(match app.twitch.panel_command(&d).await {
             Ok(value) => response(value),
             Err(err) => error(err),
         });
@@ -1265,10 +1286,12 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
 
     let mut e = app.inner.lock();
     let old_rev = e.lib.rev;
-    if cmd == "hist_like" && d.get("library_rev").is_some_and(|rev| *rev != old_rev) {
+    if matches!(cmd, "like" | "hist_like")
+        && d.get("library_rev").is_some_and(|rev| *rev != old_rev)
+    {
         return Ok(error(crate::i18n::text(
-            "Плейлист изменился. Обновите историю",
-            "The playlist changed. Refresh your history.",
+            "Плейлист изменился. Обновите панель",
+            "The playlist changed. Refresh the panel.",
         )));
     }
     let mut result = json!({});
@@ -1334,15 +1357,7 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 let Some(url) = e.history_url(hid) else {
                     return Ok(error(restarted()));
                 };
-                let key = store::url_key(url);
-                e.s["blacklist"]
-                    .as_array()
-                    .unwrap()
-                    .iter()
-                    .filter_map(Value::as_str)
-                    .find(|s| s.contains('/') && store::url_key(s) == key)
-                    .unwrap_or(url)
-                    .to_owned()
+                url.to_owned()
             } else if adding {
                 clean(&d["entry"])
             } else {
@@ -1354,16 +1369,20 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 None
             };
             let reply = update_settings(&mut e, |s| {
-                let list = s["blacklist"].as_array_mut().unwrap();
                 if adding {
-                    if !entry.is_empty() && !list.iter().any(|v| v == &entry) {
-                        list.push(json!(entry));
-                    }
-                } else {
-                    list.retain(|v| v != &entry);
+                    store::add_blacklist_entry(s, &entry, name.as_deref());
+                    return;
                 }
-                if !adding || name.is_some() {
-                    store::set_blacklist_title(s, &entry, name.as_deref());
+                // History unblocks a track. The stop-list editor removes one exact rule.
+                let key = d.get("hid").and_then(|_| store::blacklist_key(&entry));
+                let keep =
+                    |v: &str| v != entry && (key.is_none() || store::blacklist_key(v) != key);
+                s["blacklist"]
+                    .as_array_mut()
+                    .unwrap()
+                    .retain(|v| v.as_str().is_none_or(keep));
+                if let Some(titles) = s["blacklist_titles"].as_object_mut() {
+                    titles.retain(|v, _| keep(v));
                 }
             });
             if reply.0["ok"] == true {
@@ -1372,6 +1391,9 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
             return Ok(reply);
         }
         _ => result = e.command(&d).ok_or(StatusCode::BAD_REQUEST)?,
+    }
+    if matches!(cmd, "back" | "skip") && result.get("error").is_none() {
+        result["navigation_eid"] = json!(e.navigation_target());
     }
     if old_rev != e.lib.rev {
         e.discard_stale_resume();
@@ -1554,7 +1576,7 @@ fn apply_listing(
         "truncated":truncated
     }));
     if !bare.is_empty() {
-        tokio::spawn(fill(app.clone(), pid, bare, settings));
+        tokio::spawn(fill(app.clone(), pid, bare));
     }
     if let Some(message) = e.lib.save_error() {
         return error(message);
@@ -1565,29 +1587,39 @@ fn apply_listing(
 const BACKGROUND_LIMIT: usize = 2;
 const METADATA_BATCH: usize = 32;
 
+fn pending_metadata(app: &App, pid: &str, index: usize, url: &str) -> Option<(usize, Value)> {
+    let e = app.inner.lock();
+    let index = e.lib.get(pid)?.pending_index(index, url)?;
+    music::allow(url, &e.s).ok()?;
+    Some((index, Server::route(&e)))
+}
+
 async fn fill_one(
     app: &App,
     pid: &str,
     (index, url): (usize, String),
-    settings: &Value,
 ) -> Option<(usize, String, Value)> {
     // Share two metadata slots between imports. Leave room for playback in
     // the global yt-dlp pool and recheck the playlist after waiting.
     static SLOTS: Semaphore = Semaphore::const_new(BACKGROUND_LIMIT);
     let _slot = SLOTS.acquire().await.ok()?;
-    let index = app.inner.lock().lib.get(pid)?.pending_index(index, &url)?;
-    let meta = match music::direct::metadata_for_file(&url, settings).await {
-        Some(meta) => meta,
-        None => music::meta(&url, text(&settings["music_proxy"]))
-            .await
-            .ok()?,
-    };
+    if music::direct::format(&url).is_some() {
+        let (index, settings) = pending_metadata(app, pid, index, &url)?;
+        if let Some(meta) = music::direct::metadata_for_file(&url, &settings).await {
+            return Some((index, url, meta));
+        }
+    }
+    // Both the slot wait and an unsuccessful file probe can span a route change.
+    let (index, settings) = pending_metadata(app, pid, index, &url)?;
+    let meta = music::meta(&url, text(&settings["music_proxy"]))
+        .await
+        .ok()?;
     Some((index, url, meta))
 }
 
-async fn fill(app: App, pid: String, urls: Vec<(usize, String)>, settings: Value) {
+async fn fill(app: App, pid: String, urls: Vec<(usize, String)>) {
     let pending = stream::iter(urls)
-        .map(|row| fill_one(&app, &pid, row, &settings))
+        .map(|row| fill_one(&app, &pid, row))
         .buffer_unordered(BACKGROUND_LIMIT)
         .filter_map(std::future::ready);
     save_metadata(&app.inner, &pid, pending).await;
@@ -1695,6 +1727,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn twitch_commands_require_the_instance_and_the_session_that_rendered_the_dock() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app);
+        let dock = json_response(&router, get_request("/api/twitch")).await;
+        let instance = dock["instance"].as_u64().unwrap();
+        let session = dock["session_id"].as_u64().unwrap();
+        let logout = |instance, session| {
+            post_request(
+                "/api/cmd",
+                json!({"cmd":"tw_logout","instance":instance,"session_id":session}),
+            )
+        };
+        let missing = post_request("/api/cmd", json!({"cmd":"tw_logout","session_id":session}));
+        assert_eq!(json_response(&router, missing).await["ok"], false);
+        let missing = post_request("/api/cmd", json!({"cmd":"tw_logout","instance":instance}));
+        assert_eq!(json_response(&router, missing).await["ok"], false);
+        assert_eq!(
+            json_response(&router, logout(instance + 1, session)).await["ok"],
+            false
+        );
+        assert_eq!(
+            json_response(&router, logout(instance, session)).await["ok"],
+            true
+        );
+        assert_eq!(
+            json_response(&router, logout(instance, session)).await["ok"],
+            false
+        );
+    }
+
+    #[tokio::test]
     async fn donations_are_opt_in_with_isolated_credentials_and_preview() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = App::new(dir.path());
@@ -1797,6 +1861,32 @@ mod tests {
         let mut local = pause();
         local.headers_mut().remove(header::ORIGIN);
         assert_eq!(json_response(&router, local).await["ok"], true);
+    }
+
+    #[tokio::test]
+    async fn default_http_port_only_accepts_implicit_local_ports_on_port_80() {
+        for port in [80, 8735] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, _) = App::new(dir.path());
+            app.inner.lock().s["port"] = json!(port);
+            let router = router(app);
+            for host in ["localhost", "127.0.0.1", "localhost:81", "example.test"] {
+                let mut req = post_request("/api/settings", json!({"normalize":false}));
+                req.headers_mut()
+                    .insert(header::HOST, host.parse().unwrap());
+                req.headers_mut()
+                    .insert(header::ORIGIN, format!("http://{host}").parse().unwrap());
+                let expected = if port == 80 && matches!(host, "localhost" | "127.0.0.1") {
+                    StatusCode::OK
+                } else {
+                    StatusCode::FORBIDDEN
+                };
+                assert_eq!(
+                    router.clone().oneshot(req).await.unwrap().status(),
+                    expected
+                );
+            }
+        }
     }
 
     #[tokio::test]
@@ -2358,6 +2448,30 @@ mod tests {
             );
             assert_eq!(app.inner.lock().s["blacklist"], expected);
         }
+        let short = "youtu.be/0123456789a";
+        let other = "https://example.test/other";
+        app.inner.lock().s["blacklist"] = json!([alias, "AC/DC", other]);
+        let manual = post_request("/api/cmd", json!({"cmd":"bl_add","entry":short}));
+        assert_eq!(json_response(&router, manual).await["ok"], true);
+        assert_eq!(
+            app.inner.lock().s["blacklist"],
+            json!([alias, "AC/DC", other])
+        );
+        // Existing settings may contain both spellings and cached titles.
+        {
+            let mut e = app.inner.lock();
+            e.s["blacklist"] = json!([alias, short, "AC/DC", other]);
+            e.s["blacklist_titles"] = json!({alias:"A", short:"B", other:"C"});
+            assert_eq!(e.history()["items"][0]["blocked"], true);
+        }
+        let remove = command("bl_remove", Value::Null);
+        assert_eq!(json_response(&router, remove).await["ok"], true);
+        {
+            let e = app.inner.lock();
+            assert_eq!(e.s["blacklist"], json!(["AC/DC", other]));
+            assert_eq!(e.s["blacklist_titles"], json!({other:"C"}));
+            assert_eq!(e.history()["items"][0]["blocked"], false);
+        }
         let ledger = json_response(&router, command("airtime", Value::Null)).await;
         assert_eq!(ledger["ok"], true);
         assert_eq!(ledger["sessions"], json!([]));
@@ -2365,6 +2479,37 @@ mod tests {
         assert_eq!(analysis["state"], "idle");
         assert!(save_wrapped(dir.path().into(), b"not an image").is_err());
         assert!(!dir.path().join("Wrapped").exists());
+    }
+
+    #[tokio::test]
+    async fn repeated_current_like_does_not_remove_the_song() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let song = "https://example.test/song";
+        let pid = {
+            let mut e = app.inner.lock();
+            let target = e.lib.active.clone();
+            let source = e.lib.create("Import", true, "https://example.test/list");
+            e.lib.add(&source, vec![json!({"url":song})]);
+            e.command(&json!({"cmd":"pl_play","id":source,"url":song}))
+                .unwrap();
+            target
+        };
+        let router = router(app.clone());
+        let state = json_response(&router, get_request("/api/state")).await;
+        assert_eq!(state["now"]["liked"], false);
+        let like = || {
+            post_request(
+                "/api/cmd",
+                json!({
+                    "cmd":"like", "instance":state["instance"], "eid":state["now"]["eid"],
+                    "library_rev":state["rev"]
+                }),
+            )
+        };
+        assert!(json_response(&router, like()).await["added"].is_string());
+        assert_eq!(json_response(&router, like()).await["ok"], false);
+        assert_eq!(app.inner.lock().lib.find(&pid, song), Some(0));
     }
 
     #[tokio::test]
@@ -2645,16 +2790,15 @@ mod tests {
         assert_eq!(result["added"], 1, "{result}");
         assert_eq!(result["filling"], 0);
         let other = url.replace("key=one", "key=two");
-        let settings = {
+        {
             let mut e = app.inner.lock();
             let entry = &e.lib.get(&pid).unwrap().tracks[0];
             assert_eq!(entry["url"], url);
             assert_eq!(entry["title"], "some track.wav");
             assert_eq!(entry["duration"], 1.);
             assert_eq!(e.lib.add(&pid, vec![json!({"url":other,"duration":0})]), 1);
-            e.s.clone()
-        };
-        fill(app.clone(), pid.clone(), vec![(1, other.clone())], settings).await;
+        }
+        fill(app.clone(), pid.clone(), vec![(1, other.clone())]).await;
         let e = app.inner.lock();
         let entry = &e.lib.get(&pid).unwrap().tracks[1];
         assert_eq!(entry["url"], other);
@@ -2724,6 +2868,39 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn pending_metadata_obeys_new_proxy_and_site_settings() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let pid = app.inner.lock().lib.active.clone();
+        let urls = [
+            "https://example.test/a",
+            "https://example.test/b",
+            "https://example.test/c",
+        ];
+        {
+            let mut e = app.inner.lock();
+            e.s["music_sites"] = json!(["example.test"]);
+            e.s["music_proxy"] = json!("");
+            e.lib
+                .add(&pid, urls.iter().map(|u| json!({"url":u})).collect());
+        }
+        for (index, url) in urls[..2].iter().enumerate() {
+            assert_eq!(
+                pending_metadata(&app, &pid, index, url).unwrap().1["music_proxy"],
+                ""
+            );
+        }
+        let proxy = "http://127.0.0.1:8080";
+        app.inner.lock().s["music_proxy"] = json!(proxy);
+        assert_eq!(
+            pending_metadata(&app, &pid, 2, urls[2]).unwrap().1["music_proxy"],
+            proxy
+        );
+        app.inner.lock().s["music_sites"] = json!([]);
+        assert!(fill_one(&app, &pid, (2, urls[2].into())).await.is_none());
+    }
+
+    #[tokio::test]
     async fn stale_or_duplicate_tracks_do_not_start_background_lookups() {
         use futures_util::FutureExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2747,7 +2924,7 @@ mod tests {
         assert_eq!(result.0["added"], 0);
         // Stale jobs return immediately, without awaiting an external process.
         app.inner.lock().lib.remove(&pid, url);
-        let lookup = || fill_one(&app, &pid, (0, url.into()), &Value::Null).now_or_never();
+        let lookup = || fill_one(&app, &pid, (0, url.into())).now_or_never();
         assert_eq!(lookup(), Some(None));
         app.inner
             .lock()
@@ -3049,13 +3226,16 @@ mod tests {
         let instance = app.inner.lock().instance;
         let key = crate::obs::credential(&app.inner.lock());
         let post = |data| post_request("/api/settings", data);
-        let set = post(json!({"instance":instance, "obs_password":"original"}));
+        let set =
+            post(json!({"instance":instance, "obs_password":"original","expected_obs_port":4455}));
         assert_eq!(json_response(&router, set).await["ok"], true);
         let path = dir.path().join("player.json");
         let before = std::fs::read(&path).unwrap();
         let settings = app.inner.lock().s.clone();
         for patch in [
             json!({"obs_password":"replacement", "obs_port":4557}),
+            json!({"obs_password":"replacement", "expected_obs_port":4557}),
+            json!({"obs_password":"", "expected_obs_port":4557}),
             json!({"instance":instance, "obs_password":"", "language":"en"}),
             json!({"instance":instance, "obs_password":"replacement", "unknown":null}),
         ] {
@@ -3154,6 +3334,33 @@ mod tests {
         let s = crate::store::settings(dir.path());
         assert_eq!(s["blacklist"], json!([]));
         assert!(s["blacklist_titles"][entry].is_null());
+    }
+
+    #[tokio::test]
+    async fn settings_reject_malformed_routes_without_resetting_outputs() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let post = |data| post_request("/api/settings", data);
+        let initial = json!({"music_proxy":"http://127.0.0.1:8080","device_self":"Monitor","device_stream":"Stream"});
+        assert_eq!(json_response(&router, post(initial)).await["ok"], true);
+        let saved = app.inner.lock().s.clone();
+        for invalid in [
+            json!({"music_proxy":null}),
+            json!({"device_stream":false}),
+            json!({"device_self":[]}),
+        ] {
+            let reply = router.clone().oneshot(post(invalid)).await.unwrap();
+            assert_eq!(reply.status(), StatusCode::BAD_REQUEST);
+        }
+        for invalid in ["http://", "http://localhost:bad"] {
+            assert_eq!(
+                json_response(&router, post(json!({"music_proxy":invalid}))).await["ok"],
+                false
+            );
+        }
+        assert_eq!(app.inner.lock().s, saved);
+        assert_eq!(store::settings(dir.path()), saved);
     }
 
     #[tokio::test]

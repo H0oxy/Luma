@@ -285,8 +285,14 @@ impl PreparedPair {
         {
             return None;
         }
+        // A loop also contains copied beats. Stretch alone cannot recreate it.
+        if !exact[0] && self.plan.info.get("loop_beats").is_some() {
+            return None;
+        }
         let mut plan = self.plan.clone();
-        if let Some((source, pcm)) = &mut plan.retimed {
+        if !exact[0]
+            && let Some((source, pcm)) = &mut plan.retimed
+        {
             // Never play saved PCM from a slightly shifted decoder. Apply
             // the already chosen source/target ratio to these actual frames.
             let end = tail.len().checked_sub(plan.trailing * FRAME)?;
@@ -369,6 +375,33 @@ mod tests {
         assert!(
             ready
                 .reuse_after_seek(&changed, &head, duration, 180., None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn seek_preserves_a_loop_only_with_the_original_outgoing_audio() {
+        let mut tail: Vec<u8> = (0..2 * RATE)
+            .flat_map(|i| (i as i16).wrapping_mul(67).to_le_bytes().repeat(2))
+            .collect();
+        let mut head = tail.clone();
+        let mut plan = Plan::plain(RATE).unwrap();
+        plan.info["join"] = 5.into();
+        plan.info["loop_beats"] = 1.into();
+        let beat = &tail[RATE * FRAME..3 * RATE * FRAME / 2];
+        plan.retimed = Some((RATE, beat.repeat(2).into()));
+        let ready = PreparedPair::new(plan, &tail, &head).unwrap();
+
+        head[0] ^= 1;
+        let same = ready
+            .reuse_with_tolerance(&tail, &head, 6., 6., true)
+            .unwrap();
+        assert_eq!(same.retimed, ready.plan.retimed);
+
+        tail[RATE * FRAME] ^= 1;
+        assert!(
+            ready
+                .reuse_with_tolerance(&tail, &head, 6., 6., true)
                 .is_none()
         );
     }

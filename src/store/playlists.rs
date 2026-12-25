@@ -139,6 +139,12 @@ pub(super) fn load(path: &Path) -> Result<Library> {
     let index: Index = if dir.try_exists()? {
         // Never let a damaged/missing index reinitialize a split library.
         check_path(&dir, true)?;
+        // A failed first write may have created only the empty directory.
+        if fs::symlink_metadata(path).is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+            && fs::read_dir(&dir)?.next().is_none()
+        {
+            return Ok(Library::default());
+        }
         check_path(path, false)?;
         serde_json::from_slice(&fs::read(path)?)?
     } else {
@@ -232,10 +238,13 @@ pub(super) fn prepare(lib: &Library, path: &Path) -> Result<Pending> {
     for p in &lib.lists {
         // While the old index is live its cursor must still refer to the
         // old sequence. Only unchanged lists may reuse a published name.
-        let unchanged = lib
-            .files
-            .get(&p.id)
-            .filter(|s| s.name == p.name && !lib.changed.contains(&p.id));
+        // A file moved or replaced since load cannot back a new index.
+        // Republish our snapshot under a free name, leaving external files alone.
+        let unchanged = lib.files.get(&p.id).filter(|s| {
+            s.name == p.name
+                && !lib.changed.contains(&p.id)
+                && check_path(&dir.join(&s.file), false).is_ok_and(|m| stamp(m) == s.stamp)
+        });
         let (file, stamp) = if let Some(old) = unchanged {
             (old.file.clone(), old.stamp)
         } else {

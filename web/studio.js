@@ -444,7 +444,15 @@ const Studio = (() => {
       .map(([action,ru,en])=>({name:L(ru,en),action,on:true,cooldown:10,access:action==="skip"?"mods":"all",reply:""}))};
   }
   function social(host,data,tw){
-    const c=data.config?.commands ? data.config:defaults(),r=c.roulette;
+    // Older or partially edited profiles may contain only one of the sections.
+    const c=defaults(), saved=data.config;
+    if(Array.isArray(saved?.commands)){
+      c.commands=saved.commands.filter(row=>row && typeof row==="object"&&!Array.isArray(row));
+      c.enabled=saved.enabled===true;
+    }
+    if(saved?.roulette && typeof saved.roulette==="object" && !Array.isArray(saved.roulette))
+      c.roulette={...c.roulette,...saved.roulette};
+    const r=c.roulette;
     const note=hint(""),list=h("div"),status=h("div",{class:"status",role:"status"});
     const save=button(L("Сохранить","Save"),async()=>{
       save.disabled=true;
@@ -480,7 +488,14 @@ const Studio = (() => {
     function audience(row,caption){
       const days=numberField(L("Минимум дней фолловинга","Minimum days following"),row,"follow_days",0,0,3650);
       const role=pick(access,row.access||"all",v=>{row.access=v;update();});
-      function update(){days.classList.toggle("hidden",role.value!=="followers");}
+      function update(){
+        days.classList.toggle("hidden",role.value!=="followers");
+        if(role.value!=="followers" && row.follow_days!==undefined &&
+          (!Number.isInteger(row.follow_days)||row.follow_days<0||row.follow_days>3650)){
+          delete row.follow_days;
+          days.lastChild.value="0";
+        }
+      }
       update();
       return h("div",{class:"chat-access"},field(caption,role),days);
     }
@@ -497,6 +512,7 @@ const Studio = (() => {
             options.append(field(L("Пропуск","Skip mode"),pick([["direct",L("Сразу","Instant")],["vote",L("Голосование","Vote")]],voting?"vote":"direct",v=>{
               row.vote_percent=v==="vote"?25:0;
               if(v==="vote")row.vote_min??=2;
+              else delete row.vote_min;
               update();
             })));
             if(voting)options.append(
@@ -511,6 +527,10 @@ const Studio = (() => {
         const actions=pick(slots,row.action,v=>{
           row.action=v;desc.textContent=slots.find(([k])=>k===v)[1];
           if(v==="skip")row.access="mods";
+          else {
+            delete row.vote_percent;
+            delete row.vote_min;
+          }
           update();
         });
         return h("details",{class:"chat-rule"},

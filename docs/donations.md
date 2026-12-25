@@ -98,14 +98,18 @@ The original DonatePay reader waited up to 16 seconds before seeing a
 payment. Both domains now use the same Centrifugo reader as DonationAlerts.
 Luma reads the account ID from `/api/v1/user`, requests a connection token
 from `/api/v2/socket/token` and signs the private `$public:<user ID>` channel
-for this connection. The app does not fetch payment lists while subscribed.
+for this connection. Healthy connections do not poll payment lists.
 Only donation notifications with a positive numeric ID qualify. The amount
 is `vars.sum`, the sender is `vars.name` and the request is `vars.comment`.
 The receipt includes the domain and a notification prefix to keep old
-transaction numbers distinct. After a disconnect, `/api/v1/notifications`
-resumes after the last known ID. With no ID yet, the first fallback
-response sets a baseline. Donations during a gap can then be missed.
-The fallback waits at least 16 seconds between v1 requests.
+transaction numbers distinct. After a disconnect the next subscription
+acknowledgement or failure starts one recovery pass through
+`/api/v1/notifications` from the last known ID. Live delivery continues
+while recovery retries failed writes or a full page of stale IDs. A dead
+socket can reconnect without advancing the recovery cursor. Receipts
+deduplicate overlaps. With no ID yet, the first fallback response sets a
+baseline. Donations before that baseline can be missed. The fallback
+waits at least 16 seconds between v1 requests.
 
 Donatello previously checked the list every 15 seconds or the widget every
 second. Luma now opens the widget's Socket.IO connection after establishing
@@ -154,17 +158,21 @@ every retry. The bot is trusted to report the correct amount and event ID.
 ## Delivery, queue and history
 
 Connections retry automatically. The live adapters do not import historical
-payments. Disconnected intervals can lose events. A bounded local receipt file
-keeps the most recent 4096 submitted IDs across restarts. A receipt records
-submission. Playback may still be pending. If history or the receipt file
+payments. Disconnected intervals can lose events. The local receipt file
+keeps up to 4096 terminal IDs and up to 4096 unfinished requests across
+restarts. The player syncs each replacement to disk before publishing it.
+A pending receipt records submission. If history or the receipt file
 cannot be read, the dock shows a warning. A new request or a status check
 retries the read. A local bot can retry with the same ID after recovery.
 
 On a normal exit, the player stops intake and records buffered, checking,
 queued and playing donations as **Interrupted**. These entries follow the
-usual 200-row history limit. Luma does not replay them on restart. A crash
-or a storage failure can still lose in-memory work. Check the provider
-dashboard after an interruption. Only the provider can handle refunds.
+usual 200-row history limit. Luma does not replay settled requests on
+restart. After a crash it compares pending receipts with terminal history
+and resumes unfinished requests. A normal exit also waits for an in-flight
+DonateX refresh before flushing credentials. Check the provider dashboard
+after an interruption. Only the provider can handle refunds.
+See [paid request recovery](bugs-requests-recovery.md) for failure cases.
 
 Accepted requests use the same source, stop list, duration, likes and views
 policy as points requests. By default donations are inserted ahead of waiting

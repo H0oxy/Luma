@@ -445,13 +445,17 @@ fn crossfade_mirror_keeps_queued_audio_without_advancing_the_new_clock() {
 #[test]
 fn stream_overlap_requires_verified_permission_and_a_live_route() {
     fn buffers() -> (Buffers, Buffers) {
-        let mut old = Buffers::default();
-        old.stream_required = true;
-        old.broadcast_stream = true;
-        old.mirror = Some(VecDeque::new());
+        let mut old = Buffers {
+            stream_required: true,
+            broadcast_stream: true,
+            mirror: Some(VecDeque::new()),
+            ..Default::default()
+        };
         old.pcm.extend(7000i16.to_le_bytes().repeat(RATE * 4));
-        let mut new = Buffers::default();
-        new.stream_required = true;
+        let new = Buffers {
+            stream_required: true,
+            ..Default::default()
+        };
         (old, new)
     }
     let head: VecDeque<_> = 4000i16.to_le_bytes().repeat(RATE * 6).into();

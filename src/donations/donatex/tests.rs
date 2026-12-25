@@ -72,11 +72,11 @@ async fn public_login_and_rotating_credentials_survive_restart() {
     complete(&hub.dx, link, &data, &endpoint).await.unwrap();
     assert!(complete(&hub.dx, link, &data, &endpoint).await.is_err());
     assert_eq!(link.key.borrow().as_deref(), Some("access-1"));
-    assert!(!rotate(&hub.dx, link, "access-1", &endpoint).await.unwrap());
+    assert!(!renew(hub, "access-1", &endpoint).await.unwrap());
     Arc::get_mut(hub.dx.lock().grant.as_mut().unwrap())
         .unwrap()
         .expires_at = now() + 5;
-    assert!(rotate(&hub.dx, link, "access-1", &endpoint).await.unwrap());
+    assert!(renew(hub, "access-1", &endpoint).await.unwrap());
     let stored = vault::read(&link.path).unwrap().unwrap();
     assert_eq!(stored["access_token"], "access-2");
     assert_eq!(stored["refresh_token"], "refresh-2");
@@ -132,7 +132,7 @@ async fn rotated_pair_stays_live_and_retries_only_the_vault_write_while_paused()
     })
     .await;
     let worker = hub.start();
-    assert!(rotate(&hub.dx, link, "access-1", &endpoint).await.unwrap());
+    assert!(renew(hub, "access-1", &endpoint).await.unwrap());
     server.abort();
     assert_eq!(hub.summary()["sources"]["donatex"]["unsaved"], true);
     assert_eq!(link.key.borrow().as_deref(), Some("access-2"));
@@ -141,7 +141,7 @@ async fn rotated_pair_stays_live_and_retries_only_the_vault_write_while_paused()
         credentials::read(&link.path).unwrap().unwrap()["refresh_token"],
         "refresh-1"
     );
-    assert!(!rotate(&hub.dx, link, "access-2", &endpoint).await.unwrap());
+    assert!(!renew(hub, "access-2", &endpoint).await.unwrap());
     let changes = link.key.subscribe();
     std::fs::remove_file(blocked).unwrap();
     tokio::time::timeout(Duration::from_secs(6), async {
@@ -154,6 +154,53 @@ async fn rotated_pair_stays_live_and_retries_only_the_vault_write_while_paused()
     assert!(!changes.has_changed().unwrap());
     assert_eq!(hub.summary()["sources"]["donatex"]["unsaved"], false);
     hub.shutdown(worker).await.unwrap();
+    let (restart, _) = App::new(dir.path());
+    let session = restart.donations.dx.lock();
+    let saved = session.grant.as_ref().unwrap();
+    assert_eq!(saved.access_token, "access-2");
+    assert_eq!(saved.refresh_token, "refresh-2");
+}
+
+#[tokio::test]
+async fn shutdown_waits_for_a_refresh_response_before_flushing_the_grant() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let hub = &app.donations;
+    let link = &hub.links["donatex"];
+    hub.dx.lock().save(link, 0, expired_grant()).unwrap();
+    let entered = Arc::new(tokio::sync::Notify::new());
+    let release = Arc::new(tokio::sync::Notify::new());
+    let (started, gate) = (entered.clone(), release.clone());
+    let routes = Router::new().route(
+        "/token",
+        post(move || async move {
+            started.notify_one();
+            gate.notified().await;
+            Json(json!({"access_token":"access-2","refresh_token":"refresh-2","expires_in":3600}))
+        }),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}/token", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+    hub.set_enabled(false);
+    let worker = hub.start();
+    let rotating = hub.clone();
+    let request = tokio::spawn(async move { renew(&rotating, "access-1", &endpoint).await });
+    tokio::time::timeout(Duration::from_secs(3), entered.notified())
+        .await
+        .unwrap();
+    let shutdown = hub.shutdown(worker);
+    tokio::pin!(shutdown);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(100), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert!(hub.tx.is_closed());
+    release.notify_one();
+    shutdown.await.unwrap();
+    assert!(request.await.unwrap().unwrap());
+    server.abort();
     let (restart, _) = App::new(dir.path());
     let session = restart.donations.dx.lock();
     let saved = session.grant.as_ref().unwrap();
@@ -191,7 +238,7 @@ async fn late_refresh_cannot_replace_the_new_account() {
             .unwrap();
     })
     .await;
-    assert!(rotate(&hub.dx, link, "access-1", &endpoint).await.unwrap());
+    assert!(renew(hub, "access-1", &endpoint).await.unwrap());
     server.abort();
     assert_eq!(link.key.borrow().as_deref(), Some("replacement-key"));
     assert_eq!(

@@ -122,8 +122,8 @@ fn balanced_filter_preserves_endpoints_and_limits_fader_overlap() {
     assert_eq!(moderate.curve.first(), original.first());
     assert_eq!(moderate.curve.last(), original.last());
     let at = original.len() / 2;
-    for side in 0..2 {
-        let (a, b) = (original[at][side], full.curve[at][side]);
+    for (side, &a) in original[at][..2].iter().enumerate() {
+        let b = full.curve[at][side];
         assert!((moderate.curve[at][side] - (0.65 * a + 0.35 * b)).abs() < 1e-5);
     }
     assert_eq!(moderate.info["filter_mode"], "high_both");

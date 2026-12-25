@@ -37,11 +37,10 @@ impl Engine {
         // Keep the original strings for removal, but resolve all aliases in a
         // single pass. Word filters never need a catalogue lookup.
         let mut missing: HashMap<String, Vec<&str>> = HashMap::new();
-        for entry in entries.filter(|s| s.contains('/')) {
-            missing
-                .entry(url_key(entry.trim()))
-                .or_default()
-                .push(entry);
+        for entry in entries {
+            if let Some(key) = store::blacklist_key(entry) {
+                missing.entry(key).or_default().push(entry);
+            }
         }
         let mut titles = HashMap::new();
         missing.retain(|key, aliases| {

@@ -128,14 +128,27 @@ impl Engine {
     fn persist_history(&self) -> Result<()> {
         let path = self.dir.join("history.json");
         let rescue = self.dir.join("history.pending.json");
-        // Once present, the rescue copy is authoritative across a crash.
+        // Completing a pending payment in the receipt journal depends on its
+        // final history row being durable, even if the primary file is locked.
         let recovering = rescue.try_exists()?;
+        let paid = self
+            .log
+            .iter()
+            .any(|row| row["donation_receipt"].is_string());
+        let write = |path: &Path| {
+            if paid || recovering {
+                store::write_synced_json(path, &self.log)
+            } else {
+                store::write_compact_json(path, &self.log)
+            }
+        };
+        // Once present, the rescue copy is authoritative across a crash.
         if recovering {
-            store::write_compact_json(&rescue, &self.log)?;
+            write(&rescue)?;
         }
-        if let Err(e) = store::write_compact_json(&path, &self.log) {
+        if let Err(e) = write(&path) {
             if !recovering {
-                store::write_compact_json(&rescue, &self.log).context(crate::i18n::text(
+                write(&rescue).context(crate::i18n::text(
                     "Не удалось записать и резервную копию. Решения пока только в памяти",
                     "Could not save the backup either. Request decisions are only in memory",
                 ))?;

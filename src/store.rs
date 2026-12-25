@@ -51,6 +51,15 @@ pub fn write_compact_json(path: &Path, data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+// A receipt may become the only copy of a paid request. Flush its contents
+// before publishing the replacement and before acknowledging the write.
+pub fn write_synced_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    let tmp = prepare_json(path, data, serde_json::ser::CompactFormatter)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 // Never silently replace an unreadable user library with a fresh empty playlist.
 fn load_config<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     let bytes = match fs::read(path) {
@@ -394,6 +403,39 @@ fn norm(s: &str) -> String {
     s.to_lowercase().replace('ё', "е")
 }
 
+// Match trackUrl in the panel. A slash in a name such as AC/DC is text.
+pub fn blacklist_link(entry: &str) -> bool {
+    static LINK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^https?://|^[a-z0-9_-]+(?:\.[a-z0-9_-]+)+(?::[0-9]+)?/\S*$").unwrap()
+    });
+    LINK.is_match(entry.trim())
+}
+
+pub fn blacklist_key(entry: &str) -> Option<String> {
+    blacklist_link(entry).then(|| url_key(entry.trim()))
+}
+
+pub fn add_blacklist_entry(s: &mut Value, entry: &str, title: Option<&str>) -> bool {
+    let Some(list) = s["blacklist"].as_array_mut() else {
+        return false;
+    };
+    if entry.is_empty() {
+        return false;
+    }
+    let key = blacklist_key(entry);
+    let existing = list
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|v| *v == entry || (key.is_some() && blacklist_key(v) == key));
+    let added = existing.is_none();
+    let saved = existing.unwrap_or(entry).to_owned();
+    if added {
+        list.push(json!(entry));
+    }
+    let named = title.is_some() && set_blacklist_title(s, &saved, title);
+    added || named
+}
+
 pub struct Blacklist {
     rules: Value,
     urls: HashSet<String>,
@@ -434,8 +476,8 @@ impl Blacklist {
             .filter_map(Value::as_str)
             .map(str::trim)
         {
-            if item.contains('/') {
-                urls.insert(url_key(item));
+            if let Some(key) = blacklist_key(item) {
+                urls.insert(key);
             } else if !item.trim_matches('*').is_empty() {
                 let pattern = regex::escape(&norm(item)).replace(r"\*", r"\w*");
                 let pattern = format!(r"\b{pattern}\b");
@@ -499,7 +541,7 @@ pub fn set_blacklist_title(s: &mut Value, entry: &str, title: Option<&str>) -> b
     let Some(name) = blacklist_name(entry, title) else {
         return false;
     };
-    if !entry.contains('/')
+    if !blacklist_link(entry)
         || !s["blacklist"]
             .as_array()
             .is_some_and(|list| list.iter().any(|item| item == entry))
@@ -635,7 +677,6 @@ pub struct Library {
     pub rev: u64,
     path: Option<PathBuf>,
     save_error: Option<String>,
-    next_id: u64,
     dirty: bool,
     files: HashMap<String, playlists::Saved>,
     changed: HashSet<String>,
@@ -661,13 +702,6 @@ impl Library {
             }
         };
         lib.rev = 1;
-        lib.next_id = lib
-            .lists
-            .iter()
-            .filter_map(|p| p.id.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-            .wrapping_add(1);
         if lib.lists.is_empty() {
             lib.create(crate::i18n::text("Фон", "Background"), true, "");
         } else if lib.get(&lib.active).is_none() {
@@ -773,10 +807,11 @@ impl Library {
         self.lists.iter_mut().find(|p| p.id == pid)
     }
 
-    fn allocate_id(&mut self) -> String {
+    fn allocate_id(&self) -> String {
+        // Roulette settings can outlive a deleted playlist, even across restarts.
+        // Keep existing IDs and leave the old numeric namespace unused.
         loop {
-            let id = self.next_id.to_string();
-            self.next_id = self.next_id.wrapping_add(1);
+            let id = format!("p{:032x}", rand::random::<u128>());
             if self.get(&id).is_none() {
                 return id;
             }
@@ -1165,6 +1200,21 @@ mod tests {
     }
 
     #[test]
+    fn blacklist_keeps_artist_slashes_and_recognizes_short_links() {
+        let short = "youtu.be/dQw4w9WgXcQ";
+        let long = "https://youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut s = json!({"blacklist":["AC/DC", short]});
+        assert!(banned(&s, &json!({"artist":"ac/dc"})).is_some());
+        assert!(banned(&s, &json!({"artist":"AC"})).is_none());
+        assert!(banned(&s, &json!({"url":long})).is_some());
+        assert!(!set_blacklist_title(&mut s, "AC/DC", Some("Title")));
+        assert!(add_blacklist_entry(&mut s, long, Some("Title")));
+        assert_eq!(s["blacklist"], json!(["AC/DC", short]));
+        assert_eq!(s["blacklist_titles"][short], "Title");
+        assert!(!add_blacklist_entry(&mut s, long, Some("Title")));
+    }
+
+    #[test]
     fn blacklist_edits_reuse_patterns_and_keep_the_new_match_order() {
         let song = json!({"title":"Весна и ёжик", "url":"https://example.test/song"});
         let old = Blacklist::compile(&json!(["Весна", "ёж*"]), None);
@@ -1355,6 +1405,50 @@ mod tests {
         assert_eq!(settings(dir.path())["orders_first"], true);
         write_json(&path, &json!({"orders_first":false})).unwrap();
         assert_eq!(settings(dir.path())["orders_first"], false);
+    }
+
+    #[test]
+    fn every_player_preference_survives_a_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("player.json");
+        let defaults = settings(dir.path());
+        let mut changed = json!({
+            "port": 80, "language":"en", "client_id":"test-app",
+            "music_min_views":2_000_000_000,"music_min_likes":1,"music_max_minutes":0,
+            "music_proxy":"http://127.0.0.1:1234","music_sites":[],
+            "device_self":"Monitor","device_stream":"Stream","volume_self":0.0,"volume_stream":1.0,
+            "switch_fade_ms":0,"switch_fade_manual":false,
+            "crossfade_gapless":false,"crossfade_seconds":12,"crossfade_curve":"linear",
+            "crossfade_bass":false,"crossfade_beat":false
+        });
+        let more = json!({
+            "ducking":true,"ducking_device":"Test mic","ducking_threshold":-60,
+            "ducking_reduction":30,"ducking_monitor":true,"ducking_hold_ms":4000,"ducking_release_ms":100,
+            "widget_mode":"clip","widget_theme":"poster","widget_expand":0,"normalize":false,
+            "orders_first":false,"obs_bridge":true,"obs_canvas":true,"obs_port":65535,
+            "cover_transition":false,"music_glow":true,"prefetch_count":3,
+            "blacklist":["https://youtu.be/123456789ab"],"blacklist_titles":{"https://youtu.be/123456789ab":"Song"},
+            "rewards":["one","two"]
+        });
+        changed
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        changed["switch_fade_manual_ms"] = json!(3000);
+        changed["donation_rules"] = json!({"enabled":true,"priority":false,"donatex_tests":true,
+            "mode":"command","command":"!request","ranges":[{"currency":"EUR","min":"2","max":"5.25"}]});
+        for (key, value) in defaults.as_object().unwrap() {
+            assert!(
+                changed.get(key).is_some(),
+                "Add a round-trip case for {key}"
+            );
+            assert_ne!(changed[key], *value, "{key}");
+        }
+        changed["interaction"] = json!({"enabled":false,"commands":[], "roulette":{
+            "points":false,"donations":false,"trigger":"!pick","avoid":5,"reward":"","playlist":""}});
+        changed["request_bans"] = json!([{"key":"1","name":"viewer","source":"*","until":0}]);
+        write_json(&path, &changed).unwrap();
+        assert_eq!(settings(dir.path()), changed);
     }
 
     #[test]
