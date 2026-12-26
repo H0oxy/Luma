@@ -128,3 +128,18 @@ The separate local evaluator uses NumPy and SciPy on one CPU thread after render
 The absolute duration of two simultaneous centered bands naturally favors a shorter mix. A separate audit uses four seconds around the same outgoing and incoming events, including music outside the overlap. It compares 50, 100, 400 and 1,000 ms movement against the sum of aligned dry source powers. Report the duration below the stronger source as well as added movement. Phase, spectral change and close rises remain diagnostics. Two low rises 40–160 ms apart need not be two kick drums.
 
 For blind excerpts choose the same first outgoing frame and the same final incoming frame. The dry shoulders are checked before gain matching. Moving a join changes the clip duration. The manual D reference necessarily uses different recording clocks, so listeners get matched durations around the exchange instead.
+
+## Recheck two finished excerpts
+
+The [WAV check](../tests/crossfade_audit/excerpts.py) accepts two local stereo 44.1 kHz 16-bit PCM files. Use the same Python environment as the capture audit. It needs no player, model, original source, network, or audio device. Pass the event time on each file's own clock. In the local report, case 13 compares the early return search with the manual reference.
+
+```powershell
+python tests/crossfade_audit/excerpts.py target/Luma-Research/audio/13-X.wav target/Luma-Research/audio/13-Y.wav --at 6.405260771 6.4
+python -B -m unittest discover -s tests/crossfade_audit -p test_excerpts.py -v
+```
+
+Each result includes the SHA-256 of both PCM channels together, the marker frame, a separate estimate of integrated loudness, and K-weighted channel-mean power on the two seconds immediately before and after the marker. The local measurement has 500 ms of filter pre-roll and uses every sample, including rests. The integrated estimate uses the channel sum, 400 ms windows at 100 ms steps, an absolute gate at −70 LUFS and a relative gate 10 LU below the initial gated value. Below the gate there is no integrated result. The command keeps partially filled final blocks for the PCM digest.
+
+The low-frequency check compares the channel average (L+R)/2 with the average stereo power at 25–130 Hz in consecutive 100 ms blocks. It only counts blocks above −42 dBFS. A channel fold can lose bass already present in the original production. A WAV alone cannot distinguish that from an interaction between songs. The separate source-aware diagnostic in the report uses both original recordings.
+
+This command reports Y minus X. Labels are blind. Use the saved key when computing candidate minus baseline. Use the same incoming event for both clips, even if an earlier entrance was restored. The start of overlap can mark two different musical events.

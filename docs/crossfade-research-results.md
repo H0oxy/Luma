@@ -119,3 +119,32 @@ On fresh12 A skipped 3.00 s of the entrance and 9.88 s of the ending. Of these, 
 At the same timing the two longer curves had identical incoming stems. Holding full level left 2.898 dB of incoming midrange dominance in the first 1.15 s against the 3 dB requirement. Applying the smoothstep to power left 4.27 dB of dominance and reduced the level of the last 1.1 s of resonance by 2.95 dB. Comparable bass fell from 0.86 s in A to zero. Close low attacks decreased from one to zero. The measured center overlap changed from 1.91 to 0.13 s. K-weighted steps worsened from 2.41 to 7.27 dB over 400 ms and from 1.78 to 4.55 dB over a second. The extra change beyond the dry power sum was 0.25 and 0.33 dB. The larger rise occurs around the entrance accent 3.38 s into the second recording.
 
 On fresh10 neither longer ending cleared the masking checks. The delayed echo variant protected the ending but produced 9.35 and 12.73 dB steps. The other three pairs had no qualifying continuous decay, and each simpler short release was rejected. Further automation is unsupported.
+
+## Listening files and local energy
+
+The local report contains 13 blind contrasts on 11 pairs. Cases 05 and 10 compare two bass changes with the same baseline. Case 09 compares automatic A with the preferred manual D on different recording clocks. Case 13 compares D with the earlier offline return search on the same first outgoing frame and last incoming frame. No clips or model weights belong to the repository.
+
+The first 12 cases received a post-selection check. The original, gain-matched and source-contribution measurements use two seconds on each side of a common incoming event. In case 11 the event is 23.82 s into the incoming recording and in 12 it is the accent at 3.38 s. In case 09 each version uses its own handoff. The other cases use the marked attack. All 24 listening files matched a single gain on the original stereo master within 16-bit rounding. For the 11 shared-clock contrasts the first and last seconds also matched the dry sources before gain adjustment. All control decisions stayed frozen.
+
+| Case | WAV difference before | WAV difference after | Raw difference after | Incoming gain after, A → candidate |
+| --- | ---: | ---: | ---: | ---: |
+| 01 fresh02 | −1.11 | −2.28 | −2.28 | −13.28 → 0.00 |
+| 02 fresh15 | +0.38 | −5.03 | −5.13 | −12.00 → 0.00 |
+| 03 fresh05 | +0.18 | −5.74 | −6.34 | −15.17 → +2.93 |
+| 04 dev11 | −0.56 | −5.58 | −5.58 | −18.49 → 0.00 |
+| 06 known7 | −5.15 | +2.63 | +3.33 | −22.84 → 0.00 |
+| 08 hold12 | −1.85 | −4.26 | −4.26 | −16.00 → 0.00 |
+| 11 fresh03 | +1.28 | −2.78 | −4.28 | −9.74 → 0.00 |
+| 12 fresh12 | −6.96 | −1.79 | −2.79 | −19.27 → 0.00 |
+
+Differences are candidate minus A in dB. The last column compares the individual post-limiter incoming contribution with the aligned original before excerpt gain matching. The old track dominated in A by 17–25 dB on cases 02–04. Restoring the new entry made its naturally lower level more apparent. In case 12 the new version rose 5.05 dB across the two windows. A fell 0.12 dB. In cases 05 and 10 the corresponding post-marker difference from A was only +0.15 dB despite the +5.41 dB first 100 ms bass change.
+
+In the longer case 11 excerpt mono bass loss exceeded 3 dB in 13 of 31 active blocks. The peak loss of 10.59 dB was also present in the original. None of the 797 comparable blocks in the 11 shared-clock contrasts exceeded the worse active original's loss by over 1 dB. The blocks and repeated baseline are dependent. This channel check is distinct from phase interaction between the two songs.
+
+An independent [WAV-only check](crossfade-research.md#recheck-two-finished-excerpts) on all 26 X/Y files gave a maximum absolute within-pair integrated difference of 0.0865 LU. The largest deviation from an individual FFmpeg reading reported to 0.1 LU was 0.0554 LU. The first 12 cases reproduced both local K levels and the active mono measurements at the reported precision. Subtracting before rounding instead of after can change a displayed motion by 0.0001 dB.
+
+### Direct comparison with the manual return
+
+The handoff clocks were verified separately on untreated stereo audio from −3.6 to −2.4 s and +3.5 to +4.7 s, including checks on both halves. The incoming position was frame 757638 at 44.1 kHz in D and the early return trial. The trial's outgoing position was 232 frames later, or 5.26 ms. The two 13 s excerpts differ in duration by exactly those 232 frames. Both use a constant −1.20 dB adjustment. The stereo material matches exactly for the first four seconds and from 10 ms after the drop to the end of the matched clips.
+
+In the original combined signal the search was 5.08 and 5.01 dB lower in the bass than D at −400…−300 and −300…−200 ms respectively. The difference in the last 100 ms before the drop was +0.17 dB. In the first 100 ms of the drop both reached −17.05 dBFS, within 0.01 dB of the incoming recording. The bass projection onto the two aligned originals left substantial residuals during the earlier deficit. Timing, filtering and phase cannot be separated from these two mixes alone. The result supports checking the entire pickup even when the attack timing matches. The long active trims remain ineligible for ordinary automatic playback.
