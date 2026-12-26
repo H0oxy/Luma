@@ -831,6 +831,27 @@ test("widget themes follow live state, accepted metadata and the existing audio 
   assert.equal(get("island").dataset.state,"compact");
 });
 
+test("designs with final receipts skip checking and still show the matching decision", async () => {
+  const state = {instance:1,widget:"cover",widget_theme:"deck",
+    now:{eid:1,title:"Now",playing:true,elapsed:0,duration:90}};
+  const frames = [];
+  const WidgetThemes = {mount:()=>({
+    finalOnly:true,select:()=>true,render:(view,n,playing,data)=>frames.push([view,data]),
+    sound(){},progress(){},art(){},tint(){},leaveNotice(){}
+  })};
+  const {run} = await page("widget",{"/api/state":state},{WidgetThemes});
+  run('receive({seq:1,id:2,user:"alex",status:"received",title:"raw"})');
+  assert.equal(run("cursor"),1);
+  assert.equal(frames.at(-1)[0],"expanded");
+  assert.equal(run("shownNotice"),null);
+  run('receive({seq:2,id:2,user:"alex",status:"rejected",title:"raw"})');
+  assert.equal(frames.at(-1)[1].status,"rejected");
+  run('receive({seq:3,id:3,user:"alex",status:"received"});receive({seq:4,id:3,status:"accepted",title:"Next"})');
+  assert.equal(run("notices.length"),1);
+  assert.equal(run("notices[0].title"),"Next");
+  assert.ok(!JSON.stringify(frames).includes("raw"));
+});
+
 test("settings save independent OBS effects and numeric prefetch depth, and reconnects are visible", async () => {
   const state = {instance: 3, rev:0, queue:[], notices:[],
     now:{eid:7, title:"A", artist:"Singer", duration:100, elapsed:0, reconnecting:true}};
@@ -2400,15 +2421,15 @@ test("autosave serializes changed fields, flushes typing and keeps failed edits"
   theme.value="orbit";
   const first = theme.onchange();
   theme.value="panorama"; theme.onchange();
-  theme.value="poster"; theme.onchange();
+  theme.value="deck"; theme.onchange();
   likes.value="25"; likes.oninput();
   likes.value="120"; likes.oninput();
   assert.equal(posts.length,1);
   data["/api/settings"]={ok:true};
   done({ok:true});
   await first;
-  assert.equal(theme.value,"poster");
-  assert.deepEqual(posts,[{instance:5,widget_theme:"orbit"},{instance:5,widget_theme:"poster"}]);
+  assert.equal(theme.value,"deck");
+  assert.deepEqual(posts,[{instance:5,widget_theme:"orbit"},{instance:5,widget_theme:"deck"}]);
   await timers.get(500)();
   await likes.onchange();
   assert.deepEqual(posts.slice(2),[{instance:5,music_min_likes:120}]);
@@ -3328,7 +3349,7 @@ test("widget applies canvas anchor to the visible area and resets when OBS disco
   }
 });
 
-test("the dock gallery previews all nine designs without saving on hover or changing mode", async () => {
+test("the dock gallery previews every design without saving on hover or changing mode", async () => {
   const state = {instance:17,rev:0,queue:[],notices:[],widget:"off",widget_theme:"island"};
   const data = {"/api/state":state,"/api/settings":{ok:true}};
   const mounted = [];
@@ -3345,7 +3366,7 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.equal(gallery.parentElement,get("studio-pages"));
   assert.equal(run("galleryButton"),get("designs"));
   assert.equal(get("designs")["aria-expanded"],"true");
-  assert.equal(gallery.children.length,9);
+  assert.equal(gallery.children.length,17);
   const family = ["island","mist","glass"];
   assert.deepEqual(select.options.slice(0,3).map(option=>option.value),family);
   assert.deepEqual(gallery.children.slice(0,3).map(tile=>tile.dataset.design),family);
@@ -3361,7 +3382,11 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.match(get("menu-items").children[1].textContent,/закрыть OBS/);
   assert.deepEqual(posts,[]);
   get("menu").close();
-  assert.deepEqual(mounted,["panorama","poster","orbit","ticket","cassette","xp"]);
+  assert.deepEqual(mounted,["panorama","orbit","ticket","cassette","xp",
+    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass"]);
+  const pulseGlass=gallery.children.find(tile=>tile.dataset.design==="pulse_glass");
+  assert.ok(pulseGlass.classList.contains("locked"));
+  assert.equal(pulseGlass["aria-label"],"Пульс · Стекло");
   const orbit=gallery.children.find(tile=>tile.dataset.design==="orbit");
   assert.equal(orbit["aria-label"],"Орбита");
   assert.equal(gallery.firstChild["aria-pressed"],"true");
@@ -3387,8 +3412,10 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.equal(orbit["aria-pressed"],"true");
   await orbit.onclick();
   assert.equal(posts.length,1);
-  assert.equal(mounted.length,6);
-  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"]]) {
+  assert.equal(mounted.length,14);
+  const deck=gallery.children.find(tile=>tile.dataset.design==="deck");
+  const pulseMist=gallery.children.find(tile=>tile.dataset.design==="pulse_mist");
+  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"]]) {
     get("designs").onclick();
     await tile.onclick();
     assert.deepEqual(posts.at(-1),{instance:17,widget_theme:theme});
@@ -3400,6 +3427,10 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   get("designs").onclick();
   await glass.onclick();
   assert.deepEqual(posts.at(-1),{instance:17,widget_theme:"glass"});
+  get("designs").onclick();
+  assert.ok(!pulseGlass.classList.contains("locked"));
+  await pulseGlass.onclick();
+  assert.deepEqual(posts.at(-1),{instance:17,widget_theme:"pulse_glass"});
   get("designs").onclick();
   data["/api/state"]={...state,instance:18};
   await tick();
@@ -3639,8 +3670,8 @@ test("island keeps requesters separate from long artist names in playback and no
   assert.deepEqual(credit("sub"),["заказал",user]);
 });
 
-test("poster receives both cover slots even on queue-only updates during a notice",async()=>{
-  const state={instance:1,widget_theme:"poster",widget:"cover",poster_cards:[
+test("deck receives both cover slots even on queue-only updates during a notice",async()=>{
+  const state={instance:1,widget_theme:"deck",widget:"cover",poster_cards:[
     {thumbnail:"one.jpg",request:false},{thumbnail:"two.jpg",request:false}],
     now:{eid:11,session:11,playing:true,title:"Current",duration:20,elapsed:1}};
   const frames=[];
@@ -3831,7 +3862,7 @@ test("island variants distinguish pause from seeking and show an in-place reject
 test("Orbit, Ticket and Cassette animate only visible elements during compact orders", () => {
   const source = readFileSync(join(__dirname,"../web/widget-motion.js"),"utf8");
   const motion = vm.runInNewContext(source + "\nWidgetMotion");
-  for (const theme of [2,3,4]) {
+  for (const theme of [1,2,3]) {
     for (const compact of [false,true]) {
       const active = [];
       const part = selector => ({animate(){active.push(selector);}});
@@ -3841,9 +3872,9 @@ test("Orbit, Ticket and Cassette animate only visible elements during compact or
       const accents = active.filter(s=>!s.startsWith("card "));
       if (compact) {
         assert.deepEqual(accents,[]);
-        assert.equal(new Set(active).size,theme===4 ? 3 : 2);
+        assert.equal(new Set(active).size,theme===3 ? 3 : 2);
       } else {
-        assert.deepEqual(accents,[[".radial",".stub",".reel i"][theme-2]]);
+        assert.deepEqual(accents,[[".radial",".stub",".reel i"][theme-1]]);
       }
     }
   }

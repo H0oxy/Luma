@@ -173,8 +173,12 @@ impl Removal {
         }
         let previous = e.s.clone();
         e.s["obs_bridge"] = json!(false);
-        if e.s["widget_theme"] == "glass" {
-            e.s["widget_theme"] = json!("island");
+        if crate::store::uses_glass(&e.s["widget_theme"]) {
+            e.s["widget_theme"] = if e.s["widget_theme"] == "pulse_glass" {
+                json!("pulse")
+            } else {
+                json!("island")
+            };
         }
         if e.s["device_stream"] == AUDIO {
             e.s["device_stream"] = json!("");
@@ -346,6 +350,9 @@ mod tests {
         assert_eq!(saved["device_self"], "Headphones");
         assert_eq!(saved["obs_canvas"], true);
         e.s["device_stream"] = json!("Speakers");
+        e.s["widget_theme"] = json!("pulse_glass");
+        Removal::at(dir.clone()).unwrap().finish(&mut e).unwrap();
+        assert_eq!(e.s["widget_theme"], "pulse");
         e.s["widget_theme"] = json!("ticket");
         Removal::at(dir).unwrap().finish(&mut e).unwrap();
         assert_eq!(e.s["device_stream"], "Speakers");

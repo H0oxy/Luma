@@ -102,11 +102,6 @@
   #island.glass :is(.e-sub,.prog,.by){color:#f4f4f8;text-shadow:0 1px 2px #000e,0 0 2px #000a}
   /* «Дымка» сохраняет прозрачность источника. Подложка и свет независимы от фильтра OBS. */
   #island.mist{background:transparent;box-shadow:0 0 14px -1px rgba(var(--rgb),.48)}
-  #island.mist[data-state="compact"]{width:320px;height:46px;border-radius:23px}
-  #island.mist .compact{padding:0 15px 0 8px;gap:11px}
-  #island.mist .compact .mq{font-size:13.5px;font-weight:560;letter-spacing:-.02em}
-  #island.mist .compact .bars{height:22px}
-  #island.mist .compact .bars i{min-height:3px;height:3px;width:3px;background-size:100% 22px}
   #island.mist .surface{background:linear-gradient(125deg,#d9f6ff40,#202b424a 38%,#07102188);
     text-shadow:0 1px 3px #070914cc,0 0 1px #000a}
   #island.mist .surface::before{display:none}
@@ -337,7 +332,7 @@ function renderTheme() {
     label: a.group ? $("n-sub").textContent : [$("n-label").textContent, a.user].filter(Boolean).join(" · "),
     image: $("n-cover").getAttribute("src")
   };
-  themes.render(state, trackText, moving, data, I.classList.contains("cover-motion"), posterCards);
+  themes.render(state, trackText, moving, data, I.classList.contains("cover-motion"), posterCards, I.classList.contains("paused"));
   themes.art(artwork, eid);
 }
 const fmt = s => (s = Math.max(0, Math.floor(s)), `${Math.floor(s / 60)}:${String(s % 60).padStart(2, "0")}`);
@@ -373,7 +368,7 @@ function islandEffect(name) {
   I.classList.add(name);
 }
 function render() {  // want — что нужно по треку; новый заказ ненадолго перекрывает всё
-  if (shownNotice && mode !== "off") setState("notice");
+  if (shownNotice && mode !== "off" && !(themes?.finalOnly && shownNotice.status === "received")) setState("notice");
   else if (want === "hide") hide(); else setState(want);
   if (turnPending && moving && ["compact","expanded","clip"].includes(state)) {
     turnPending = false;
@@ -753,6 +748,7 @@ function receive(a) {
   if (a.seq <= cursor) return;
   cursor = a.seq;
   if (mode === "off") return;
+  if (a.status === "received" && themes?.finalOnly) return;
   if (a.status === "removed") return dismissNotices(a.ids);
   if (!shownNotice || shownNotice.id === a.id) return notice(a);
   if (shownNotice.group?.has(a.id)) {
@@ -984,7 +980,7 @@ function applyState(s, pushed) {
       themes.tint(document.documentElement.style.getPropertyValue("--tint") || "#b59cff");
     }
   }
-  themed = themes?.select(s.widget_theme) ?? false;
+  themed = themes?.select(s.widget_theme, s.glass_active === true) ?? false;
   I.hidden = themed;
   I.classList.toggle("music-glow", s.music_glow === true);
   if (s.music_glow !== true) dimLights();
@@ -1028,6 +1024,7 @@ function applyState(s, pushed) {
   posterCards = s.poster_cards || [];
   const newTrack = n.eid !== eid;
   if (newTrack) {  // новый трек — вместе с первым звуком: название и раскрытие одновременно
+    if (themed && eid !== null && s.cover_transition !== false) themes.capture?.();
     turnPending = eid !== null;
     confirmedClip = null;
     eid = n.eid; fill(n);

@@ -18,7 +18,7 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 :host(:not([data-preview]):not([data-calm])) .frame{transition:left .32s ease,top .32s ease,translate .32s ease}
 :host([data-preview]) .frame {top:50%;translate:-50% -50%;transform-origin:center}
 :host([data-calm]) * {transition:none!important}
-:host(:not([data-calm])) .movie,:host(:not([data-calm])) .shade::before{transition:background-image .78s ease-in-out}
+:host(:not([data-calm])) .movie{transition:background-image .78s ease-in-out}
 .w{position:relative;user-select:none;pointer-events:none;isolation:isolate;color:#fff;filter:drop-shadow(0 13px 15px #110c2544);transition:opacity .32s var(--ease),transform .45s var(--spring)}
 .w .title,.w .artist,.notice strong,.notice small{display:block;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 .w .title{font:650 23px/1.26 var(--display);letter-spacing:-.026em}
@@ -26,27 +26,9 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .eq{display:flex;align-items:center}
 .eq i,.radial i{display:block;flex:none;border-radius:20px;will-change:transform;
   box-shadow:inset 0 0 0 3px rgb(255 255 255 / var(--shine,0))}
-.vcover::after,.orbArt::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;box-shadow:inset 0 0 0 1px #ffffff24,inset 0 2px 6px #ffffff0a}
+.orbArt::after{content:"";position:absolute;inset:0;border-radius:inherit;pointer-events:none;box-shadow:inset 0 0 0 1px #ffffff24,inset 0 2px 6px #ffffff0a}
 .track{height:4px;border-radius:8px;overflow:hidden;background:#ffffff24;margin-top:13px}
 .track i{display:block;width:var(--progress);height:100%;border-radius:8px;background:var(--tone)}
-.poster{width:232px;height:277px;perspective:820px}
-.stack,.vcover{position:absolute;inset:8px 0 0;width:100%;height:269px;border-radius:26px;box-shadow:0 8px 20px #0003}
-.stack{transform-origin:50% 70%;transition:transform .55s var(--spring);filter:brightness(.86);border:1px solid #ffffff36}
-.far{transform:translate(-13px,-12px) scale(.95) rotate(-8deg)}
-.near{transform:translate(13px,-8px) scale(.98) rotate(7deg)}
-.vcover{overflow:hidden;isolation:isolate;background:#161622;box-shadow:0 15px 25px #0004}
-.vcover .artwork,.shade{position:absolute;inset:0;width:100%;height:100%}
-.vcover .artwork{height:232px;mask-image:linear-gradient(black 74%,transparent)}
-/* Keep the finished print on the pixel grid. The face and stack cast their own shadows. */
-.w.poster,.w.player[data-theme="2"]{filter:none}
-.shade{background:linear-gradient(180deg,transparent 26%,#11112212 39%,#0a091359 55%,#090811aa 70%,#060719d9 100%)}
-.shade::before{content:"";position:absolute;inset:-25px;background:var(--art) 60% 83%/cover no-repeat;opacity:.73;mask-image:linear-gradient(transparent 46%,black 68%);filter:blur(22px) saturate(1.6) brightness(.42)}
-.sticker{position:absolute;right:13px;top:13px;min-width:45px;padding:5px 10px;font-size:13px;font-weight:560;text-align:center;border-radius:15px;box-shadow:inset 0 0 0 1px #ffffff24;background:#080912a1;backdrop-filter:blur(12px)}
-.caption{position:absolute;inset:auto 16px 14px;text-shadow:0 2px 8px #0007}
-.caption .title{font-size:23px}
-.caption .artist{font-size:15px;color:#efeff6da}
-.poster .eq{height:31px;margin-top:10px}
-.poster .title[data-long]{font-size:18px}.poster .artist[data-long]{font-size:14px}
 .orbit{width:298px;height:263px;display:flex;align-items:center;justify-content:flex-start;flex-direction:column}
 .sphere{height:210px;width:210px;position:relative;flex:none;isolation:isolate}
 /* Keep the light behind the face. The circular meter needs clear dark gaps between rays. */
@@ -139,8 +121,8 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .player .toastCard{color:inherit;gap:14px;padding:10px 20px 10px 12px}
 .player .toastCard strong{font-size:18px}
 .player .toastCard img{width:56px;height:56px;border-radius:16px}
-.has-request .player:not([data-theme="2"],.xp,.panorama){height:80px!important;width:430px!important;border-radius:40px}
-.has-request .player:not([data-theme="2"],.xp,.panorama)>:not(.notice){display:none}
+.has-request .player:not(.xp,.panorama){height:80px!important;width:430px!important;border-radius:40px}
+.has-request .player:not(.xp,.panorama)>:not(.notice){display:none}
 [data-theme="3"] .toastCard{background:#fffcff;color:#241e37}
 [data-theme="3"] .toastCard :is(small,svg){color:#71439c}
 [data-theme="3"] .toastCard img{border-radius:50%}
@@ -204,56 +186,6 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .panorama.miniCard .toastCard{padding-right:12px}
 .panorama.miniCard .toastCard small{font-size:12px}
 .panorama.miniCard .toastCard strong{font-size:15px}
-
-/* Poster · a small instant print or a full-bleed motion poster. */
-[data-theme="2"].miniCard{width:252px;height:73px}
-[data-theme="2"].clipCard{width:270px;height:371px}
-.photoPile,.photoPile img,.photoFace{position:absolute;inset:0;width:100%;height:100%;border-radius:21px}
-.photoPile img{transform:rotate(5deg) translate(10px,-5px);filter:brightness(.84);background:#292134}
-.photoPile img[data-upcoming="1"]{transform:rotate(-6deg) translate(-9px,-8px)}
-.photoFace{overflow:hidden;background:#171421;box-shadow:0 4px 14px #09071855}
-.photoFace .movie{object-fit:cover}
-.photoBottom{position:absolute;inset:auto 0 0;padding:94px 17px 18px;background:linear-gradient(transparent,#0b07148c 26%,#0b0714f5 69%,#0b0714)}
-.photoBottom .pTime{position:absolute;bottom:338px;right:13px;font-size:12px;padding:4px 9px;background:#141124bd;backdrop-filter:blur(16px);border-radius:30px}
-.photoBottom .eq{height:32px;margin-top:10px}
-.clipCard .photoBottom .pCover{display:none}
-.miniCard :is(.photoFace,.photoPile img){border-radius:5px}
-.miniCard .photoPile img{transform:rotate(4deg) translate(6px,-2px);border:1px solid #efe3cd}
-.miniCard .photoPile img[data-upcoming="1"]{transform:rotate(-4deg) translate(-6px,-3px)}
-.miniCard .photoBottom{position:relative;padding:7px;display:grid;grid-template-columns:58px minmax(0,1fr);grid-template-rows:1fr 10px;column-gap:11px;align-items:center;background:#fffbef;color:#211b22;height:100%}
-.miniCard .photoBottom .eq{height:14px;margin:0 3px 1px 0;--played:#342731;--future:#c6bdb2;--marker:#cf5028}
-.miniCard .photoBottom .pCover{grid-row:span 2;height:58px;align-self:start;box-shadow:none;border-radius:2px}
-.miniCard .photoBottom .pTime{display:none}
-.miniCard .photoBottom .title{font-size:16px;font-weight:720}
-.miniCard .photoBottom .artist{font-size:12px;font-weight:520}
-
-/* The request is another print in the pile. Keep the playing face underneath. */
-.poster .notice,[data-theme="2"] .notice{inset:8px 0 0;overflow:visible;border-radius:26px;perspective:840px}
-[data-theme="2"] .notice{inset:0;border-radius:21px}
-.poster .toastCard,[data-theme="2"] .toastCard{display:block;position:absolute;inset:0;
-  background:#15141e;box-shadow:0 12px 24px #04051050;isolation:isolate;color:#fff;padding:0;
-  transform-origin:14% 50%;backface-visibility:hidden}
-.poster .toastCard img,[data-theme="2"] .toastCard img{position:absolute;inset:0;width:100%;height:100%;border-radius:0;z-index:-2}
-.poster .toastCard::before,[data-theme="2"] .toastCard::before{content:"";position:absolute;inset:0;z-index:-1;
-  background:linear-gradient(180deg,#0b091542,transparent 30%,#100c1991 58%,#090716fa 100%);
-  box-shadow:inset 0 0 0 1px #ffffff36;border-radius:inherit}
-:is(.poster,[data-theme="2"]) .toastCard span{position:absolute;inset:0;padding:16px;display:flex;flex-direction:column;justify-content:end}
-.frame :is(.poster,[data-theme="2"]) .toastCard strong{font:700 21px/1.16 var(--display);
-  white-space:normal;display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow-wrap:anywhere;letter-spacing:-.03em}
-.frame :is(.poster,[data-theme="2"]) .toastCard small{position:absolute;left:13px;top:13px;padding:5px 11px 6px 29px;
-  max-width:calc(100% - 26px);border-radius:20px;background:#fffcf4f2;color:#15121d;font:650 13px/1.2 var(--ui)}
-.frame :is(.poster,[data-theme="2"]) .toastCard svg{position:absolute;left:21px;top:19px;color:#0f674f;width:15px;height:15px;stroke-width:3}
-.toastCard em{margin-top:7px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font:600 14px/1.3 var(--ui);color:#fffce6}
-.toastCard em:empty{display:none}
-[data-theme="2"].miniCard .notice{border-radius:5px}
-[data-theme="2"].miniCard .toastCard{background:#fffbef;color:#241e27}
-[data-theme="2"].miniCard .toastCard::before{display:none}
-[data-theme="2"].miniCard .toastCard img{inset:7px;width:58px;height:58px;border-radius:2px}
-[data-theme="2"].miniCard .toastCard span{padding:5px 8px 5px 75px;justify-content:center}
-[data-theme="2"].miniCard .toastCard small{position:static;max-width:100%;padding:0 0 1px 15px;color:#705037;background:none;font-size:11px}
-[data-theme="2"].miniCard .toastCard strong{font-size:15px;-webkit-line-clamp:1}
-[data-theme="2"].miniCard .toastCard em{color:#5f4b43;margin-top:1px;font-size:12px}
-[data-theme="2"].miniCard .toastCard svg{left:75px;top:14px;width:12px;height:12px}
 
 /* Orbit · video plays inside the radial spectrum. */
 [data-theme="3"].miniCard{width:306px;height:77px;display:flex;align-items:center;justify-content:center;gap:9px}
@@ -464,27 +396,16 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .xp.miniCard .toastCard strong{font-size:14px;display:block;white-space:nowrap}
 .xp.miniCard .toastCard svg{width:20px;height:20px;padding:3px}
 
-.vcover,.photoFace{z-index:1}
 .leaving{pointer-events:none;z-index:5}
 .w .line{display:block;max-width:100%;overflow:hidden;white-space:nowrap}
 .w .line span{display:inline-block}
 :host(:not([data-calm])) .w .line.overflow{mask-image:linear-gradient(90deg,#000 calc(100% - 14px),transparent)}
 .toastCard[data-state="rejected"] :is(small,svg){color:#ffa0a0}
-:is(.orbit,.cassette,.ticket,[data-theme="2"],[data-theme="3"],[data-theme="4"],[data-theme="5"]) .toastCard[data-state="rejected"] :is(small,svg){color:#ac2531}
+:is(.orbit,.cassette,.ticket,[data-theme="3"],[data-theme="4"],[data-theme="5"]) .toastCard[data-state="rejected"] :is(small,svg){color:#ac2531}
 .toastCard[data-state="checking"] svg{color:inherit}
 .toastCard img,.toastCard svg{flex:none}
 .toastCard span{display:block}
 .eq {gap:3px}
-.poster .eq,.photoBottom .eq{position:relative;justify-content:space-between;gap:0;contain:layout;
-  --played:color-mix(in srgb,var(--tone) 55%,white);--future:#edeaf689;--marker:#fff}
-.poster .eq i,.photoBottom .eq i{width:3px;min-height:3px;border-radius:10px;
-  background:var(--played);box-shadow:none;will-change:auto;transition:height 45ms linear}
-.poster .eq .faded,.photoBottom .eq .faded{background:var(--future)}
-.miniCard .photoBottom .eq i{width:2px;min-height:2px}
-.poster .eq::after,.photoBottom .eq::after{content:"";position:absolute;left:var(--progress);top:50%;
-  translate:-50% -50%;width:7px;height:7px;border-radius:50%;background:var(--marker);
-  box-shadow:0 0 0 1px #18101b80,0 0 7px var(--played);transition:left .25s linear}
-.miniCard .photoBottom .eq::after{width:5px;height:5px;box-shadow:0 0 0 1px #fff8}
 .frame .track i {transition:width .25s linear}
 .w .artist:empty {display:none}
 .w .pText {min-width:0}

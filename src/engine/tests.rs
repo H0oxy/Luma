@@ -14,7 +14,7 @@ fn enqueue(e: &mut Engine, n: u8) -> u64 {
 }
 
 #[test]
-fn poster_preserves_slots_priority_and_privacy_without_advancing() {
+fn deck_preserves_slots_priority_and_privacy_without_advancing() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());
     let mut e = app.inner.lock();
@@ -25,10 +25,12 @@ fn poster_preserves_slots_priority_and_privacy_without_advancing() {
     e.lib.add(&pid, vec![track(1), song, track(3)]);
     e.take_next();
     assert!(e.widget_snapshot().get("poster_cards").is_none());
-    e.s["widget_theme"] = json!("poster");
     let empty = json!({"thumbnail":"","request":false});
     let next = json!({"thumbnail":"https://example.com/song.jpg","request":false});
-    assert_eq!(e.widget_snapshot()["poster_cards"], json!([next, empty]));
+    for theme in ["jelly", "deck"] {
+        e.s["widget_theme"] = json!(theme);
+        assert_eq!(e.widget_snapshot()["poster_cards"], json!([next, empty]));
+    }
     enqueue(&mut e, 4);
     e.orders[0].origin = Origin::Manual;
     e.orders[0].meta["thumbnail"] = json!("file:///private");

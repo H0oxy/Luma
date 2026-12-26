@@ -582,17 +582,24 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 .design[data-design=xp] .design-art{background:radial-gradient(ellipse 96% 50% at 75% 114%,#6faa32 66%,transparent 67%),
  radial-gradient(ellipse 116% 60% at 5% 114%,#9cca4c 68%,transparent 69%),linear-gradient(#347ade,#a9ddf9);border-radius:13px 13px 0 0}
 .design[data-design=mist]{--wash:#899ea8}
+.design[data-design=deck]{--wash:#7b638d}
+.design[data-design=snapshot]{--wash:#96705e}
+.design[data-design=turntable]{--wash:#986135}
+.design[data-design=garden]{--wash:#57794a}
+.design[data-design=jelly]{--wash:#25667d}
+.design[data-design=cat]{--wash:#ae6338}
+.design[data-design^=pulse]{--wash:#533471}
+.design[data-design=pulse]{grid-column-start:1;--anchor:12%}
+.design[data-design=pulse_mist]{--anchor:50%}
+.design[data-design=pulse_glass]{--anchor:88%}
+.design[data-design=pulse_mist] .design-art,.design[data-design=pulse_glass] .design-art{
+  background:linear-gradient(125deg,#2c558f,#795e99 55%,#41578d);border-radius:13px 13px 0 0}
 .design[data-design=mist] .design-art{background:linear-gradient(130deg,#d4e5e9a1,#52627652 50%,#837483b0);border-radius:13px 13px 0 0}
 .design[data-design=mist] .design-island,.island.mist{
   background:linear-gradient(125deg,#d9f6ff40,#202b424a 38%,#07102188);
   box-shadow:0 0 14px -1px rgb(var(--art) / .48);text-shadow:0 1px 3px #070914aa,0 0 1px #0007}
 .design[data-design=mist] .design-island::before,.island.mist::before{opacity:.08}
-.design[data-design=mist] .design-island{display:flex;align-items:center;padding:2cqw 4cqw 2cqw 2.4cqw;gap:3cqw;border-radius:20cqw}
-.design[data-design=mist] .design-island img{width:9.5cqw;height:9.5cqw;border-radius:2.4cqw;flex:none}
-.design[data-design=mist] .design-island .col{min-width:0;margin-inline:auto}
-.design[data-design=mist] :is(.design-clock,small){display:none}
 .design[data-design=mist] .wave,.island.mist .wave{filter:drop-shadow(0 1px 1px #11142475)}
-.design[data-design=poster]{--wash:#a96288}
 .design[data-design=orbit]{--wash:#45589b}
 .design[data-design=ticket]{--wash:#b75633}
 .design[data-design=cassette]{--wash:#a88150}
@@ -615,15 +622,15 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
    transform:perspective(620px) scale(calc(.5 * var(--lift))) rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg))}
  .design.inspecting .design-face{transition-duration:.2s,.28s}
 }
-/* В узком доке три варианта островка остаются рядом, остальные идут парами. */
+/* В узком доке подложки Островка и Пульса идут тройками, остальные дизайны парами. */
 @container (width < 510px){
  #widget-gallery{grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
  .design{grid-column:span 2}
- .design:nth-child(n+4){grid-column:span 3;height:calc(clamp(78px,27cqw,136px) + 35px);--anchor:12%}
- .design:nth-child(n+4):nth-child(odd){--anchor:88%}
- .design:nth-last-child(3){--pivot:50%}
- .design:nth-child(-n+3) .design-label{justify-content:center;text-align:center;padding:0 4px;height:30px;font-size:12px;line-height:1.1}
- .design:nth-child(-n+3) .design-label svg{position:absolute;top:6px;left:6px;width:15px;height:15px}
+ .design[data-design=pulse]{grid-column:1 / span 2}
+ .design:nth-child(n+4):not([data-design^=pulse]){grid-column:span 3;height:calc(clamp(78px,27cqw,136px) + 35px);--anchor:12%}
+ .design:nth-child(n+4):nth-child(odd):not([data-design^=pulse]){--anchor:88%}
+ .design:is(:nth-child(-n+3),[data-design^=pulse]) .design-label{justify-content:center;text-align:center;padding:0 4px;height:30px;font-size:12px;line-height:1.1}
+ .design:is(:nth-child(-n+3),[data-design^=pulse]) .design-label svg{position:absolute;top:6px;left:6px;width:15px;height:15px}
 }
 @container (max-width:270px){
  #widget-gallery{gap:7px}.design-label{padding:5px 8px 8px;font-size:12px}
@@ -1241,8 +1248,11 @@ body:has(#mini.show) .page{padding-bottom:36px}
           <div class="pref-box" id="set-controls">
             <label class="pref-pick">Оформление<select id="s-widget-theme">
               <option value="island">Островок</option><option value="mist">Дымка</option><option value="glass">Жидкое стекло</option>
-              <option value="panorama">Панорама</option><option value="poster">Постер</option><option value="orbit">Орбита</option>
+              <option value="panorama">Панорама</option><option value="orbit">Орбита</option>
               <option value="ticket">Билет</option><option value="cassette">Кассета</option><option value="xp">Windows XP</option>
+              <option value="deck">Колода</option><option value="snapshot">Снимок</option><option value="turntable">Винил</option>
+              <option value="garden">Сад</option><option value="jelly">Медуза</option><option value="cat">Мурлыка</option>
+              <option value="pulse">Пульс</option><option value="pulse_mist">Пульс · Дымка</option><option value="pulse_glass">Пульс · Стекло</option>
             </select></label>
             <label class="check"><input type="checkbox" id="s-cover-transition" checked><span>Анимации обложек и переходов</span></label>
             <label class="check"><input type="checkbox" id="s-music-glow"><span>Свечение в такт музыке
@@ -1675,6 +1685,7 @@ function tiltTile(tile, event) {
   style.setProperty("--y", y*100+"%");
 }
 const islandDesign = name => ["island","mist","glass"].includes(name);
+const glassDesign = name => name==="glass" || name==="pulse_glass";
 function islandSample(host) {
   const img = h("img",{alt:""}), title = h("b",{class:"cut"}), artist = h("small",{class:"cut"});
   let lastArt;
@@ -1740,7 +1751,7 @@ function refreshGallery() {
   const name = (!edit?.error && edit?.body.widget_theme) || S?.widget_theme || "island";
   for (const tile of tiles) {
     tile.button.setAttribute("aria-pressed",String(tile.name===name));
-    if (tile.name==="glass") {
+    if (glassDesign(tile.name)) {
       tile.button.classList.toggle("locked",!S?.bridge?.glass);
       tile.button.title=S?.bridge?.glass?tr("Жидкое стекло"):S?.bridge?.installed?bridgeInfo():tr("Требуется Luma Bridge");
     }
@@ -1749,7 +1760,7 @@ function refreshGallery() {
 }
 function chooseDesign(name) {
   if (S?.instance == null || !galleryButton) return;
-  if (name==="glass" && !S.bridge?.glass) return bridgePrompt("glass");
+  if (glassDesign(name) && !S.bridge?.glass) return bridgePrompt("glass");
   const previous = edits.get("widget_theme");
   const saved = name !== (S.widget_theme || "island") || previous
     ? queueEdit(gallery,"widget_theme",name,0) : null;
@@ -2259,7 +2270,7 @@ function renderNow(s) {
   }
   const themed = themePreview?.select(s.widget === "off" ? "island" : s.widget_theme);
   if (themed) {
-    themePreview.render("compact", n || {title:"Luma"}, !!n?.playing, null, s.cover_transition !== false, s.poster_cards);
+    themePreview.render("compact", n || {title:"Luma"}, !!n?.playing, null, s.cover_transition !== false, s.poster_cards, !!s.paused && !!n);
     themePreview.art(coverSrc);
     themePreview.progress(n?.elapsed || 0, n?.duration || 0);
   }
@@ -4131,7 +4142,7 @@ for (const [id,key] of Object.entries({
   const number = ["views","likes","max"].includes(id);
   const change = delay => {
     const v = String(field.value).trim();
-    if (key==="widget_theme" && v==="glass" && !S?.bridge?.glass) {
+  if (key==="widget_theme" && glassDesign(v) && !S?.bridge?.glass) {
       field.value=S?.widget_theme || "island";
       return bridgePrompt("glass");
     }
@@ -4169,7 +4180,7 @@ function bridgeInfo(s=S) {
   if (s.obs_status==="hidden") return tr("Включите видимость виджета в активной сцене OBS.");
   if (s.obs_status==="missing") return tr("Нет виджета в активной сцене. Если он уже добавлен, проверьте видимость и вынесите его из группы.");
   if (!b.glass) return tr("Поместите виджет целиком на холст без группы, поворота и обрезки. Оставьте одну копию каждого размера.");
-  if (s.widget_theme==="glass" && !b.drawing) return tr("Жду кадр виджета. Проверьте, что источник полностью внутри холста.");
+  if (glassDesign(s.widget_theme) && !b.drawing) return tr("Жду кадр виджета. Проверьте, что источник полностью внутри холста.");
   return tr("Виджет найден на холсте. Доступно «Жидкое стекло».");
 }
 
@@ -4187,7 +4198,7 @@ function updateBridge(s) {
   const missing=b.api && s.obs_status==="missing";
   $("bridge-install").classList.toggle("hidden",!!b.online && !missing);
   text("bridge-install",missing?tr("Добавить виджет"):b.installed?tr("Проверить"):tr("Подключить"));
-  const ready=b.online && b.api && b.shader && b.glass && !missing && (s.widget_theme!=="glass" || b.drawing);
+  const ready=b.online && b.api && b.shader && b.glass && !missing && (!glassDesign(s.widget_theme) || b.drawing);
   $("widget-notice").classList.toggle("hidden",!!ready);
   $("widget-ready").classList.toggle("hidden",!ready);
   $("widget-ready").title=$("bridge-state").textContent;

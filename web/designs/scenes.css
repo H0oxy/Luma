@@ -1,0 +1,173 @@
+/* Jellyfish. The swimming silhouette and the picture are independently positioned. */
+.jelly {
+  --highlight: #6ef7ff; --secondary: #c1eef6; --ink: #f0ffff;
+  --edge: 0px; --radius: 12px; --lower: 97px;
+  text-shadow: 0 2px 6px #051123cb; filter: none;
+}
+.jelly .card { background: none; box-shadow: none }
+.jelly .screen {
+  box-shadow: 0 0 0 1px #bafaffce,0 0 19px #42f6ff42,0 9px 24px #111e3b52;
+}
+.jelly .info { gap: 5px }
+.jelly .info strong { font-size: 28px; letter-spacing: -.7px; font-weight: 570 }
+.jelly .info span { font-size: 16px; letter-spacing: .55px }
+.jelly .details { padding: 8px 18px 26px 8px }
+.jelly .timeline { inset: auto 14px 4px 8px }
+.jelly .progress { height: 2px; background: #98fcff57 }
+.jelly .progress b { background: linear-gradient(90deg,#57e6ff,#e2adff); box-shadow: 0 0 8px #52ffff }
+.jelly .progress b::after {
+  content:""; position: absolute; right: -5px; top: -4px; width: 9px; height: 9px; border-radius: 100%;
+  background: white; box-shadow: 0 0 11px 3px #30f9ff;
+}
+.swimmer { position: absolute; z-index: 1; pointer-events: none; animation: swim 4.65s ease-in-out infinite }
+@keyframes swim { 0%,100% { transform: translate(-4px,4px) rotate(4deg) } 50% { transform: translate(4px,-6px) rotate(12deg) } }
+.jellyfish {
+  width: 100%; overflow: visible;
+  filter: drop-shadow(0 0 5px #93f4ff77) drop-shadow(0 0 17px #35b1ff77);
+}
+.bell { transform-origin: 66px 62px }
+.jelly.clip .swimmer { width: 84px; right: -8px; bottom: -29px }
+.jelly.clip .timeline { right: 100px }
+.jelly.clip .lower {
+  background: radial-gradient(ellipse at 42% 31%,#111d36aa,transparent 71%);
+}
+.jelly.clip .request { padding-inline: 5px 102px }
+.jelly .request .seal { color: #f2feff; border-color: #83faff }
+.jelly .request[data-state=rejected] .seal { border-color: currentColor }
+.bubbles { position: absolute; inset: 0; pointer-events: none }
+.bubbles i {
+  position: absolute; right: calc(-4% + var(--n)*1.8%); bottom: calc(3px + var(--n)*5px);
+  width: calc(6px + var(--n)*1px); aspect-ratio: 1;
+  background: radial-gradient(circle at 31% 21%,white,transparent 25%),radial-gradient(circle,#63a4ff0d 34%,#8dfcff70);
+  box-shadow: inset 1px 1px 2px #e0ffff7a; border-radius: 50%;
+  animation: rise calc(4.5s + var(--n)*.33s) linear infinite;
+  animation-delay: calc(var(--n)*-2.31s);
+}
+@keyframes rise {
+  0% { opacity:0; transform: translateY(3px) scale(.5) }
+  31% { opacity:.9; transform: translate(-9px,-32px) }
+  65% { opacity:.6; transform: translate(9px,-67px) }
+  100% { opacity:0; transform: translateY(-122px) scale(1.45) }
+}
+.jelly.art { width: 420px; --lower: 113px }
+.jelly.art .card { display: flex; flex-direction: column; align-items: center }
+.jelly.art .screen {
+  width: 291px; border-radius: 50%; padding: 7px;
+  border: 2px solid #c9fcffcf;
+  box-shadow: 0 0 0 6px #73e5ff29,0 0 0 7px #affdff77,0 0 34px #59edffa3,0 0 83px #374fff6b;
+}
+.jelly.art .screen::after {
+  content: ""; position: absolute; inset: 0; border-radius: 50%;
+  background: radial-gradient(ellipse at 30% 11%,#f3ffff88,transparent 23%);
+  box-shadow: inset 5px 4px 19px #fff9,inset -8px -15px 32px #6c64e4ad;
+}
+.jelly.art .lower { width: 84% }
+.jelly.art .details { text-align: center; padding: 17px 0 27px }
+.jelly.art .timeline { inset-inline: 4px }
+.jelly.art .swimmer { width: 129px; right: -2px; top: 135px; rotate: -13deg }
+.jelly.art .bubbles { bottom: 150px }
+.jelly.mini { width: 378px; --lower: 76px }
+.jelly.mini .swimmer { width: 85px; left: -9px; top: -18px; rotate: -21deg }
+.jelly.mini .bubbles { inset: 20px auto 0 13px; width: 84px }
+.jelly.mini .details,.jelly.mini .request { padding: 1px 10px 0 98px }
+.jelly.mini .request { gap: 7px }
+.jelly.mini .request .info strong { font-size: 18px }
+.jelly.mini .request .info span { font-size: 14px }
+.jelly.mini .request .small { display: none }
+.jelly.mini .info strong { font-size: 23px }
+.jelly.mini .elapsed { font-size: 18px }
+.jelly.mini .lower::after {
+  content:""; position:absolute; bottom: -3px; inset-inline: 86px 10px; height: 8px;
+  background: linear-gradient(90deg,#86fcff var(--played),#70c6ff55 var(--played));
+  mask: radial-gradient(circle,#000 0 2.5px,transparent 3px) 0 center/14px 8px;
+}
+.jelly .object { width: 38%; aspect-ratio: .75; rotate:-12deg }
+[data-bg=light] .widget.jelly { --ink:#192848; --secondary:#183c5b; --highlight: #136091; text-shadow: none }
+[data-bg=light] .jelly.clip .lower { background: none }
+[data-bg=light] .jelly .seal { color: #16395b; border-color: currentColor }
+
+/* Tabby. The paws land on the rim, clear of the picture. */
+.cat {
+  --ink: #4a281f; --secondary: #754d3b; --highlight: #b94a20; --edge: 16px;
+  --radius: 34px; --lower: 103px;
+}
+.cat .card {
+  border: 4px solid #50291e; background: #fff0cf;
+  box-shadow: inset 0 0 0 5px #ffbd66, 0 5px 0 #50291e;
+}
+.cat.clip .card { padding-top: 21px }
+.cat .screen { outline: 3px solid #50291e }
+.tabby {
+  position: absolute; z-index: 1;
+  width: 146px; height: 101px; top: -86px; left: calc(50% - 73px); pointer-events: none;
+}
+.kitten { width: 100%; transform-origin: 50% 82% }
+.cat-eyes { transform-origin: 87px 71px; animation: blink 5.2s ease-out infinite }
+@keyframes blink { 0%,43%,47%,100% { scale: 1 } 45%,46% { scale: 1 .05 } }
+.dream,.sleep { display: none }
+.paused .dream,.paused .sleep { display: block }
+.paused .cat-eyes { display: none }
+.sleep {
+  font: bold 29px/1 "Segoe UI",sans-serif; position: absolute; color: #fff2c2;
+  right: -14px; top: -7px; transform: rotate(14deg); text-shadow: 0 2px 3px #50291e;
+}
+.sleep::before { content:"z"; font-size: 15px; position: absolute; top: 21px; right: 12px }
+.paw { width: 25%; position: absolute; left: -1%; bottom: -3%; transform-origin: 50% 30% }
+.paw:nth-child(3) { left: auto; right: -1% }
+.tail {
+  width: 71px; position: absolute; right: -49px; bottom: 21px;
+  transform-origin: 19% 91%; animation: purr 3.8s ease-in-out infinite;
+}
+@keyframes purr { 0%,100% { transform: rotate(-7deg) } 60% { transform: rotate(11deg) } }
+.cat .details { padding: 4px 13px 31px; text-align: center }
+.cat .info strong { font-family: "Trebuchet MS",system-ui,sans-serif; font-size: 25px; font-weight: 800 }
+.cat .info span { font-weight: 600 }
+.fishline {
+  position: absolute; inset: auto 12px 12px; display: flex; align-items: center; gap: 18px;
+}
+.string {
+  position: relative; flex: 1; height: 6px; border-radius: 6px;
+  background: linear-gradient(90deg, #ed7e2e var(--played), #e4c39f var(--played));
+}
+.fish { position: absolute; width: 33px; left: var(--played); top: 50%; translate: -50% -50%; color: #c75424; animation: wiggle 1.65s ease infinite }
+@keyframes wiggle { 0%,100% { rotate: 8deg } 50% { rotate: -9deg } }
+.cat .seal { background: #ffaa4d; color:#4e251b; border-color:#4e251b }
+.cat .request[data-state=rejected] .seal { color: #81232b; background:#ffbead }
+.cat.art { width: 350px; --lower: 96px }
+.cat.art .card {
+  padding: 19px 24px 0; border-radius: 55px 55px 32px 32px;
+  background: linear-gradient(90deg,#ffad58 5%,#ffbc74 50%,#ffad58 95%);
+}
+.cat.art .lower {
+  background: #fff1cd; margin: 0 -12px 10px;
+  border-radius: 12px 12px 23px 23px;
+}
+.cat.art .screen { border-radius: 35px 35px 5px 5px; margin-bottom: 12px }
+.cat.art .tail { width: 99px; right: -64px; bottom: 26px }
+.cat.art .paw { bottom: -103%; width: 32%; left: -66%; rotate: 94deg }
+.cat.art .paw:nth-child(3) { left: auto; right: -66%; rotate:-94deg }
+.cat.mini { width: 380px; --lower: 72px }
+.cat.mini .card {
+  border-radius: 55px 46px 24px 40px;
+  background: linear-gradient(90deg,#ffa344 20%,#ffc26c 57%,#ff9635);
+  box-shadow: 0 4px 0 #422419;
+}
+.cat.mini .tabby { width: 111px; height: 77px; top: -8px; left: -16px }
+.cat.mini .paw { bottom: -20%; left: 35% }
+.cat.mini .paw:nth-child(3) { left: auto; right: -220% }
+.cat.mini .tail { width: 51px; right: -32px; bottom: 10px }
+.cat.mini .details,.cat.mini .request { padding: 0 5px 0 91px; text-align: left; gap: 6px }
+.cat.mini .info strong { font-size: 22px }
+.cat.mini .info span { color: #572e20 }
+.cat.mini .request .small { display:none }
+.cat.mini .bars { gap: 4px; rotate: -8deg }
+.cat.mini .bars i { width: 5px; background: #a34420 }
+.cat.mini .sleep { top: -15px }
+.cat .object { width: 61%; height: 82% }
+.cat .object .tabby { width: 100%; height: 100%; left: 0; top: 0 }
+.object .cat-eyes { animation: none }
+.object .paw { bottom: 1% }
+.thumb .object :is(.jellyfish,.kitten,.paw) { height: auto; stroke: none; fill: initial }
+@media (prefers-reduced-motion: reduce) {
+  .jelly .bubbles i { opacity: .4 }
+}

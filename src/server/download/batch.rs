@@ -332,6 +332,24 @@ mod tests {
     }
 
     #[test]
+    fn hyphenated_artist_and_unresolved_title_have_unambiguous_results() {
+        let route = json!({"music_sites":["youtube.com"]});
+        let song =
+            json!({"artist":"North-East","title":"Echo","url":"https://youtu.be/abcdefghijk"});
+        for query in ["North-East — Echo", "Echo - NORTH-EAST"] {
+            assert_eq!(matches(query, vec![song.clone()], &route).unwrap().len(), 1);
+        }
+        let err = matches("Missing — North-East", vec![song], &route).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            i18n::text(
+                "Нет точного совпадения. Проверьте название или укажите ссылку.",
+                "No exact match. Check the title or enter a link."
+            )
+        );
+    }
+
+    #[test]
     fn exact_recordings_only_and_no_arbitrary_first_match() {
         let route = json!({"music_sites":["youtube.com","soundcloud.com"]});
         let song =

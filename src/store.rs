@@ -96,6 +96,10 @@ pub fn widget_mode(value: &Value) -> bool {
     )
 }
 
+pub fn uses_glass(value: &Value) -> bool {
+    matches!(value.as_str(), Some("glass" | "pulse_glass"))
+}
+
 pub fn widget_theme(value: &Value) -> bool {
     matches!(
         value.as_str(),
@@ -104,11 +108,19 @@ pub fn widget_theme(value: &Value) -> bool {
                 | "glass"
                 | "mist"
                 | "panorama"
-                | "poster"
                 | "orbit"
                 | "ticket"
                 | "cassette"
                 | "xp"
+                | "deck"
+                | "snapshot"
+                | "turntable"
+                | "garden"
+                | "jelly"
+                | "cat"
+                | "pulse"
+                | "pulse_mist"
+                | "pulse_glass"
         )
     )
 }
@@ -246,6 +258,10 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
                     "prefetch_count" => value.as_u64().is_some_and(|n| (3..=5).contains(&n)),
                     "language" => crate::i18n::valid(&value),
                     "widget_mode" => widget_mode(&value),
+                    "widget_theme" if value == "poster" => {
+                        value = json!("deck");
+                        true
+                    }
                     "widget_theme" if value == "vinyl" => {
                         value = json!("panorama");
                         true
@@ -1537,8 +1553,32 @@ mod tests {
         assert_eq!(upgraded["widget_theme"], "panorama");
         assert_eq!(upgraded["widget_mode"], "mini");
         assert!(!widget_theme(&json!("vinyl")));
-        for name in ["panorama", "mist", "xp"] {
+        write_json(
+            &path,
+            &json!({"widget_theme":"poster","widget_mode":"clip"}),
+        )
+        .unwrap();
+        let upgraded = settings(dir.path());
+        assert_eq!(upgraded["widget_theme"], "deck");
+        assert_eq!(upgraded["widget_mode"], "clip");
+        assert!(!widget_theme(&json!("poster")));
+        for name in [
+            "panorama",
+            "mist",
+            "xp",
+            "deck",
+            "snapshot",
+            "turntable",
+            "garden",
+            "jelly",
+            "cat",
+            "pulse",
+            "pulse_mist",
+            "pulse_glass",
+        ] {
             assert!(widget_theme(&json!(name)));
+            write_json(&path, &json!({"widget_theme":name})).unwrap();
+            assert_eq!(settings(dir.path())["widget_theme"], name);
         }
     }
 

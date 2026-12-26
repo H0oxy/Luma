@@ -1,0 +1,296 @@
+/* Measurements are in a 480 px preview. The gallery scales it to fit the stage. */
+.widget {
+  --ink: #fff;
+  --secondary: #ffffffc4;
+  --highlight: #dcc3ff;
+  --edge: 11px;
+  --radius: 30px;
+  --lower: 113px;
+  width: 480px;
+  position: relative;
+  color: var(--ink);
+  isolation: isolate;
+  user-select: none;
+  filter: drop-shadow(0 14px 21px #06061652);
+}
+.card, .back {
+  border-radius: var(--radius);
+  background: #232135;
+  box-shadow: inset 0 0 0 1px #ffffff38,0 6px 12px #0807182e;
+}
+.card { position: relative; padding: var(--edge) var(--edge) 0 }
+.screen {
+  position: relative;
+  width: 100%; aspect-ratio: 16/9;
+  background: #0c0b13;
+  overflow: hidden;
+  border-radius: calc(var(--radius) - var(--edge));
+}
+.screen > * { position: absolute; inset: 0; width: 100%; height: 100%; display: block; object-fit: contain }
+.screen:has(video:not([hidden])) { border-radius: 0 }
+.lower { position: relative; height: var(--lower) }
+.details, .request {
+  position: absolute; inset: 0;
+  display: flex; align-items: center;
+  gap: 14px; padding: 5px 13px 29px;
+}
+.info { flex: 1; min-width: 0; display: grid; gap: 3px; line-height: 1.17 }
+.info strong { font-size: 24px; font-weight: 670; letter-spacing: -.6px }
+.info span { font-size: 16px; font-weight: 450; color: var(--secondary) }
+.info > * { white-space: nowrap; overflow: hidden; text-overflow: ellipsis }
+.small { width: 56px; height: 56px; object-fit: cover; object-position: 79% center; border-radius: 12px }
+.timeline {
+  position: absolute; inset: auto 14px 14px;
+  display: flex; align-items: center; gap: 12px;
+}
+time { font-variant-numeric: tabular-nums; font-size: 14px; font-weight: 500; color: var(--secondary) }
+.progress {
+  height: 4px; background: color-mix(in srgb,currentColor 20%,transparent);
+  flex: 1; border-radius: 4px; position: relative;
+}
+.progress b {
+  display: block; position: relative; height: 100%; border-radius: inherit;
+  background: var(--highlight); width: var(--played,34%);
+}
+.bars { display: flex; align-items: center; height: 42px; gap: 3px; margin-right: 5px }
+.bars i { width: 4px; min-height: 4px; height: 35%; border-radius: 6px; background: var(--highlight) }
+.request { padding: 0 19px }
+.seal {
+  flex: none;
+  color: var(--highlight);
+  display: grid; place-items: center; width: 44px; height: 44px;
+  border: 2px solid; border-radius: 50%;
+}
+.seal svg { width: 24px; height: 24px; display: block }
+.widget.paused *, .widget.paused ::before, .widget.paused ::after { animation-play-state: paused !important }
+.paused .details .info > span { font-size: 0 }
+.paused .details .info > span::after { content: "Ⅱ  Пауза"; font: 600 15px/1.3 "Segoe UI", sans-serif; letter-spacing: .3px }
+.widget.art { width: 390px }
+.art .screen { aspect-ratio: 1 }
+.art .cover { object-fit: cover }
+.widget.mini { width: 406px; --lower: 82px }
+.mini .screen { display: none }
+.mini .card { padding-top: 0 }
+.mini .details { padding-block: 0 }
+.mini .timeline { display: none }
+.mini .info strong { font-size: 21px }
+.mini .info span { font-size: 15px }
+.mini .small { width: 49px; height: 49px }
+.mini .bars { gap: 2px }
+.mini .bars i { width: 3px }
+
+/* The two cards in the stack carry the next two covers in queue order. */
+.deck .back {
+  position: absolute; width: 96%; height: 97%; left: 2%; top: -3%;
+  object-fit: cover;
+  border: 1.5px solid #ffffff80;
+}
+.deck .near { transform: translate(-3%, -1%) rotate(-7deg); object-position: left }
+.deck .far { transform: translate(3%, -1%) rotate(7deg); object-position: right }
+.deck .card {
+  background: linear-gradient(125deg,#2c2a43 8%,#211d31 56%,color-mix(in srgb,var(--tone) 23%,#1d172b));
+  box-shadow: inset 0 0 0 1px #ffffff55,0 4px 13px #09061566;
+}
+.deck .info strong { font-size: 25px }
+.deck .bars i { background: linear-gradient(#ffe2f8,#b59cff); box-shadow: 0 0 10px #dca2ff2e }
+.deck .progress b { background: linear-gradient(90deg,#ba98ff,#ffb7d4) }
+.deck .progress b::after {
+  content: ""; position: absolute; right: -4px; top: -2px; width: 8px; height: 8px;
+  border-radius: 50%; background: #ffe4f2;
+}
+.deck.mini .back { height: 90%; top: 0 }
+.deck.mini .near { transform: translate(-3%, -5%) rotate(-3deg) }
+.deck.mini .far { transform: translate(3%, -5%) rotate(3deg) }
+
+/* Brushed walnut deck, grooved LP and moving-coil meter */
+.vinyl { --radius: 17px; --edge: 12px; --highlight: #f0ad55; --ink: #fff0d6; --secondary: #e4cda9 }
+.vinyl .card, .vinyl .object {
+  background: repeating-linear-gradient(2deg,#0002 0 1px,transparent 1px 5px,#ffeeb810 6px 7px,transparent 9px 16px),
+              linear-gradient(100deg,#75422b,#a3663b 17%,#5f301c 74%,#935432);
+  box-shadow: inset 1px 2px 2px #ffc98399,inset -2px -3px 4px #32170e,0 4px #361e16;
+}
+.vinyl .lower { padding-block: 10px }
+.vinyl .lower > div { inset: 9px 0 11px; background: linear-gradient(#38332e,#1e1b19); border-radius: 6px; box-shadow: inset 0 2px 6px #000b,0 1px #ffefc875 }
+.vinyl .details { padding: 4px 14px 19px 110px }
+.vinyl .timeline { left: 111px; bottom: 8px }
+.vinyl .info strong, .garden .info strong { font-family: Georgia,serif; font-weight: 500; font-size: 26px }
+.vinyl .info strong { font-style: italic }
+.turntable { position: absolute; left: 9px; top: 5px; width: 84px; height: 84px }
+.record {
+  position: absolute; width: 100%; aspect-ratio: 1; border-radius: 50%;
+  background: repeating-radial-gradient(#05050666 0 1px,transparent 1.4px 2.8px),
+    conic-gradient(#101015,#65616b 14%,#08080a 25%,#16161a 43%,#060609 50%,#747078 64%,#101013 78%,#101015);
+  box-shadow: 0 2px 5px #000a,inset 0 0 0 2px #161518,0 0 0 1px #9998;
+}
+.record i {
+  position: absolute; inset: 31%; border-radius: 50%;
+  background: radial-gradient(circle,#262023 0 9%,#fce5cc 10% 16%,transparent 17%),linear-gradient(120deg,#e77735 44%,#ffb750 45% 60%,#c95623 61%);
+  animation: rpm 3.3s linear infinite;
+}
+@keyframes rpm { to { rotate: 360deg } }
+.arm {
+  position: absolute; top: 2px; right: -5px; height: 49px; width: 5px;
+  transform-origin: 50% 4px; rotate: 26deg; background: linear-gradient(90deg,#757273,#fff8e4,#bbb);
+  box-shadow: 1px 1px 3px #000; border-radius: 6px; transition: rotate .5s;
+}
+.arm::before,.arm::after { content:""; position: absolute; inset: -2px -4px auto; height: 13px; border-radius: 50%; background: #b7ad99 }
+.arm::after { inset: auto -2px -5px; background: #ffd594; border-radius: 2px }
+.paused .arm { rotate: -5deg }
+.gauge { width: 86px; background: radial-gradient(#ffe9a7,#eda354); border-radius: 6px; box-shadow: inset 0 0 9px #652806 }
+.needle { transform-origin: 46px 51px }
+.vinyl.mini .lower > div { inset-block: 6px }
+.vinyl.mini .turntable { width: 60px; height: 60px }
+.vinyl.mini .arm { height: 36px }
+.vinyl.mini .details { padding-left: 90px }
+
+/* Paper, masking tape and the pen stroke */
+.print {
+  --radius: 5px; --edge: 17px; --ink: #27212b; --secondary: #655764;
+  --highlight: #da4e57; --lower: 105px;
+}
+.print .card, .print .object {
+  background: repeating-linear-gradient(20deg,#79562404 0 1px,transparent 1px 3px),#fffaf0;
+  box-shadow: 0 2px #d3cbc0,0 8px 18px #24122836;
+}
+.print .screen { border-radius: 1px }
+.print.clip .tape { top: -23px }
+.tape {
+  position: absolute; top: -19px; width: 31%; height: 32px; left: 34%; z-index: 1;
+  background: repeating-linear-gradient(91deg,#fff1 0 2px,transparent 2px 3px),#e6d3acdc;
+  transform: rotate(-5deg);
+  clip-path: polygon(0 0,100% 0,98% 17%,100% 29%,98% 49%,100% 62%,98% 80%,100% 100%,0 100%,2% 80%,0 60%,2% 40%,0 21%,2% 10%);
+}
+.print .details { padding-inline: 8px }
+.print .info strong, .print .info span { font-family: "Segoe Print","Comic Sans MS",cursive; font-weight: 650 }
+.print .info { gap: 1px; rotate: -2deg }
+.print .timeline { inset: auto 8px 10px }
+.print .progress { height: 2px }
+.heart { width: 52px; color: #e15460; margin-right: 12px; transform: rotate(12deg) }
+.heart path { stroke-dasharray: 1 }
+
+.print.mini .tape { height: 21px; top: -12px }
+
+/* Botanical frame */
+.garden {
+  --ink: #fff8da; --secondary: #deedce; --highlight: #f0d26c;
+  --edge: 15px; --radius: 47px; --lower: 104px;
+}
+.garden .card,.garden .object {
+  background: linear-gradient(135deg,#799468,#254e45 54%,#263d32);
+  border: 2px solid #c0d0a6; box-shadow: inset 0 0 0 5px #28493a,inset 0 0 0 6px #dce8b47d;
+  border-radius: 60px 19px 60px 19px;
+}
+.garden .screen { border-radius: 44px 6px 20px 6px }
+.garden.clip .sprig:not(.opposite) { width: 65px; left: -26px; top: -21px }
+.sprig { position: absolute; width: 87px; height: 80px; z-index: 1; left: -19px; top: -16px; pointer-events: none }
+.leaves { position: absolute; width: 100%; filter: drop-shadow(0 1px 3px #16241060) }
+.sprig.opposite { inset: auto -15px -15px auto; transform: rotate(180deg) }
+.daisy { width: 45px; aspect-ratio: 1; display: block; position: relative; animation: sway 5s ease-in-out infinite }
+@keyframes sway { 50% { rotate: 23deg } }
+.daisy i,.daisy::after { position: absolute; background: #fffadc; border-radius: 100%; box-shadow: 0 2px 4px #63572545 }
+.daisy i { height: 51%; width: 25%; left: 37.5%; transform-origin: 50% 98% }
+.daisy::after { content: ""; inset: 34%; background: #ffc148 }
+.sprig .daisy { position: absolute; left: 4%; top: 0; width: 64% }
+.garden .details { padding: 0 28px 29px; text-align: center }
+.garden .details .daisy { width: 27px; position: absolute; left: 34px; transform: rotate(-13deg) }
+.garden .timeline { inset: auto 54px 15px 20px }
+.garden .progress { height: 2px }
+.garden .progress b::after { content: ""; position: absolute; height: 12px; width: 7px; top: -10px; right: 0; border-radius: 90% 0; background: #cadd89; transform: rotate(27deg) }
+.garden .request { padding-inline: 46px 57px }
+.garden .small { border-radius: 100% }
+.garden.mini .sprig { width: 60px; height: 55px }
+.garden.mini .details .daisy { display: none }
+.garden.mini .details { padding-block: 0 }
+
+/* Three phase-shifted traces */
+.pulse { --radius: 14px; --edge: 6px; --lower: 114px; --highlight: #8efaff; --secondary: #c3bbdd }
+.pulse .card, .pulse .object {
+  background: linear-gradient(#0b0815,#100b21) padding-box,linear-gradient(108deg,#61fcfe,#a690ff,#ff83f7) border-box;
+  border: 2px solid transparent;
+  box-shadow: -7px -2px 25px #0ae4f83b,8px 4px 24px #d747ff45;
+}
+.pulse .details { padding: 4px 15px 46px }
+.pulse .info strong { font-weight: 500; letter-spacing: 1px }
+.pulse .elapsed { color: #81f7ff; font-size: 20px; font-variant-numeric: tabular-nums }
+.wave { position: absolute; left: 3%; bottom: 9px; width: 94%; height: 48px; stroke-width: 2; filter: drop-shadow(0 0 5px #77bffa) }
+.pulse .progress { position: absolute; inset: auto 13px 7px; height: 2px }
+.pulse .progress b { background: linear-gradient(90deg,#61fcfe,#ed8df9); box-shadow: 0 0 10px #d75aff }
+.pulse.mini .wave { width: 33%; left: 41%; bottom: 17px }
+.pulse.mini .details { padding-block: 0 6px }
+.pulse.mini .details .info { flex: 0 0 38% }
+.pulse.mini .elapsed { margin-left: auto }
+
+/* Theme picker, independently sized so the silhouettes stay distinct. */
+.thumb > div { container-type: inline-size; display: grid; place-items: center }
+.object { position: relative; width: 65%; aspect-ratio: 1.5; filter: drop-shadow(0 3px 4px #05041255) }
+.object img { display: block; width: 100%; height: 100%; object-fit: cover; position: absolute }
+.deck .object { width: 49%; aspect-ratio: 1.28; transform: translateY(3%) }
+.deck .object img { border-radius: 6cqw; border: 1px solid #fff9 }
+.deck .object .near { transform: translateX(-19%) rotate(-12deg) }
+.deck .object .far { transform: translateX(19%) rotate(12deg) }
+.vinyl .object { width: 64%; aspect-ratio: 1.6; background: none; box-shadow: none }
+.object .sleeve { width: 65%; border-radius: 2cqw; transform: rotate(-6deg); object-position: 54% }
+.object .record { right: 0; width: 64%; top: -1% }
+.object .record i,.object .daisy,.object .heart path { animation: none }
+.print .object { width: 39%; aspect-ratio: .88; rotate: -9deg; border-radius: 2px }
+.print .object img { width: 86%; height: 71%; top: 6%; left: 7% }
+.object .tape { top: -10%; height: 21%; width: 47%; left: 28% }
+.object .heart { position: absolute; width: 16%; bottom: 4%; right: 6%; margin: 0 }
+.garden .object { width: 54%; border-radius: 14cqw 3cqw; box-shadow: none; border-width: 1px }
+.garden .object img { inset: 7%; width: 86%; height: 86%; border-radius: 11cqw 3cqw }
+.object .sprig { width: 53%; height: 78%; left: -18%; top: -15% }
+.object .sprig.opposite { inset: auto -16% -16% auto }
+.pulse .object { width: 67%; aspect-ratio: 2; border-radius: 6cqw; border-width: 1px }
+.object .wave { height: 80%; bottom: 10%; stroke-width: 7; filter: drop-shadow(0 0 2px #87bbff) }
+
+/* A spinning label makes the playing record track the actual cover. */
+.record i { overflow: hidden }
+.record img { width: 100%; height: 100%; object-fit: cover; object-position: 76%; opacity: .93 }
+.record i::after {
+  content: ""; position: absolute; inset: 43%; border-radius: 100%;
+  box-shadow: 0 0 0 2px #e3dcc7; background: #312829;
+}
+.print .seal { border-radius: 6px; border-style: dashed }
+.garden .seal { border-style: dotted }
+.garden .petals { position: absolute; inset: 0; pointer-events: none; z-index: 2 }
+.petals b { position: absolute; background: #fff3cc; width: 15px; height: 9px; border-radius: 100% 0; opacity: 0 }
+.petals b:nth-child(odd) { background: #e3eaa1 }
+.request[data-state=rejected] .seal { color: #ff9aab }
+.print .request[data-state=rejected] .seal { color: #ba2547 }
+.request .info strong { font-size: 22px }
+.widget .request .info span { font-size: 15px }
+.request[data-state=rejected] .small { display: none }
+.widget .request[data-state=rejected] .info strong { font-size: 19px }
+.garden .request { top: 2px }
+
+/* Mist leaves the backdrop sharp. Glass diffuses it under a polished edge. */
+.pulse:not([data-material=solid]) {
+  filter: none; --secondary: #eef4ff; text-shadow: 0 1px 3px #0e1020cc,0 0 3px #0006;
+}
+.pulse[data-material=mist] .card {
+  background: linear-gradient(118deg,#c7e9ff38,#1822365e 33%,#0b102275);
+  border: 1px solid #d5faff45;
+  box-shadow: 0 0 24px -6px #87dbffab, inset 0 1px 0 #ffffff36;
+}
+.pulse[data-material=glass] .card {
+  --bevel: inset 0 1.5px #ffffffcc, inset 1px 0 2px #cdf8ff99, inset 0 -2px 2px #e4dfff9c,
+    inset -3px -4px 11px #b0dbff40, inset 0 6px 19px #fff3;
+  background: linear-gradient(145deg,#ecfaff55,#16203952 46%,#171c344a);
+  border: 2px solid #ebfbff59;
+  box-shadow: var(--bevel), 0 10px 24px #070d2440;
+  backdrop-filter: blur(17px) saturate(1.7);
+}
+.pulse:not([data-material=solid]) .card { padding: 9px 9px 0 }
+.pulse.mini:not([data-material=solid]) .card { padding-block: 0 }
+.pulse .lower { overflow: hidden }
+.pulse .sweep {
+  position: absolute; inset: 0;
+  background: linear-gradient(110deg, transparent 22%, #6df9ff3d 46%, #fff6 50%, #eba1ff30 54%, transparent 78%);
+  pointer-events: none; opacity: 0;
+}
+[data-bg=light] .pulse:not([data-material=solid]) {
+  --ink: #190f3a; --secondary: #38285a; --highlight: #4813c1; text-shadow: none;
+}
+[data-bg=light] .pulse:not([data-material=solid]) .elapsed { color: var(--ink) }
+[data-bg=light] .pulse:not([data-material=solid]) .wave { filter: brightness(.54) saturate(1.5) }
+[data-bg=light] .pulse:not([data-material=solid]) .request[data-state=rejected] .seal { color: #76203c }
