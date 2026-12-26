@@ -42,7 +42,7 @@ def attack(render, position):
     for band in BANDS:
         rows = render.frames[band]
         out[band] = {}
-        for offset, length in ((-10, 10), (0, 10), (0, 25), (0, 40)):
+        for offset, length in ((-25, 25), (-10, 10), (-5, 5), (0, 5), (0, 10), (0, 25), (0, 40)):
             lo = event + offset
             if lo < 0 or lo + length > len(rows):
                 raise ValueError("Incomplete attack window")
@@ -161,5 +161,6 @@ def evaluate(base: Render, trial: Render):
         why.add("no_clear_problem_solved")
     return sorted(why), {
         "time_ms": time_ms, "delta": delta, "base": left, "trial": right,
+        "low_mix_delta": {w: difference(w) for w in (-250, -100, -50, 50, 100, 250, 400)},
         "duration_base": before, "duration_trial": after,
     }

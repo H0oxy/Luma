@@ -34,6 +34,7 @@ fn filters_and_bands_leave_the_faders_and_clocks_identical() {
         "eq_shift",
         "eq_focus",
         "eq_carry",
+        "eq_tight",
         "eq_steep",
     ] {
         let mut p = study.apply(&base, mode).unwrap();
@@ -69,6 +70,7 @@ fn shift_is_local_monotonic_and_needs_a_verified_attack() {
         "eq_at",
         "eq_focus",
         "eq_carry",
+        "eq_tight",
         "eq_steep",
         "flat_late",
         "flat_lp",
@@ -101,7 +103,7 @@ fn retain_existing_pickups_and_measured_upper_band_curves() {
         near: false,
         attack: Some(0.45),
     };
-    for mode in ["eq_carry", "eq_steep", "eq_shift"] {
+    for mode in ["eq_carry", "eq_tight", "eq_steep", "eq_shift"] {
         let mut p = study.apply(&base, mode).unwrap();
         p.record_envelope();
         for (u, v) in p.curve.iter().zip(&base.curve) {
@@ -112,6 +114,38 @@ fn retain_existing_pickups_and_measured_upper_band_curves() {
             assert_eq!(row(&p), row(&base));
         }
     }
+}
+
+#[test]
+fn tight_exchange_preserves_the_preceding_note_then_finishes_before_the_hit() {
+    let base = plan();
+    let study = Study {
+        near: false,
+        attack: Some(0.45),
+    };
+    let early = study.apply(&base, "eq_carry").unwrap();
+    let tight = study.apply(&base, "eq_tight").unwrap();
+    let mut previous = [0., 1.];
+    let n = tight.curve.len() - 1;
+    for (i, &[a, b, x, y]) in tight.curve.iter().enumerate().take(n).skip(1) {
+        let before = 2250. - i as f64 * 5000. / n as f64;
+        if before > 70. {
+            assert_eq!(tight.curve[i], base.curve[i]);
+        }
+        if before < 10. {
+            assert_eq!(tight.curve[i], early.curve[i]);
+        }
+        let rel = [x / a, y / b];
+        assert!(rel[0] >= previous[0] - 1e-5 && rel[1] <= previous[1] + 1e-5);
+        assert!(x <= early.curve[i][2] + 1e-5 && y + 1e-5 >= early.curve[i][3]);
+        previous = rel;
+    }
+    let advance = tight.info["advance_ms"].as_f64().unwrap();
+    assert!((10.0..70.).contains(&advance));
+    assert_eq!(
+        tight.info["gate_before_attack_ms"],
+        serde_json::json!([70, 10])
+    );
 }
 
 #[test]

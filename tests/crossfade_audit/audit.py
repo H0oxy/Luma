@@ -9,17 +9,18 @@ import time
 for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[variable] = "1"
 
-from decision import VARIANTS, choose
+from decision import EQ_VARIANTS, VARIANTS, choose, compare_eq
 from measure import Render, digest, pcm
 
 
-def audit(pair: Path, baseline: Path):
+def audit(pair: Path, baseline: Path, compare_only=False):
     start = time.perf_counter()
     outgoing, incoming = (pcm(pair / (name + ".s16")) for name in ("outgoing", "incoming"))
     baseline_digest = digest(baseline)
     renders = {}
     manifest = {}
-    for name in VARIANTS:
+    variants = EQ_VARIANTS if compare_only else VARIANTS
+    for name in variants:
         folder = pair / "auditions" / name
         skipped = folder / "skip.json"
         if skipped.exists():
@@ -38,13 +39,17 @@ def audit(pair: Path, baseline: Path):
         manifest[name] = digest(folder / "mix.json")
         if (folder / "retimed.s16").exists():
             render.metrics["retimed_sha"] = digest(folder / "retimed.s16")
-        if name == "eq_carry" and render.metrics.get("retimed_sha") != renders["base"].metrics.get("retimed_sha"):
+        if name.startswith("eq_") and render.metrics.get("retimed_sha") != renders["base"].metrics.get("retimed_sha"):
             raise ValueError("Retimed source changed between EQ probes")
         renders[name] = render
 
     measured = time.perf_counter()
-    result = choose(renders, outgoing, incoming)
-    result["protocol"] = "R14"
+    if compare_only:
+        result = compare_eq(renders, outgoing, incoming)
+        result["protocol"] = "R16"
+    else:
+        result = choose(renders, outgoing, incoming)
+        result["protocol"] = "R14"
     result["base_sha"] = baseline_digest
     result["sources"] = {s: digest(pair / (s + ".s16")) for s in ("outgoing", "incoming")}
     result["reports"] = manifest
@@ -71,6 +76,7 @@ def verify(result, saved):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--compare-eq", action="store_true", help="Compare early and tight bass exchanges only")
     parser.add_argument("--variants", action="store_true", help="Print LUMA_PAIR_AUDITION and exit")
     parser.add_argument("pair", nargs="?", type=Path, help="Directory containing both PCM edges and auditions")
     parser.add_argument("--baseline", type=Path, help="Original mix.s16 for these inputs")
@@ -79,14 +85,14 @@ def main():
     group.add_argument("--verify", type=Path, help="An earlier audit of this same capture")
     args = parser.parse_args()
     if args.variants:
-        print(",".join(VARIANTS))
+        print(",".join(EQ_VARIANTS if args.compare_eq else VARIANTS))
         return
     if not (args.pair and args.baseline and (args.output or args.verify)):
         parser.error("Provide the pair directory, --baseline and either --output or --verify")
     if args.output and args.output.exists():
         parser.error("Output already exists")
     try:
-        result = audit(args.pair, args.baseline)
+        result = audit(args.pair, args.baseline, args.compare_eq)
         if args.verify:
             verify(result, json.loads(args.verify.read_text(encoding="utf-8")))
         else:
@@ -95,7 +101,11 @@ def main():
                 file.write(payload + "\n")
     except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
         parser.error(str(error))
-    print(result["choice"], result["output"])
+    if args.compare_eq:
+        for name, why in result["why"].items():
+            print(name, ", ".join(why) or "passed signal checks")
+    else:
+        print(result["choice"], result["output"])
 
 
 if __name__ == "__main__":

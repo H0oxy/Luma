@@ -46,6 +46,7 @@ These names address controlled experiments. None is a user mode.
 | `upbeat`, `upbeat_support` | Place a verified half-beat pickup before the stronger incoming pulse train |
 | `eq_shift`, `eq_shift_open`, `eq_open` | Warp local relative bass gains by 70–160 ms or remove the sweep as a separate variable |
 | `eq_focus`, `eq_carry`, `eq_steep`, `eq_steep_open` | Move the exchange to a measured arrival, protect earlier bass notes, change the crossover circuit or remove the sweep |
+| `eq_tight` | Apply the additional bass exchange gradually from 70 to 10 ms before the measured attack, leaving preceding notes under the existing automation |
 | `eq_swap`, `eq_at`, `eq_early`, `eq_mirror`, `eq_short`, `eq_three` | Isolate nominal vs measured bass timing, mirrored or three-band EQ under fixed volume |
 | `eq_hp`, `eq_lp`, `eq_early_hp`, `eq_early_lp` | Incoming cutoff sweep over the first half, outgoing over the second |
 | `flat_swap`, `flat_hp`, `flat_lp`, `flat_three`, `flat_mirror`, `flat_late` | Near-flat gain through the overlap, 150 ms edge ramps, alternate EQ and filter geometry |
@@ -74,6 +75,12 @@ The report contains the chosen name, output digest, reasons for each refusal, dr
 Keep the first audit separately. Verification checks the very same capture, including each plan file and both pre-limiter sides. A rerender has different timing fields and needs a new audit. Checking only the sum would miss changes of equal magnitude and opposite sign in the individual sides. A first capture still depends on the integrity of the renderer and the independently supplied reference.
 
 The R14 selector was frozen before the control runs. This portable implementation was written afterwards and compared against saved captures. It uses no title, path-specific branch, manually chosen window or model output. Incomplete evidence must not authorize a new timing. A damaged or missing capture stops the audit.
+
+## Later EQ check on one pair
+
+The separate R16 comparison takes `base,eq_carry,eq_tight`. In a fresh directory, repeat the same hidden renderer command with the probe list from `audit.py --compare-eq --variants`. Supply `--compare-eq` on both audit and verification. It checks the reference audio, shared clocks, confirmed attack, faders, filter choice and upper bands. The comparison deliberately leaves `choice` and `output` null. Neither it nor a successful guard check changes the R14 selection.
+
+The `low_mix_delta` keys are signed widths in milliseconds relative to the measured arrival. Negative keys cover the period ending at the arrival. Positive keys start at it. Values are changes in combined low-band energy in dB relative to A on the same samples. The test records the actual relative crossover separately from the nominal center of the underlying early curve.
 
 ## Eligibility and source clocks
 

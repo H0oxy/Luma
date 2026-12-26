@@ -6,7 +6,7 @@ import tempfile
 import unittest
 
 from audit import VARIANTS, audit, verify
-from decision import protect_accents, timing
+from decision import compare_eq, protect_accents, timing
 from equalizer import check_control
 from landmarks import lift_risks, locate
 from measure import HOP, RATE, Render, align, movement, pcm, processed
@@ -48,6 +48,17 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(d["base_sha"], d["output"])
         self.assertEqual(d["probes"]["base"]["error"], 0.)
         self.assertTrue(all(v == ["not_generated"] for v in d["why"].values()))
+        verify(d, json.loads(json.dumps(d, allow_nan=False)))
+
+    def test_comparison_has_no_automatic_winner(self):
+        tight = self.base.parent / "eq_tight"
+        tight.mkdir()
+        skip = {"candidate": "eq_tight", "decision": "ineligible"}
+        (tight / "skip.json").write_text(json.dumps(skip), encoding="utf-8")
+        d = audit(self.root, self.ref, compare_only=True)
+        self.assertIsNone(d["choice"])
+        self.assertIsNone(d["output"])
+        self.assertEqual(d["why"], {"eq_carry": ["not_generated"], "eq_tight": ["not_generated"]})
         verify(d, json.loads(json.dumps(d, allow_nan=False)))
 
     def test_self_comparison_and_wrong_baseline(self):
@@ -106,7 +117,7 @@ class CaptureTests(unittest.TestCase):
 
 def example(**changes):
     plan = {
-        "join_frames": RATE, "lead_frames": 0, "source_frames": RATE, "output_frames": RATE,
+        "join_frames": RATE, "lead_frames": 0, "source_frames": RATE, "output_frames": RATE, "trailing_frames": 0,
         "recovery_frames": 0, "envelope": [[1., 0., 1., 0., 1., 0.]], "first_attack_frame": 2 * HOP,
         **changes,
     }
@@ -165,6 +176,15 @@ class RuleTests(unittest.TestCase):
         b.plan["envelope"][0][1] = .01
         with self.assertRaisesRegex(ValueError, "automation"):
             check_control(a, b, slice(2))
+
+    def test_reject_different_filter_or_missing_attack_reference(self):
+        short = np.zeros((RATE, 2), dtype=np.int16)
+        probes = {"base": example(), "eq_tight": example(attack_fraction=.5)}
+        with self.assertRaisesRegex(ValueError, "reference bass attack"):
+            compare_eq(probes, short, short)
+        probes["eq_carry"] = example(attack_fraction=.5, filter_mode="high_both")
+        with self.assertRaisesRegex(ValueError, "Filter changed"):
+            compare_eq(probes, short, short)
 
 
 if __name__ == "__main__":

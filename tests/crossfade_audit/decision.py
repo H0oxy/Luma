@@ -11,6 +11,7 @@ VARIANTS = (
     "tail_body_swap", "upbeat", "upbeat_support", "pulse", "pulse_swap", "eq_carry",
 )
 TAIL_LIFTS = {"tail_support", "tail_swap", "tail_body", "tail_body_swap", "upbeat_support"}
+EQ_VARIANTS = ("base", "eq_carry", "eq_tight")
 
 
 def protect_accents(accents):
@@ -116,7 +117,7 @@ def rank(render, index):
     )
 
 
-def choose(renders, outgoing, incoming):
+def annotate(renders, outgoing, incoming):
     base = renders["base"]
     marks, details, peaks = locate(outgoing, incoming, base.plan["trailing_frames"])
     for name, render in renders.items():
@@ -127,6 +128,35 @@ def choose(renders, outgoing, incoming):
         render.metrics["accents"] = {k: region(render, k, v, True) for k, v in details.items()}
         if marks and name in TAIL_LIFTS | {"late_pickup", "upbeat"}:
             render.metrics["onsets"] = opening_events(render, marks, details)
+    return marks, details, peaks
+
+
+def compare_eq(renders, outgoing, incoming):
+    """Keep this post-study comparison separate. It cannot change the R14 selection."""
+    base = renders["base"]
+    marks, details, peaks = annotate(renders, outgoing, incoming)
+    reasons, comparisons = {}, {}
+    for name in EQ_VARIANTS[1:]:
+        if name not in renders:
+            reasons[name] = ["not_generated"]
+            continue
+        probe = renders[name]
+        hit = probe.plan.get("attack_fraction")
+        if hit is None or "eq_carry" not in renders or hit != renders["eq_carry"].plan.get("attack_fraction"):
+            raise ValueError("Missing or different reference bass attack")
+        if any(base.plan.get(key) != probe.plan.get(key) for key in ("filter_mode", "filter_curve")):
+            raise ValueError("Filter changed between EQ captures")
+        reasons[name], comparisons[name] = equalizer.evaluate(base, probe)
+    return {
+        "choice": None, "output": None, "why": reasons, "comparisons": comparisons,
+        "markers": marks, "detail_windows": details, "renewed": peaks,
+        "probes": {name: r.metrics for name, r in renders.items()},
+    }
+
+
+def choose(renders, outgoing, incoming):
+    base = renders["base"]
+    marks, details, peaks = annotate(renders, outgoing, incoming)
 
     reasons = {name: ["not_generated"] for name in VARIANTS if name not in renders}
     options = []

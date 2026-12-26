@@ -98,7 +98,9 @@ impl Study {
         if matches!(name, "eq_shift" | "eq_shift_open") {
             return shift(base, self.attack?, early, seconds, name == "eq_shift_open");
         }
-        let bass_only = matches!(name, "eq_focus" | "eq_carry" | "eq_steep" | "eq_steep_open");
+        let tight = name == "eq_tight";
+        let bass_only =
+            tight || matches!(name, "eq_focus" | "eq_carry" | "eq_steep" | "eq_steep_open");
         let (volume, mode) = match name {
             _ if bass_only => (Current, None),
             "eq_swap" | "eq_at" | "eq_early" | "eq_three" | "eq_mirror" | "eq_short" => {
@@ -150,8 +152,17 @@ impl Study {
             if bass_only && name != "eq_focus" {
                 // Keep any audible bass pickup that A already allows and
                 // never bring the old low end back after a handoff.
-                *x = x.max(*a * swap);
-                *y = y.min(*b * (1. - swap));
+                let old = x.max(*a * swap);
+                let new = y.min(*b * (1. - swap));
+                // Preserve the note before the arrival. Apply only the
+                // extra cut and opening over the final 70 to 10 ms.
+                let weight = if tight {
+                    smooth(((t - hit) * seconds + 0.070) / 0.060)
+                } else {
+                    1.
+                };
+                *x = (1. - weight) * *x + weight * old;
+                *y = (1. - weight) * *y + weight * new;
             } else {
                 *x = *a * swap;
                 *y = *b * (1. - swap);
@@ -170,7 +181,17 @@ impl Study {
             p.info["bass_probe"] = name.into();
             p.info["probe_pivot"] = pivot.into();
             p.info["probe_width"] = width.into();
+            if tight {
+                // Require a measured crossing before reporting its advance.
+                p.info.as_object_mut()?.remove("pivot");
+            }
             record_crossing(&mut p);
+            if tight {
+                p.info["gate_before_attack_ms"] = serde_json::json!([70, 10]);
+                let crossing = p.info["pivot"].as_f64()?;
+                p.info["advance_ms"] =
+                    ((f64::from(hit) - crossing) * f64::from(seconds) * 1000.).into();
+            }
             return Some(p);
         }
         p.processing.bass = Some(Default::default());

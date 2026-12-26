@@ -71,3 +71,23 @@ A separate post-hoc check located stereo magnitude increases over 20 ms using 2,
 Median base planning, landmark location and bass detection took 494.8, 4.31 and 0.74 ms on development. Full offline generation, analysis and selection had a 2.06 s median and 5.35 s maximum on prepared development edges. Primary and secondary median wall times were 8.45 and 8.25 s with initial input preparation and reference rendering on uncached cases. The maximum was 10.19 s. These are single-core offline measurements. The player has no dependency on this workflow.
 
 The portable auditor reproduced decisions, rejection reasons, automatic region gains, major metrics and stereo spectral percentiles on seven cases spanning 28 renders. A separate end-to-end command check on fresh05 reproduced the selected PCM digest and reverified the capture. The energy comparison cannot determine listener preference. No full-library run or live playback was used.
+
+## Shorter bass exchange after the control readout
+
+Commit `9aaebc8` retains the tested R14 generator and portable comparison. After closing that readout, five development pairs tested whether a shorter move could protect the preceding note. There was no new control draw or revision of the R14 selections. The case list, earlier decisions and intended intervention were recorded before the additional Rust build. The new optimized test executable had digest `65969342f6f634f6f7e611dc03b377a480960e8226df427f1ddfdaebee144975`.
+
+The R15 diagnostic interpolated between already filtered, pre-limiter outputs. It tested a joint ramp from 130 to 10 ms before the measured attack, a shorter joint ramp from 70 to 10 ms and the short ramp only on the outgoing side. The two endpoint reconstructions reproduced all five A and early renders exactly. Peaks stayed below the limiter. The shorter joint ramp offered most of the recovery without staggered processing. In sharp5 the staggered version gained only another 0.05 dB in the preceding 100 ms.
+
+R16 uses the short ramp on the actual Rust control points before the filters. Leave the existing relative gains alone until the ramp, then apply the additional bass exchange gradually. The effective crossover depends on the existing curve and can precede this extra move. All 15 renders used the original callback. Each pair kept identical source clocks, faders, filter choice and upper-band envelopes. Both previous versions matched their original PCM and separate stems byte for byte.
+
+| Development case | R14 preceding 100 ms | R16 preceding 100 ms | Following 100 ms for both | R16 signal checks |
+| --- | ---: | ---: | ---: | --- |
+| sharp5 | -5.50 | -1.50 | +5.41 | Pass |
+| fresh15 | -2.83 | -1.08 | +1.55 | Loss at a neighboring attack |
+| dev02 | -4.34 | -1.38 | -1.14 | Bass deficit and dual low energy |
+| dev16 | -3.54 | -1.34 | +0.63 | No clear problem solved |
+| fresh12 | +2.00 | +0.99 | +3.58 | Excess movement and longer dual bass |
+
+All figures in this table are dB relative to A in the combined low band. In sharp5 the crossover moved from 115 to 41.7 ms ahead of the attack. The last 50 ms still lost 4.42 dB. The duration of comparable bass was 0.12 s for both experiments versus 0.53 s for A. The 250 ms bass deficit duration was 0.82 s versus 1.31 s for A. One close low-rise pair remained versus three in A. The additional variant took about 3 ms to construct and preview on this pair. No other case cleared the existing guards.
+
+These five observations motivated a test-only probe. The evidence does not establish a general listener preference or justify changing playback defaults.
