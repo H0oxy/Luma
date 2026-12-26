@@ -5,6 +5,7 @@ use serde_json::json;
 
 mod bridge;
 mod grid;
+pub(super) mod intro;
 mod preroll;
 
 const HOP: usize = RATE / 100;

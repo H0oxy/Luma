@@ -90,7 +90,7 @@ def processed(stems, mix):
     return stems * gain[:, None, None], rounded(20 * np.log10(gain.min())), rounded(error)
 
 
-def align(folder, plan, outgoing, incoming):
+def align(folder, plan, outgoing, incoming, *, before_seconds=3):
     join, lead, length, consumed, recovery = (plan[key] for key in CLOCK)
     tail = plan["trailing_frames"]
     if min(join, lead, recovery, tail) < 0 or min(length, consumed) < 2:
@@ -104,7 +104,9 @@ def align(folder, plan, outgoing, incoming):
     if not np.array_equal(mix[end:], incoming[lead + length + recovery:]):
         raise ValueError("Incoming suffix changed after gain recovery")
 
-    start = min(300, join // HOP)
+    if before_seconds not in (3, 6):
+        raise ValueError("Unsupported inspection window")
+    start = min(before_seconds * 100, join // HOP)
     before = start * HOP
     after = min(len(mix) - join, max(10 * RATE, length + max(3 * RATE, recovery + RATE)))
     count = before + after // HOP * HOP
@@ -254,11 +256,11 @@ class Render:
         return abs(step["jump"]) if step else 0.
 
     @classmethod
-    def read(cls, folder: Path, outgoing, incoming):
+    def read(cls, folder: Path, outgoing, incoming, *, before_seconds=3):
         plan = json.loads((folder / "mix.json").read_text(encoding="utf-8"))
         if plan["audition"] != folder.name:
             raise ValueError(f"Incorrect probe name in {folder}")
-        audio, start, limit, error = align(folder, plan, outgoing, incoming)
+        audio, start, limit, error = align(folder, plan, outgoing, incoming, before_seconds=before_seconds)
         span = round(plan["output_frames"] / HOP)
         frames = powers(audio)
         steps = {w: movement(frames["K"], start, span, w // 10) for w in (400, 1000)}

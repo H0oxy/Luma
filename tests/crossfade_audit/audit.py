@@ -9,17 +9,20 @@ import time
 for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
     os.environ[variable] = "1"
 
+import intro
 from decision import EQ_VARIANTS, VARIANTS, choose, compare_eq
 from measure import Render, digest, pcm
 
 
-def audit(pair: Path, baseline: Path, compare_only=False):
+def audit(pair: Path, baseline: Path, compare_only=False, *, compare_intro=False):
+    if compare_only and compare_intro:
+        raise ValueError("Choose only one comparison")
     start = time.perf_counter()
     outgoing, incoming = (pcm(pair / (name + ".s16")) for name in ("outgoing", "incoming"))
     baseline_digest = digest(baseline)
     renders = {}
     manifest = {}
-    variants = EQ_VARIANTS if compare_only else VARIANTS
+    variants = EQ_VARIANTS if compare_only else (intro.VARIANTS if compare_intro else VARIANTS)
     for name in variants:
         folder = pair / "auditions" / name
         skipped = folder / "skip.json"
@@ -35,7 +38,11 @@ def audit(pair: Path, baseline: Path, compare_only=False):
             mix = folder / "mix.s16"
             if mix.samefile(baseline) or digest(mix) != baseline_digest:
                 raise ValueError("Provide a distinct, byte-identical reference from the unmodified renderer")
-        render = Render.read(folder, outgoing, incoming)
+        # A late release can put the last strong note outside the earlier
+        # three-second observation. Keep the two frozen protocols unchanged.
+        render = Render.read(folder, outgoing, incoming, before_seconds=6 if compare_intro else 3)
+        if compare_intro:
+            render.metrics["old_sha"] = intro.outgoing_digest(folder / "stems.f32")
         manifest[name] = digest(folder / "mix.json")
         if (folder / "retimed.s16").exists():
             render.metrics["retimed_sha"] = digest(folder / "retimed.s16")
@@ -47,6 +54,10 @@ def audit(pair: Path, baseline: Path, compare_only=False):
     if compare_only:
         result = compare_eq(renders, outgoing, incoming)
         result["protocol"] = "R16"
+    elif compare_intro:
+        result = intro.compare(renders, outgoing, incoming)
+        result["protocol"] = "R17"
+        result["before_seconds"] = 6
     else:
         result = choose(renders, outgoing, incoming)
         result["protocol"] = "R14"
@@ -76,7 +87,9 @@ def verify(result, saved):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--compare-eq", action="store_true", help="Compare early and tight bass exchanges only")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--compare-eq", action="store_true", help="Compare early and tight bass exchanges only")
+    mode.add_argument("--compare-intro", action="store_true", help="Audit two offsets at two overlap shapes")
     parser.add_argument("--variants", action="store_true", help="Print LUMA_PAIR_AUDITION and exit")
     parser.add_argument("pair", nargs="?", type=Path, help="Directory containing both PCM edges and auditions")
     parser.add_argument("--baseline", type=Path, help="Original mix.s16 for these inputs")
@@ -85,14 +98,15 @@ def main():
     group.add_argument("--verify", type=Path, help="An earlier audit of this same capture")
     args = parser.parse_args()
     if args.variants:
-        print(",".join(EQ_VARIANTS if args.compare_eq else VARIANTS))
+        variants = EQ_VARIANTS if args.compare_eq else (intro.VARIANTS if args.compare_intro else VARIANTS)
+        print(",".join(variants))
         return
     if not (args.pair and args.baseline and (args.output or args.verify)):
         parser.error("Provide the pair directory, --baseline and either --output or --verify")
     if args.output and args.output.exists():
         parser.error("Output already exists")
     try:
-        result = audit(args.pair, args.baseline, args.compare_eq)
+        result = audit(args.pair, args.baseline, args.compare_eq, compare_intro=args.compare_intro)
         if args.verify:
             verify(result, json.loads(args.verify.read_text(encoding="utf-8")))
         else:
@@ -101,7 +115,7 @@ def main():
                 file.write(payload + "\n")
     except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
         parser.error(str(error))
-    if args.compare_eq:
+    if args.compare_eq or args.compare_intro:
         for name, why in result["why"].items():
             print(name, ", ".join(why) or "passed signal checks")
     else:

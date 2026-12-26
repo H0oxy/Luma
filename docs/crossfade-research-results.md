@@ -91,3 +91,21 @@ R16 uses the short ramp on the actual Rust control points before the filters. Le
 All figures in this table are dB relative to A in the combined low band. In sharp5 the crossover moved from 115 to 41.7 ms ahead of the attack. The last 50 ms still lost 4.42 dB. The duration of comparable bass was 0.12 s for both experiments versus 0.53 s for A. The 250 ms bass deficit duration was 0.82 s versus 1.31 s for A. One close low-rise pair remained versus three in A. The additional variant took about 3 ms to construct and preview on this pair. No other case cleared the existing guards.
 
 These five observations motivated a test-only probe. The evidence does not establish a general listener preference or justify changing playback defaults.
+
+## Restoring a skipped entrance after the R16 readout
+
+In the original A, a late drop could already skip substantial music. In hold10 the original cue trace moved from an anchor at 14.00 to 26.64 s and started the decoder at 25.14 s. Every omitted 100 ms stereo block exceeded -30 dBFS. The trace showed no protected prefix. A reconstruction of the incoming contours at the reported 152 BPM found eight-beat correlations of 0.689 and 0.647 on full and low levels. A repeated bass figure does not prove that the lead repeats. In dev12 a possible lead was flagged near 0.5 s, but the four-second body after the drop had 5.49 times the RMS and 7.43 times the low amplitude of the prefix. This can admit a quiet entrance cue for comparison even when an early centered part is present. Both cases are ordinary local recordings. No control recording was used for the next trial.
+
+The R17 entry experiment was registered on five previously seen development pairs with unmatched A plans and long skips. Two were previously diagnosed. The others were the next compatible development case with such a skip and two earlier shuffled development cases above eight seconds. They provide no new holdout evidence. The test binary had SHA-256 `e69863a55c22c4b20cfd4c9a6505b6e7a476c9ddf95d6327f64050b2f3ee0227`. All five A renders matched the original PCM. Four complete sets and a single baseline gave 17 renders. All offset-only contrasts retained identical outgoing pre-limiter stem bytes. The median time for the additional search was 4.83 ms.
+
+| Development pair | A intro skip | Above -36 dBFS | Full opening on A curve, first gain | Short release with full opening |
+| --- | ---: | ---: | ---: | --- |
+| dev12 | 14.35 s | 11.85 s | -50.03 dB | Incoming attack masked, 12.56 dB one-second step |
+| fresh12 | 3.00 s | 1.90 s | -23.41 dB | Cut ending and 4.13 dB excess movement |
+| dev03 | 6.35 s | 6.35 s | Unavailable | No eligible landing |
+| fresh03 | 23.82 s | 23.72 s | -22.00 dB | Passed with the extended observation described below |
+| fresh10 | 8.11 s | 6.71 s | -2.38 dB | Lost the final accent and masked the entrance |
+
+For fresh03, the last strong note began 3.04 s before the later join. The initial three-second inspection correctly returned an unmeasured edge. Repeating the measurement of the same files with six seconds of lookback filled the missing dry region on the two shorter renders. The other regions, thresholds, PCM, slopes and prior R14/R16 results stayed unchanged. Report the first check and the later observation separately.
+
+The shorter full-opening version moved the join from 203.494 to 210.744 s, reduced overlap from 6.50 to 1.49 s and recovered 0.90 s of outgoing activity above -36 dBFS. First entrance gain was 0.00 dB, final accent gain -0.001 dB. Both dry source clocks were preserved outside the changed overlap. Possible close low rises went from two to zero. The 400 ms and one-second steps worsened from 3.91 to 5.13 and from 2.21 to 2.79 dB. Keeping A's skip on the same shorter envelope gave 8.99 and 7.84 dB instead. These outcomes document a real preservation versus pace tradeoff. No new automatic choice was made.

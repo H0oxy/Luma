@@ -8,7 +8,8 @@ import unittest
 from audit import VARIANTS, audit, verify
 from decision import compare_eq, protect_accents, timing
 from equalizer import check_control
-from landmarks import lift_risks, locate
+from intro import VARIANTS as INTRO_VARIANTS, check_offsets, omitted, outgoing_digest
+from landmarks import lift_risks, locate, region
 from measure import HOP, RATE, Render, align, movement, pcm, processed
 
 import numpy as np
@@ -68,6 +69,71 @@ class CaptureTests(unittest.TestCase):
         self.mix.tofile(self.ref)
         with self.assertRaisesRegex(ValueError, "byte-identical"):
             audit(self.root, self.ref)
+
+    def test_ineligible_intro_keeps_costs_without_selecting_a_winner(self):
+        for name in INTRO_VARIANTS[1:]:
+            path = self.base.parent / name
+            path.mkdir()
+            skip = {"candidate": name, "decision": "ineligible"}
+            (path / "skip.json").write_text(json.dumps(skip), encoding="utf-8")
+        d = audit(self.root, self.ref, compare_intro=True)
+        self.assertEqual(d["protocol"], "R17")
+        self.assertEqual(d["before_seconds"], 6)
+        self.assertIsNone(d["choice"])
+        self.assertIsNone(d["output"])
+        self.assertEqual(d["probes"]["base"]["omitted"]["beginning"]["frames"], 0)
+        self.assertEqual(d["why"], {k: ["not_generated"] for k in INTRO_VARIANTS[1:]})
+        with self.assertRaisesRegex(ValueError, "one comparison"):
+            audit(self.root, self.ref, compare_only=True, compare_intro=True)
+
+    def test_intro_control_requires_both_the_same_clock_and_same_outgoing_audio(self):
+        path = self.base / "stems.f32"
+        original = outgoing_digest(path)
+        self.stems[:, 1] = 777
+        self.stems.tofile(path)
+        self.assertEqual(original, outgoing_digest(path))
+        a = dict(self.plan, lead_frames=RATE, envelope=[[1., 0.], [0., 1.]])
+        b = dict(a, lead_frames=0)
+        left = Render(a, 0, 0, {}, {"old_sha": original})
+        right = Render(b, 0, 0, {}, {"old_sha": original})
+        check_offsets(left, right)
+        b["join_frames"] -= 1
+        with self.assertRaisesRegex(ValueError, "overlap"):
+            check_offsets(left, right)
+        b["join_frames"] += 1
+        b["envelope"] = [[.1, 0.], [0., 1.]]
+        with self.assertRaisesRegex(ValueError, "automation"):
+            check_offsets(left, right)
+        b["envelope"] = a["envelope"]
+        self.stems[-1, 0, 1] += 1
+        self.stems.tofile(path)
+        right.metrics["old_sha"] = outgoing_digest(path)
+        with self.assertRaisesRegex(ValueError, "outgoing stem"):
+            check_offsets(left, right)
+
+    def test_discarded_energy_counts_stereo_and_partial_blocks(self):
+        data = np.zeros((25 * HOP, 2), dtype="<i2")
+        data[10 * HOP:20 * HOP] = [800, -800]
+        data[20 * HOP:] = [1600, -1600]
+        result = omitted(data)
+        self.assertEqual(result["frames"], 25 * HOP)
+        self.assertEqual(result["above_s"], {"-42": .15, "-36": .15, "-30": .05})
+        self.assertIsNone(omitted(data[:0])["rms_dbfs"])
+
+    def test_longer_observation_measures_a_dry_note_outside_the_three_second_window(self):
+        plan = dict(self.plan, join_frames=5 * RATE)
+        old = np.tile(self.old, (3, 1))
+        start = 2 * RATE - 4 * HOP
+        old[start:3 * RATE] = np.where(np.arange(3 * RATE - start)[:, None] % 80 < 40, 1600, -1600)
+        np.concatenate((old[:4 * RATE], self.mix)).tofile(self.base / "mix.s16")
+        (self.base / "mix.json").write_text(json.dumps(plan), encoding="utf-8")
+        clip = [1.96, 3.06]
+        short = Render.read(self.base, old, self.new)
+        longer = Render.read(self.base, old, self.new, before_seconds=6)
+        self.assertEqual(region(short, "body", clip), {})
+        self.assertEqual(region(longer, "body", clip)["gain"], 0.)
+        self.assertEqual(short.metrics["sha"], longer.metrics["sha"])
+        self.assertEqual(short.metrics["stem_sha"], longer.metrics["stem_sha"])
 
     def test_opposite_stem_errors_preserve_mix_but_change_saved_identity(self):
         saved = audit(self.root, self.ref)

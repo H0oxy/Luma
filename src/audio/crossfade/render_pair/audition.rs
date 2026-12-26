@@ -11,6 +11,13 @@ impl Pair<'_> {
         let landmarks = release::locate(base, self.first, self.head);
         let location_ms = clock.elapsed().as_secs_f64() * 1000.;
         let clock = Instant::now();
+        let restored = variants
+            .split(',')
+            .any(|v| matches!(v, "intro_only" | "short_only" | "short_intro"))
+            .then(|| release::intro::locate(base, self.first, self.head))
+            .flatten();
+        let intro_ms = clock.elapsed().as_secs_f64() * 1000.;
+        let clock = Instant::now();
         let tone = variants
             .split(',')
             .any(is_tone)
@@ -24,6 +31,9 @@ impl Pair<'_> {
             let start = Instant::now();
             let result = match name {
                 "base" => Some(base.clone()),
+                "intro_only" | "short_only" | "short_intro" => restored
+                    .as_ref()
+                    .and_then(|edge| edge.intro(base, self.first.len() / FRAME, name)),
                 "opening" | "placement" | "release" | "pickup" | "support" | "after_beat"
                 | "after_two" => landmarks
                     .as_ref()
@@ -42,7 +52,8 @@ impl Pair<'_> {
                 .filter(|p| p.leading + p.frames + p.recovery + RATE <= self.head.len() / FRAME)
             else {
                 let why = json!({"candidate":name,"location_ms":location_ms,
-                    "tone_ms":tone_ms,"decision":"ineligible","release_detected":landmarks.is_some()});
+                    "tone_ms":tone_ms,"intro_ms":intro_ms,"decision":"ineligible",
+                    "release_detected":landmarks.is_some()});
                 fs::write(output.join("skip.json"), why.to_string()).unwrap();
                 continue;
             };
@@ -60,6 +71,7 @@ impl Pair<'_> {
             }
             p.info["audition"] = name.into();
             p.info["location_ms"] = location_ms.into();
+            p.info["intro_ms"] = intro_ms.into();
             p.info["tone_ms"] = tone_ms.into();
             p.info["variant_ms"] = (start.elapsed().as_secs_f64() * 1000.).into();
             if let Some((_, stretched)) = &p.retimed {

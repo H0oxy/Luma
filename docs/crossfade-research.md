@@ -82,6 +82,14 @@ The separate R16 comparison takes `base,eq_carry,eq_tight`. In a fresh directory
 
 The `low_mix_delta` keys are signed widths in milliseconds relative to the measured arrival. Negative keys cover the period ending at the arrival. Positive keys start at it. Values are changes in combined low-band energy in dB relative to A on the same samples. The test records the actual relative crossover separately from the nominal center of the underlying early curve.
 
+## Full entrance controls
+
+The separate R17 comparison uses `audit.py --compare-intro --variants` and the same flag for both audit and verification. Render a fresh directory with `base,intro_only,short_only,short_intro`. A is the original plan. The second keeps its entire automation and restores the incoming source to frame zero. The last two use a single shorter release, starting at the previous offset and zero respectively. The controls separate restoring an offset from changing the release geometry and faders. The latter two variables change together.
+
+Require at least one second of skipped material, 50 active 10 ms blocks over -42 dBFS, an eligible unmatched pair, a resolved ending and a recoverable onset. Exclude an attack in the first 20 ms or too close to the old skip position. Use no additional level lift. Reject any changed outgoing stem or different automation within each offset contrast. Check both the first note and late accents with the R14 signal vetoes. Record discarded durations above -42, -36 and -30 dBFS on 100 ms stereo blocks, including the actual length of the last block. These durations do not identify a source or prove its musical importance.
+
+The initial inspection missed a note preceding the later join by 3.04 s. The entry comparison now reads up to six seconds of the outgoing source before the join. R14 and R16 still read three. Results are descriptive and have no automatic winner.
+
 ## Eligibility and source clocks
 
 A timing alternative cannot increase either skipped source boundary. Effects, explicit edge protection, loop cues, annotated vocal entries and stored references are excluded. Timing changes also decline a stretched outgoing source. For fixed-clock probes the stretched PCM is saved for source-aligned checks. A later active return can only be restored with the entire available tail after an existing rhythmic exit.
