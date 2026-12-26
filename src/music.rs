@@ -757,35 +757,90 @@ fn no_video() -> &'static str {
     )
 }
 
-pub async fn download_track(page: &str, proxy: &str, video: bool) -> Result<Track> {
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum Export {
+    Mp3,
+    Mp4(u64),
+}
+
+impl Export {
+    pub fn parse(d: &Value) -> Option<Self> {
+        match (d["format"].as_str()?, d.get("quality")) {
+            ("mp3", None) => Some(Self::Mp3),
+            ("mp4", None) => Some(Self::Mp4(0)),
+            ("mp4", Some(q)) if q == "max" => Some(Self::Mp4(0)),
+            ("mp4", Some(q)) => match q.as_u64()? {
+                h @ (480 | 720 | 1080 | 1440 | 2160) => Some(Self::Mp4(h)),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn selector(self) -> String {
+        match self {
+            Self::Mp3 => "ba/b".into(),
+            Self::Mp4(limit) => {
+                let cap = if limit == 0 {
+                    "[height>0]".into()
+                } else {
+                    format!("[height<={limit}]")
+                };
+                // Include muxed renditions in the same ranking as video-only streams.
+                format!("bv*{cap}+ba/b{cap}/ba")
+            }
+        }
+    }
+}
+
+pub async fn download_track(page: &str, proxy: &str, output: Export) -> Result<Track> {
     let soundcloud = page.starts_with("https://soundcloud.com/");
-    ensure!(!soundcloud || !video, no_video());
+    ensure!(!soundcloud || output == Export::Mp3, no_video());
     // Only the creator-enabled download on SoundCloud. Never use playback
     // cookies, alternate recordings or private sharing links for exports.
     let format = if soundcloud {
-        "download"
-    } else if video {
-        "bv[ext=mp4][height<=1080]+ba/b[ext=mp4]/ba"
+        "download".into()
     } else {
-        "ba/b"
+        output.selector()
     };
-    let info = extract(
-        page,
-        proxy,
-        &["--no-playlist", "--no-geo-bypass", "-f", format],
-    )
-    .await
-    .map_err(|err| {
+    let mut args = vec!["--no-playlist", "--no-geo-bypass", "-f", &format];
+    if matches!(output, Export::Mp4(_)) {
+        args.extend(["--format-sort-force", "-S", "height,ext:mp4"]);
+    }
+    let info = extract(page, proxy, &args).await.map_err(|err| {
         if soundcloud && missing_format(&err) {
-            anyhow::anyhow!(crate::i18n::text(
-                "Автор не разрешил скачивание на SoundCloud",
-                "The creator has not enabled downloads on SoundCloud",
-            ))
+            Unavailable(
+                crate::i18n::text(
+                    "Автор не разрешил скачивание на SoundCloud",
+                    "The creator has not enabled downloads on SoundCloud",
+                )
+                .into(),
+            )
+            .into()
+        } else if output != Export::Mp3 && missing_format(&err) {
+            anyhow::anyhow!(no_video())
         } else {
             err
         }
     })?;
-    download_source(&info, page, proxy, video)
+    let mut track = download_source(&info, page, proxy, output != Export::Mp3)?;
+    if let Export::Mp4(limit) = output {
+        let height = video_height(&info, limit).context(no_video())?;
+        track.meta["height"] = json!(height);
+    }
+    Ok(track)
+}
+
+fn video_height(info: &Value, limit: u64) -> Option<u64> {
+    let stream = match info["requested_formats"].as_array() {
+        Some(fs) => fs
+            .iter()
+            .find(|f| !matches!(string(f, "vcodec"), "" | "none" | "unknown"))?,
+        None => info,
+    };
+    stream["height"]
+        .as_u64()
+        .filter(|h| *h > 0 && (limit == 0 || *h <= limit))
 }
 
 fn download_source(info: &Value, page: &str, proxy: &str, video: bool) -> Result<Track> {
@@ -799,6 +854,23 @@ fn download_source(info: &Value, page: &str, proxy: &str, video: bool) -> Result
     };
     let soundcloud = page.starts_with("https://soundcloud.com/");
     ensure!(
+        soundcloud
+            || matches!(
+                string(info, "license"),
+                "Creative Commons Attribution license (reuse allowed)"
+                    | "CC BY"
+                    | "CC0"
+                    | "Public Domain"
+            ),
+        Unavailable(
+            crate::i18n::text(
+                "Нет подтверждённой открытой лицензии для скачивания",
+                "No verified open license for download"
+            )
+            .into()
+        )
+    );
+    ensure!(
         fallback::public_page(string(info, "webpage_url")).as_deref() == Some(page)
             && (!soundcloud || info["format_id"] == "download")
             && (info["availability"] == "public" || (soundcloud && info["availability"].is_null()))
@@ -806,9 +878,12 @@ fn download_source(info: &Value, page: &str, proxy: &str, video: bool) -> Result
             && info["requested_formats"]
                 .as_array()
                 .is_none_or(|fs| fs.iter().all(allowed)),
-        crate::i18n::text(
-            "Скачивание этого трека недоступно",
-            "This track is unavailable for download"
+        Unavailable(
+            crate::i18n::text(
+                "Скачивание этого трека недоступно",
+                "This track is unavailable for download"
+            )
+            .into()
         )
     );
     let track = parse_track(info, proxy)?;
@@ -840,9 +915,48 @@ mod tests {
     use super::*;
 
     #[test]
+    fn download_quality_limits_every_video_branch_and_checks_selected_height() {
+        assert_eq!(
+            Export::parse(&json!({"format":"mp3"})).unwrap().selector(),
+            "ba/b"
+        );
+        for invalid in [
+            json!({"format":"mp3","quality":480}),
+            json!({"format":"mp4","quality":0}),
+            json!({"format":"mp4","quality":"720"}),
+            json!({"format":"mp4","quality":900}),
+            json!({"format":"wav"}),
+            json!({"format":"mp4","quality":"--exec"}),
+        ] {
+            assert!(Export::parse(&invalid).is_none());
+        }
+        for cap in [480, 720, 1080, 1440, 2160] {
+            let output = Export::parse(&json!({"format":"mp4","quality":cap})).unwrap();
+            assert_eq!(
+                output
+                    .selector()
+                    .matches(&format!("[height<={cap}]"))
+                    .count(),
+                2
+            );
+            assert_eq!(video_height(&json!({"height":cap+1}), cap), None);
+            assert_eq!(video_height(&json!({"height":cap}), cap), Some(cap));
+        }
+        assert_eq!(
+            Export::parse(&json!({"format":"mp4","quality":"max"})),
+            Some(Export::Mp4(0))
+        );
+        let split = json!({"height":1080,"requested_formats":[{"vcodec":"none"},{"height":720,"vcodec":"avc1"}]});
+        assert_eq!(video_height(&split, 1080), Some(720));
+        assert_eq!(video_height(&split, 480), None);
+        assert_eq!(video_height(&json!({"height":4320}), 0), Some(4320));
+        assert_eq!(video_height(&json!({}), 0), None);
+    }
+
+    #[test]
     fn download_checks_recording_rights_and_video_before_running_ffmpeg() {
         let page = "https://www.youtube.com/watch?v=abcdefghijk";
-        let mut info = json!({"webpage_url":page,"availability":"public",
+        let mut info = json!({"webpage_url":page,"availability":"public","license":"CC BY",
             "url":"https://example.test/a","acodec":"aac","vcodec":"none"});
         assert!(download_source(&info, page, "", false).is_ok());
         assert_eq!(
@@ -858,6 +972,8 @@ mod tests {
             ("has_drm", json!(true)),
             ("format_note", json!("Preview")),
             ("availability", json!("subscriber_only")),
+            ("license", Value::Null),
+            ("license", json!("Standard YouTube License")),
         ] {
             let mut denied = info.clone();
             denied[k] = v;

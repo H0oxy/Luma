@@ -244,6 +244,15 @@ pub fn router(app: App) -> Router {
             }),
         )
         .route(
+            "/downloads.js",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/javascript; charset=utf-8")],
+                    include_str!("../web/downloads.js"),
+                )
+            }),
+        )
+        .route(
             "/studio.js",
             get(async || {
                 (
@@ -1034,7 +1043,10 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
     if matches!(cmd, "mix_preview" | "play_transition") {
         return Ok(mix_preview::show(&server, &d).await);
     }
-    if matches!(cmd, "download" | "download_cancel") {
+    if matches!(
+        cmd,
+        "download" | "download_cancel" | "download_folder" | "download_check" | "download_save"
+    ) {
         return Ok(download::command(&server, &d).await);
     }
     if matches!(cmd, "open_track" | "jam" | "hist_jam" | "pl_jam") {

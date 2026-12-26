@@ -98,11 +98,37 @@ running. Use the same button to cancel.
 
 The server resolves the public page from the current entry. It uses
 yt-dlp without playback cookies or alternate recordings. SoundCloud
-requires the creator's download format. MP4 requires video and audio.
+requires the creator's download format. YouTube requires a recognized
+open license in the source metadata. User consent is also mandatory.
+MP4 requires video and audio. Both menus default to the highest available
+resolution. The old selector capped separate video at 1080p but left the
+combined fallback uncapped. Rank both by height and check the selected
+video stream against the requested cap before export. Show its actual
+height, including when a lower rendition was used.
 FFmpeg writes a temporary file before publication without overwriting an
 existing file. The optional `local_download_exports` test generates silence
 and a solid color on loopback and checks both output formats without an
 audio device.
+
+## Download queue
+
+The Downloads tab accepts one title or public recording link per line.
+Semicolons also separate entries. For titles, check enabled sources in
+sequence. Require a unique exact match and verify the full metadata again.
+Ambiguous results need a direct link. Each check issues a single-use,
+60-second ticket bound to the route and output settings. Only the player
+holds the resolved streams. A Windows picker grants a folder by ID.
+
+The panel processes one row at a time and stores the list and results in
+local storage. Keep it open during a batch. On reload, review the destination
+and confirm permission again before continuing. Completed rows are skipped.
+Transient lookups retry after two and four seconds. FFmpeg retries a dropped
+seekable HTTP stream at its byte offset within the active transfer. Restarting
+the player discards temporary output for an incomplete row.
+
+The web fixtures exercise cancellation, retry, duplicate URLs and recovery.
+Run `cargo test --locked --jobs 1 --bin luma -- server::download music::tests::download --include-ignored --test-threads=1`
+with FFmpeg for the local audio, video and interrupted range fixtures.
 
 ## Viewer requests and My queue
 

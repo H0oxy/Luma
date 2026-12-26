@@ -76,6 +76,7 @@ async function page(name, data, globals = {}) {
   vm.runInContext(readFileSync(join(__dirname,"../web/music-meter.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/panel-i18n.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/studio.js"),"utf8"),context);
+  if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/downloads.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/mix-preview.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/spotify.js"),"utf8"),context);
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
@@ -192,6 +193,103 @@ test("playlist Jam uses the clicked recording across reorders without playing it
   assert.match(get("toasts").lastChild.textContent,/джем.*B/);
 });
 
+async function batchPanel(reply,stored=new Map()) {
+  const calls=[];
+  const state={instance:11,rev:1,queue:[],notices:[],now:{eid:3,title:"Playing"}};
+  const fixture=await page("panel",{},{
+    crypto:{randomUUID:()=>"test-job"},
+    localStorage:{getItem:k=>stored.get(k),setItem:(k,v)=>stored.set(k,v)},
+    async fetch(path,options) {
+      if (path==="/api/state") return {ok:true,json:async()=>state};
+      if (path!=="/api/cmd") throw Error("offline");
+      const body=JSON.parse(options.body);
+      calls.push(body);
+      return {ok:true,json:async()=>reply(body)};
+    }
+  });
+  fixture.run("go('downloads')");
+  const {get}=fixture;
+  const allow=()=>{get("dl-consent").checked=true;get("dl-consent").onchange();};
+  const enter=value=>{get("dl-input").value=value;get("dl-input").oninput();};
+  return {...fixture,calls,allow,enter};
+}
+
+test("batch queue verifies titles sequentially, skips aliases and errors, and restores only unfinished work",async()=>{
+  const stored=new Map();
+  let release,attempt=0;
+  const reply=({cmd,query,ticket})=>{
+    if(cmd==="download_folder")return {ok:true,folder:"grant",path:"D:/Music"};
+    if(cmd==="download_save") return {ok:true,path:ticket+".mp4",height:480};
+    if(query==="Bad" && !attempt++)return {ok:false,error:"No video"};
+    if(query==="Ambiguous")return {ok:true,skipped:true,reason:"Choose a recording"};
+    const result={ok:true,url:query==="Other"?"page2":"page1",title:"Found",artist:"Group",ticket:query};
+    return query==="Group — One, Two-Three"?new Promise(resolve=>{release=()=>resolve(result);}):result;
+  };
+  const {get,run,calls,allow,enter}=await batchPanel(reply,stored);
+  const start=get("dl-start"), list=get("dl-list");
+  enter("  Group — One, Two-Three\r\n ;Bad; bad \n Alias; Ambiguous; Other\n");
+  await start.onclick();
+  assert.ok(start.disabled&&!get("dl-consent").checked);
+  assert.equal(calls.length,0);
+  await get("dl-folder").onclick();
+  assert.equal(get("dl-path").textContent,"D:/Music");
+  get("dl-format").value="mp4";get("dl-format").onchange();
+  assert.ok(!get("dl-quality").classList.contains("hidden"));
+  get("dl-quality").firstChild.value="720";
+  allow();
+  const pending=start.onclick();
+  await start.onclick();
+  assert.equal(calls.length,2);
+  assert.equal(list.children.length,5);
+  assert.equal(list.firstChild.firstChild.firstChild.textContent,"Проверяется");
+  run("go('now')");
+  release();await pending;
+  assert.deepEqual(calls.slice(1).map(c=>c.query||c.ticket),["Group — One, Two-Three","Group — One, Two-Three","Bad","Alias","Ambiguous","Other","Other"]);
+  assert.ok(calls.slice(1).every(c=>c.permitted&&c.quality===720&&c.format==="mp4"));
+  assert.ok(calls.filter(c=>c.ticket).every(c=>c.folder==="grant"&&!c.path));
+  assert.match(list.firstChild.firstChild.lastChild.textContent,/480p/);
+  assert.equal(list.children[1].firstChild.firstChild.textContent,"Ошибка");
+  assert.equal(list.children[2].firstChild.lastChild.textContent,"Повтор ссылки");
+  assert.equal(list.children[3].firstChild.firstChild.textContent,"Пропущено");
+  assert.equal(get("dl-progress").value,5);
+  const next=await batchPanel(reply,stored);
+  assert.equal(next.calls.length,0);
+  assert.equal(next.get("dl-consent").checked,false);
+  assert.equal(next.get("dl-start").disabled,true);
+  assert.equal(next.get("dl-list").firstChild.firstChild.firstChild.textContent,"Готово");
+  next.allow();
+  await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.map(c=>c.query),["Bad","Ambiguous"]);
+  next.enter("New");
+  assert.equal(next.get("dl-consent").checked,false);
+});
+
+test("temporary lookup failures back off, cancellation stops retries and permanent errors let the next song start",async()=>{
+  let count=0;
+  const {calls,get,allow,enter,timers}=await batchPanel(({cmd,query})=>{
+    if(cmd==="download_save")return {ok:true,path:"one.mp3"};
+    if(cmd==="download_cancel")return {ok:true,cancelled:true};
+    if(query==="Missing")return {ok:false,error:"Gone"};
+    if(query==="One" && count++>0)return {ok:true,ticket:"verified",url:"recording"};
+    return {ok:false,retryable:true,error:"network"};
+  });
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  enter("One; Missing; Slow; Cancel; Later");allow();
+  const pending=get("dl-start").onclick();
+  await flush();timers.get(2000)();await flush();
+  assert.deepEqual(calls.map(c=>c.query||c.cmd),["One","One","download_save","Missing","Slow"]);
+  timers.get(2000)();await flush();timers.get(4000)();await flush();
+  assert.equal(calls.filter(c=>c.query==="Slow").length,3);
+  assert.equal(calls.at(-1).query,"Cancel");
+  await get("dl-cancel").onclick();await pending;
+  assert.equal(calls.at(-1).cmd,"download_cancel");
+  assert.equal(calls.filter(c=>c.query==="Cancel").length,1);
+  assert.ok(calls.every(c=>!("quality" in c)&&c.query!=="Later"));
+  await get("dl-list").children[1].lastChild.onclick();
+  assert.equal(calls.at(-1).query,"Missing");
+  assert.equal(calls.filter(c=>c.cmd==="download_save").length,1);
+});
+
 test("downloads require permission, bind to the visible entry and cancel only their own job", async () => {
   const state = {instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"One"}};
   const data = {"/api/state":state};
@@ -215,9 +313,12 @@ test("downloads require permission, bind to the visible entry and cancel only th
   let finish;
   data["/api/cmd"] = new Promise(resolve => {finish=resolve;});
   const {video} = choose();
-  const pending = video.onclick();
-  await video.onclick();
-  assert.deepEqual(posts,[{cmd:"download",instance:7,eid:4,job:"job-1",format:"mp4",permitted:true}]);
+  video.onclick();
+  assert.equal(items.children[1].value,"max");
+  items.children[1].value="720";
+  const pending = items.lastChild.onclick();
+  await items.lastChild.onclick();
+  assert.deepEqual(posts,[{cmd:"download",instance:7,eid:4,job:"job-1",format:"mp4",quality:720,permitted:true}]);
   state.now = null; await tick();
   assert.ok(!download.disabled);
   data["/api/cmd"] = {ok:true,cancelled:true};
@@ -228,11 +329,14 @@ test("downloads require permission, bind to the visible entry and cancel only th
   assert.ok(download.disabled);
   state.now = {eid:6,title:"Three"}; await tick();
   data["/api/cmd"] = {ok:false,error:"No video"};
-  await choose().video.onclick();
+  choose().video.onclick();
+  await items.lastChild.onclick();
+  assert.equal(posts.at(-1).quality,"max");
   assert.equal(get("toasts").lastChild.textContent,"No video");
   data["/api/cmd"] = {ok:true,path:"Downloads/test.mp3"};
   await choose().audio.onclick();
   assert.equal(posts.at(-1).format,"mp3");
+  assert.ok(!("quality" in posts.at(-1)));
   assert.match(get("toasts").lastChild.textContent,/Downloads\/test.mp3/);
 });
 

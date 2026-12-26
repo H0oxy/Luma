@@ -268,6 +268,24 @@ ul.list{list-style:none;padding:0;margin:0}
 .transport #b-ban{grid-column:5}
 #b-download.busy{color:var(--lilac);background:#ffffff14}
 .download-consent{display:flex;align-items:center;gap:9px;margin:12px 0;cursor:pointer;font-size:14px}
+.download-consent input{accent-color:var(--lilac);flex:none;width:17px;height:17px}
+#t-downloads{max-width:900px}
+#t-downloads textarea{resize:vertical;min-height:110px;width:100%;height:clamp(120px,23vh,240px);line-height:1.55;padding:13px 15px}
+#t-downloads .hint{display:block;margin:6px 0 12px}
+.download-options{display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin:13px 0}
+.download-options select{width:auto;max-width:100%;cursor:pointer;flex:0 1 auto}
+.download-options .folder{display:flex;align-items:center;gap:9px;min-width:0;flex:1 1 240px}
+.download-options .folder button{flex:none}
+#dl-summary{font-size:14px;color:var(--mute)}
+#dl-progress{width:100%;height:5px;accent-color:var(--lilac);display:block;margin-bottom:12px}
+#dl-list{padding:0;margin:0}
+#dl-list li{padding:13px 0;border-bottom:1px solid var(--line);font-size:14px}
+#dl-list small{display:block;color:var(--mute);margin-top:4px;overflow-wrap:anywhere;white-space:normal}
+#dl-list b{overflow-wrap:anywhere}
+#dl-list .phase{font-weight:550;margin-right:8px;color:var(--lilac)}
+#dl-list .done{color:var(--ok)}#dl-list .error{color:var(--bad)}#dl-list .skip,#dl-list .wait{color:var(--mute)}
+@media(max-width:680px){#dock-nav .tab{flex:1;min-width:0;font-size:clamp(9px,2.55vw,11px)}}
+@media(max-width:355px){#dock-nav .tab span{display:none}#dock-nav .tab{height:42px}}
 .toast{overflow-wrap:anywhere}
 @media(max-width:425px),(min-width:681px) and (max-width:739px){
   .transport{grid-template-columns:38px 38px minmax(0,1fr) 38px}
@@ -824,6 +842,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <button class="brand" data-goto="now" aria-label="Luma"><img class="logo" src="icon.png" alt=""><span>Luma</span></button><nav class="sideNav" aria-label="Разделы">
   <button class="tab on" data-tab="now" title="Сейчас" aria-label="Сейчас"><svg class="i" aria-hidden="true"><use href="#i-wave"/></svg><span>Сейчас</span></button>
   <button class="tab" data-tab="lists" title="Плейлисты" aria-label="Плейлисты"><svg class="i" aria-hidden="true"><use href="#i-lists"/></svg><span>Плейлисты</span></button>
+  <button class="tab" data-tab="downloads" title="Скачивание" aria-label="Скачивание"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span>Скачивание</span></button>
   <button class="tab" data-tab="hist" title="История" aria-label="История"><svg class="i" aria-hidden="true"><use href="#i-clock"/></svg><span>История</span></button>
   <button class="tab" data-tab="ban" title="Стоп-лист" aria-label="Стоп-лист"><svg class="i" aria-hidden="true"><use href="#i-ban"/></svg><span>Стоп-лист</span></button>
   <button class="tab" data-tab="tw" title="Twitch" aria-label="Twitch"><svg class="i" aria-hidden="true"><use href="#i-twitch"/></svg><span>Twitch</span></button>
@@ -997,6 +1016,26 @@ body:has(#mini.show) .page{padding-bottom:36px}
     <ul class="list sortable" id="pl-tracks"></ul>
   </div>
   <section id="pair-rail" class="hidden"></section>
+</section>
+<section id="t-downloads" class="hidden canvas page">
+  <div class="phead"><h1>Скачивание</h1></div>
+  <label for="dl-input">Названия песен или ссылки</label>
+  <span class="hint">По одной записи на строку или через точку с запятой. Укажите исполнителя для точного поиска.</span>
+  <textarea class="inp" id="dl-input" placeholder="Исполнитель — название" spellcheck="false"></textarea>
+  <div class="download-options">
+    <select id="dl-format" aria-label="Формат файла"><option value="mp3">MP3 · Аудио</option><option value="mp4">MP4 · Видео</option></select>
+    <div id="dl-quality" class="hidden"></div>
+    <div class="folder"><button id="dl-folder" class="pill">Выбрать папку</button><span id="dl-path" class="cut muted">Luma / Downloads</span></div>
+  </div>
+  <label class="download-consent"><input type="checkbox" id="dl-consent" autocomplete="off">Я подтверждаю, что имею разрешение на скачивание всех указанных песен</label>
+  <span class="hint">YouTube — только с открытой лицензией. SoundCloud — только с разрешённым автором скачиванием. Пока очередь работает, не закрывайте панель.</span>
+  <div class="download-options">
+    <button class="pill primary" id="dl-start" disabled><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Скачать по очереди</button>
+    <button class="pill hidden" id="dl-cancel">Отменить очередь</button>
+    <span id="dl-summary" role="status"></span>
+  </div>
+  <progress id="dl-progress" class="hidden" aria-label="Прогресс скачивания"></progress>
+  <ol class="list" id="dl-list"></ol>
 </section>
 <!-- ============ История заказов ============ -->
 <section id="t-hist" class="hidden canvas page"><div class="phead"><h1>История</h1></div>
@@ -1317,6 +1356,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
 <nav id="dock-nav" class="dockNav glass" aria-label="Разделы">
   <button class="tab on" data-tab="now" title="Сейчас" aria-label="Сейчас"><svg class="i" aria-hidden="true"><use href="#i-wave"/></svg><span>Сейчас</span></button>
   <button class="tab" data-tab="lists" title="Плейлисты" aria-label="Плейлисты"><svg class="i" aria-hidden="true"><use href="#i-lists"/></svg><span>Плейлисты</span></button>
+  <button class="tab" data-tab="downloads" title="Скачивание" aria-label="Скачивание"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg><span>Скачивание</span></button>
   <button class="tab" data-tab="hist" title="История" aria-label="История"><svg class="i" aria-hidden="true"><use href="#i-clock"/></svg><span>История</span></button>
   <button class="tab" data-tab="set" title="Настройки" aria-label="Настройки"><svg class="i" aria-hidden="true"><use href="#i-gear"/></svg><span>Настройки</span></button>
 </nav>
@@ -1391,6 +1431,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
 <script src="/panel-i18n.js"></script>
 <script src="/spotify.js"></script>
 <script src="/studio.js"></script>
+<script src="/downloads.js"></script>
 <script src="/mix-preview.js"></script>
 <script>
 "use strict";
@@ -1565,7 +1606,7 @@ function go(name, open = false) {
     b.classList.toggle("on", on);
     if (on) b.setAttribute("aria-current","page"); else b.removeAttribute("aria-current");
   });
-  for (const t of ["now","lists","hist","set"]) $("t-" + t).classList.toggle("hidden",t !== name);
+  for (const t of ["now","lists","downloads","hist","set"]) $("t-" + t).classList.toggle("hidden",t !== name);
   if (name === "hist") {loadHistory();Studio.history();}
   if (name === "set") loadSettings();
   if (((name === "lists" && !open) || name === "set") && S && S.rev !== libRev) loadLibrary();
@@ -1956,6 +1997,7 @@ function applyState(s) {
     endRename(false);
     viewPl = null;
     Spotify.reset();
+    Downloads.reset();
     MixPreview.close();
     $("like-ask").classList.add("hidden");
     queueKey = ""; upcomingKey = ""; lastTrack = null;
@@ -2754,7 +2796,7 @@ $("b-download").onclick = () => {
   if (!S?.now) return;
   const target = currentTrack(), title = S.now.title;
   const consent = h("input",{type:"checkbox"});
-  const save = async format => {
+  const save = async (format,quality) => {
     if (!consent.checked || downloadJob) return;
     if (target.instance !== S?.instance || target.eid !== S?.now?.eid) {
       toast(tr("Трек сменился. Выберите формат заново."));
@@ -2763,14 +2805,18 @@ $("b-download").onclick = () => {
     const job = downloadJob = {id:crypto.randomUUID(),instance:target.instance,title};
     renderDownload();
     const notice = toast(tr("Скачиваю {0}…",title),() => cancelDownload(job),10000,tr("Отмена"));
-    const result = await post("/api/cmd",{cmd:"download",...target,job:job.id,format,permitted:true});
+    const result = await post("/api/cmd",{cmd:"download",...target,job:job.id,format,quality,permitted:true});
     notice.remove();
     downloadJob = null;
     renderDownload();
-    toast(result.cancelled ? tr("Загрузка отменена") : result.ok ? tr("Сохранено в {0}",result.path) : result.error, null, 10000);
+    toast(result.cancelled ? tr("Загрузка отменена") : result.ok ? Downloads.saved(result) : result.error, null, 10000);
   };
   const audio = choice("phones",tr("MP3 · Аудио"),() => save("mp3"));
-  const video = choice("play",tr("MP4 · Видео"),() => save("mp4"));
+  const video = choice("play",tr("MP4 · Видео"),() => {
+    const quality = Downloads.quality();
+    openMenu(tr("Качество видео"),[h("div",{class:"cut",text:title,title}),quality,
+      choice("download",tr("Скачать MP4"),() => save("mp4",Downloads.limit(quality)))]);
+  });
   audio.disabled = video.disabled = true;
   consent.onchange = () => { audio.disabled = video.disabled = !consent.checked; };
   openMenu(tr("Скачать трек"),[
@@ -4371,6 +4417,7 @@ document.querySelectorAll("[data-copy]").forEach(b => b.onclick = async () => {
 function syncLanguage(s) {
   if (s.language && !edits.has("language")) $("s-language").value = s.language;
   if (!PanelI18n.setLanguage(s.lang)) return;
+  Downloads.language();
   queueKey = upcomingKey = twKey = "";
   histRev = -1;
   if (loadingTimer != null) {
@@ -4412,11 +4459,12 @@ function syncLanguage(s) {
 }
 Spotify.init();
 PanelI18n.capture();
+Downloads.init();
 Studio.init();
 {  // вкладка из ссылки (/panel#lists) или последняя открытая
   let t = location.hash.slice(1);
   if (!t) try { t = localStorage.getItem("cp-tab"); } catch (e) {}
-  if (["now","lists","hist","ban","tw","set"].includes(t)) go(t);
+  if (["now","lists","downloads","hist","ban","tw","set"].includes(t)) go(t);
 }
 addEventListener("hashchange", () => { const t = location.hash.slice(1); if ($("t-" + t)) go(t); });
 setInterval(() => { if (!liveUpdates() && !pendingReads.has("/api/state")) tick(); }, 700);
