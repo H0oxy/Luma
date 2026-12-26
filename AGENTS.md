@@ -21,6 +21,9 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
 - [Musical timing comparison](docs/crossfade-dj.md) covers bounded phrase, rhythm relay and harmonic candidates.
 - [Cue and filter trials](docs/crossfade-cues.md) covers alternate phrase endpoints and independent-band auditions.
+- [Offline crossfade research](docs/crossfade-research.md) covers the test-only renderer, single-pair audit and decision checks.
+- [Crossfade research results](docs/crossfade-research-results.md) covers recording splits, acoustic measurements and control outcomes.
+- [Crossfade model checks](docs/crossfade-research-models.md) covers local Music Flamingo and Earshot tests, order effects and negative controls.
 - [Playlist transition monitor](docs/crossfade-preview.md) covers pair previews, live graphs and the comparison with the Spotify recording.
 - [Spotify](docs/spotify.md) covers public links, native sign-in and recording selection.
 - [Harmonic ordering](docs/harmonic.md) covers playlist measurements, caching and pair selection.
