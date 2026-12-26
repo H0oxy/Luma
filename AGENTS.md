@@ -8,6 +8,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 
 - [Development](docs/development.md) covers setup, tests, packaging and releases.
 - [Bugs](docs/bugs.md) records symptoms, fixes and verification.
+- [Widget gallery](docs/widget-gallery.md) covers player designs, the standalone gallery and browser checks.
 - [Track transitions](docs/crossfade.md) covers buffering, timing and playback.
 - [Drum alignment](docs/crossfade-drums.md) covers matching active percussion before a quiet ending.
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.

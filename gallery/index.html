@@ -1,0 +1,78 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#101124">
+  <title>Виджеты · Luma</title>
+  <link rel="icon" href="data:,">
+  <link rel="stylesheet" href="stage.css">
+  <link rel="stylesheet" href="../web/designs/widgets.css">
+  <link rel="stylesheet" href="../web/designs/scenes.css">
+  <link rel="stylesheet" href="../web/designs/changes.css">
+  <script defer src="../web/designs/illustrations.js"></script>
+  <script defer src="../web/designs/face.js"></script>
+  <script defer src="widgets.js"></script>
+  <script defer src="clips.js"></script>
+  <script defer src="../web/designs/changes.js"></script>
+  <script defer src="../web/designs/motion.js"></script>
+  <script defer src="gallery.js"></script>
+</head>
+<body data-bg="night">
+  <div class="backdrop"></div>
+  <header>
+    <div class="brand">
+      <svg viewBox="0 0 42 36" aria-hidden="true">
+        <defs><linearGradient id="luma"><stop stop-color="#daa9ff"/><stop offset="1" stop-color="#8985ff"/></linearGradient></defs>
+        <path stroke="url(#luma)" stroke-linecap="round" stroke-width="5.2" d="M4 16v6M12.5 9v18M21 4v28M29.5 11v14M38 15v6"/>
+      </svg>
+      Luma<span>Виджеты</span>
+    </div>
+    <nav id="modes" aria-label="Вид плеера">
+      <button data-mode="clip" data-icon="clip" aria-pressed="true">Клип</button>
+      <button data-mode="art" data-icon="album">Обложка</button>
+      <button data-mode="mini" data-icon="mini">Мини</button>
+    </nav>
+    <div class="tools">
+      <input id="local" type="file" accept="video/*" hidden>
+      <button id="choose" data-icon="upload" title="Открыть видео с устройства" aria-label="Свой клип"><span>Свой клип</span></button>
+      <button id="reset" data-icon="close" title="Вернуть демо-клипы" aria-label="Вернуть демо-клипы" hidden></button>
+      <div class="picker">
+        <button id="background" data-icon="photo" aria-label="Фон" aria-controls="choices" aria-expanded="false">
+          <span>Фон</span><svg viewBox="0 0 24 24" class="down" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>
+        </button>
+        <div id="choices" hidden>
+          <button data-bg="night" aria-pressed="true">Горы</button>
+          <button data-bg="dark" aria-pressed="false">Тёмный</button>
+          <button data-bg="light" aria-pressed="false">Светлый</button>
+          <button data-bg="grid" aria-pressed="false">Сетка</button>
+        </div>
+      </div>
+      <button id="expand" data-icon="expand" aria-label="На весь экран" title="На весь экран"></button>
+    </div>
+  </header>
+  <main>
+    <section id="stage" aria-label="Предпросмотр виджета">
+      <button id="prev" class="arrow" data-icon="left" title="Предыдущий дизайн (←)" aria-label="Предыдущий дизайн"></button>
+      <div id="slot"><div id="frame"></div></div>
+      <button id="next" class="arrow" data-icon="right" title="Следующий дизайн (→)" aria-label="Следующий дизайн"></button>
+    </section>
+    <div class="caption"><h1 id="name" aria-live="polite"></h1><span id="counter"></span></div>
+    <div id="materials" role="group" aria-label="Подложка Пульса" hidden>
+      <button data-material="solid" aria-pressed="true">Обычный</button>
+      <button data-material="mist" aria-pressed="false">Дымка</button>
+      <button data-material="glass" aria-pressed="false">Стекло</button>
+    </div>
+    <div id="actions" role="group" aria-label="Анимации виджета">
+      <button id="enter" data-icon="spark">Появление</button>
+      <button id="hide" data-icon="hide">Скрытие</button>
+      <button id="skip" data-icon="skip">Смена трека</button>
+      <button id="pause" data-icon="pause" title="Пробел">Пауза</button>
+      <button id="order" data-icon="order" title="Заказ принят">Заказ</button>
+      <button id="reject" data-icon="reject" title="Заказ отклонён">Отказ</button>
+    </div>
+  </main>
+  <nav id="rail" aria-label="Дизайны"></nav>
+  <div id="status" role="status"></div>
+</body>
+</html>

@@ -1888,13 +1888,13 @@ impl Engine {
             "cover_transition":self.s["cover_transition"],"music_glow":self.s["music_glow"],
             "widget":self.s["widget_mode"],"widget_theme":self.s["widget_theme"],"expand":self.s["widget_expand"]});
         state["now"] = self.now(false).unwrap_or_default();
-        if self.s["widget_theme"] == "glass" {
+        if crate::store::uses_glass(&self.s["widget_theme"]) {
             state["glass_active"] = json!(self.obs.bridge["drawing"] == true);
         }
         if !self.obs.views.is_null() {
             state["canvas"] = self.obs.views.clone();
         }
-        if self.s["widget_theme"] == "poster" {
+        if matches!(self.s["widget_theme"].as_str(), Some("deck" | "jelly")) {
             state["poster_cards"] = Value::Array(self.poster_cards());
         }
         state

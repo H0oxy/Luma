@@ -294,7 +294,7 @@ pub fn sync(e: &mut Engine) {
     let api = connected && l.api.load(SeqCst) == 1;
     let shader = api && l.shader.load(SeqCst) == 1;
     let glass = eligible && shader;
-    let requested = glass && e.s["widget_theme"] == "glass";
+    let requested = glass && crate::store::uses_glass(&e.s["widget_theme"]);
     l.glass.store(requested as u32, SeqCst);
     let active = link::within(&l.active, 200);
     let audio = e.s["device_stream"] == AUDIO;

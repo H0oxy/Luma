@@ -310,6 +310,17 @@ pub fn router(app: App) -> Router {
                         "\n",
                         include_str!("../web/widget-motion.js"),
                         "\n",
+                        "const WidgetDesigns = (() => {\n",
+                        include_str!("../web/designs/illustrations.js"),
+                        "\n",
+                        include_str!("../web/designs/face.js"),
+                        "\n",
+                        include_str!("../web/designs/changes.js"),
+                        "\n",
+                        include_str!("../web/designs/motion.js"),
+                        "\n",
+                        include_str!("../web/designs/live.js"),
+                        "\nreturn {variants, mountDesign};\n})();\n",
                         include_str!("../web/widget-themes.js")
                     ),
                 )
@@ -321,6 +332,23 @@ pub fn router(app: App) -> Router {
                 (
                     [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
                     include_str!("../web/widget-themes.css"),
+                )
+            }),
+        )
+        .route(
+            "/widget-designs.css",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "text/css; charset=utf-8")],
+                    concat!(
+                        include_str!("../web/designs/widgets.css"),
+                        "\n",
+                        include_str!("../web/designs/scenes.css"),
+                        "\n",
+                        include_str!("../web/designs/changes.css"),
+                        "\n",
+                        include_str!("../web/designs/live.css")
+                    ),
                 )
             }),
         )
@@ -759,7 +787,8 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
         )));
     }
     let mut changes = serde_json::Map::new();
-    if d["widget_theme"] == "glass" && !crate::bridge::available(&server.app.inner.lock()) {
+    if store::uses_glass(&d["widget_theme"]) && !crate::bridge::available(&server.app.inner.lock())
+    {
         return Ok(error(crate::i18n::text(
             "Сначала установите Luma Bridge, перезапустите OBS и добавьте виджет в активную сцену",
             "Install Luma Bridge, restart OBS and add the widget to the active scene first.",
@@ -2485,6 +2514,25 @@ mod tests {
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
             assert_eq!(to_bytes(res.into_body(), 1024 * 1024).await.unwrap(), html);
         }
+        for (path, markers) in [
+            (
+                "/widget-themes.js",
+                ["function widgetFace(", "function mountDesign("],
+            ),
+            (
+                "/widget-designs.css",
+                [".jelly.clip", ".pulse[data-material"],
+            ),
+        ] {
+            let res = router.clone().oneshot(get_request(path)).await.unwrap();
+            assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
+            let bytes = to_bytes(res.into_body(), 1024 * 1024).await.unwrap();
+            let source = std::str::from_utf8(&bytes).unwrap();
+            for marker in markers {
+                assert!(source.contains(marker), "missing {marker} in {path}");
+            }
+            assert!(!source.contains("afterglow.webp"));
+        }
         let missing = post_request("/api/cmd", json!({"cmd":"play_now","eid":999}));
         assert_eq!(json_response(&router, missing).await["ok"], false);
         let eid = {
@@ -2888,6 +2936,7 @@ mod tests {
         }
         for patch in [
             json!({"widget_theme":"glass"}),
+            json!({"widget_theme":"pulse_glass"}),
             json!({"device_stream":crate::bridge::AUDIO}),
         ] {
             let req = post_request("/api/settings", patch);
