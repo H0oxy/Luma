@@ -1,0 +1,171 @@
+"""Small arithmetic fixtures. No player, audio device, model or recording is needed."""
+
+import json
+from pathlib import Path
+import tempfile
+import unittest
+
+from audit import VARIANTS, audit, verify
+from decision import protect_accents, timing
+from equalizer import check_control
+from landmarks import lift_risks, locate
+from measure import HOP, RATE, Render, align, movement, pcm, processed
+
+import numpy as np
+
+
+class CaptureTests(unittest.TestCase):
+    def setUp(self):
+        temp = tempfile.TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.root = Path(temp.name)
+        self.base = self.root / "auditions" / "base"
+        self.base.mkdir(parents=True)
+        for name in VARIANTS[1:]:
+            directory = self.base.parent / name
+            directory.mkdir()
+            skip = {"candidate": name, "decision": "ineligible"}
+            (directory / "skip.json").write_text(json.dumps(skip), encoding="utf-8")
+        self.ref = self.root / "reference.s16"
+        self.plan = {
+            "audition": "base", "trailing_frames": 0, "lead_frames": 0, "join_frames": RATE,
+            "source_frames": RATE, "output_frames": RATE, "recovery_frames": 0,
+        }
+        (self.base / "mix.json").write_text(json.dumps(self.plan), encoding="utf-8")
+        self.old = np.full((2 * RATE, 2), 300, dtype="<i2")
+        self.new = np.full((3 * RATE, 2), -150, dtype="<i2")
+        self.old.tofile(self.root / "outgoing.s16")
+        self.new.tofile(self.root / "incoming.s16")
+        self.stems = np.stack((self.old[:RATE - 1], self.new[:RATE - 1]), axis=1).astype("<f4")
+        self.stems.tofile(self.base / "stems.f32")
+        self.mix = np.concatenate((self.old[:RATE], self.stems.sum(1), self.new[RATE - 1:])).astype("<i2")
+        self.mix.tofile(self.base / "mix.s16")
+        self.mix.tofile(self.ref)
+
+    def test_ineligible_set_keeps_reference(self):
+        d = audit(self.root, self.ref)
+        self.assertEqual(d["choice"], "base")
+        self.assertEqual(d["base_sha"], d["output"])
+        self.assertEqual(d["probes"]["base"]["error"], 0.)
+        self.assertTrue(all(v == ["not_generated"] for v in d["why"].values()))
+        verify(d, json.loads(json.dumps(d, allow_nan=False)))
+
+    def test_self_comparison_and_wrong_baseline(self):
+        with self.assertRaisesRegex(ValueError, "distinct"):
+            audit(self.root, self.base / "mix.s16")
+        self.mix[0, 0] += 1
+        self.mix.tofile(self.ref)
+        with self.assertRaisesRegex(ValueError, "byte-identical"):
+            audit(self.root, self.ref)
+
+    def test_opposite_stem_errors_preserve_mix_but_change_saved_identity(self):
+        saved = audit(self.root, self.ref)
+        self.stems[19, 0] += 1
+        self.stems[19, 1] -= 1
+        self.stems.tofile(self.base / "stems.f32")
+        changed = audit(self.root, self.ref)
+        self.assertEqual(saved["output"], changed["output"])
+        with self.assertRaisesRegex(ValueError, "stem_sha"):
+            verify(changed, saved)
+
+    def test_incomplete_or_silent_replacement_is_not_a_skip(self):
+        (self.base.parent / "release" / "mix.s16").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "skip"):
+            audit(self.root, self.ref)
+
+    def test_missing_probe_requires_explicit_skip(self):
+        (self.base.parent / "release" / "skip.json").unlink()
+        with self.assertRaises(FileNotFoundError):
+            audit(self.root, self.ref)
+
+    def test_one_unit_disagreement_and_non_finite(self):
+        self.stems[9, 0, 0] += 1
+        with self.assertRaisesRegex(ValueError, "callback"):
+            processed(self.stems, self.mix[RATE:2 * RATE - 1])
+        self.stems[9, 0, 0] = np.nan
+        with self.assertRaisesRegex(ValueError, "Non-finite"):
+            processed(self.stems, self.mix[RATE:2 * RATE - 1])
+
+    def test_truncated_frame_and_stems(self):
+        (self.base / "stems.f32").write_bytes(b"")
+        with self.assertRaisesRegex(ValueError, "stem length"):
+            align(self.base, self.plan, self.old, self.new)
+        bad = self.root / "bad.s16"
+        bad.write_bytes(b"\0\0")
+        with self.assertRaisesRegex(ValueError, "Truncated"):
+            pcm(bad)
+
+    def test_missing_retiming_or_changed_suffix(self):
+        shifted = dict(self.plan, source_frames=RATE - 1, trailing_frames=1)
+        with self.assertRaisesRegex(ValueError, "retimed"):
+            align(self.base, shifted, self.old, self.new)
+        self.new[-1, 0] -= 1
+        with self.assertRaisesRegex(ValueError, "suffix"):
+            align(self.base, self.plan, self.old, self.new)
+
+
+def example(**changes):
+    plan = {
+        "join_frames": RATE, "lead_frames": 0, "source_frames": RATE, "output_frames": RATE,
+        "recovery_frames": 0, "envelope": [[1., 0., 1., 0., 1., 0.]], "first_attack_frame": 2 * HOP,
+        **changes,
+    }
+    regions = {k: {"gain": 0, "mid_gain": 0, "cut": 0, "interference": -12}
+               for k in ("out", "tail", "entry", "first")}
+    return Render(plan, 100, 100, {}, {
+        "regions": regions, "limiter": 0, "pulses": {"close_ms": []},
+        "overlap": {"center_s": .1, "low": {"similar_s": 0., "cancellation_s": 0.}},
+        "steps": {w: {"jump": 2., "extra": .1} for w in (400, 1000)},
+    })
+
+
+class RuleTests(unittest.TestCase):
+    def test_shared_gain_follows_louder_channel_then_recovers(self):
+        stems = np.array([[[32767, 1000], [32767, 0]], [[5000, 1000], [0, 0]]], dtype=np.float32)
+        mix = np.array([[32767, 500], [2502, 500]], dtype=np.int16)
+        parts, limit, error = processed(stems, mix)
+        self.assertAlmostEqual(limit, -6.021, places=3)
+        self.assertAlmostEqual(float(parts[1, 0, 1]), 500.4, places=3)
+        self.assertLessEqual(error, .501)
+
+    def test_same_direction_source_step_only(self):
+        e = np.ones((240, 4))
+        e[120:] *= .1
+        check = movement(e, 80, 80, 40)
+        self.assertEqual((check["jump"], check["extra"]), (-10., 0.))
+        e[120:, 3] = 10
+        self.assertEqual(movement(e, 80, 80, 40)["extra"], 10.)
+
+    def test_both_edges_must_need_repair(self):
+        a, b = example(), example()
+        self.assertCountEqual(timing(a, b), ["ending_already_present", "attack_already_present"])
+        a.metrics["regions"]["out"]["gain"] = -10.
+        a.metrics["regions"]["entry"]["gain"] = -10.
+        self.assertFalse(timing(a, b))
+        b.plan["first_attack_frame"] = 0
+        b.metrics["pulses"]["close_ms"] = [[10, 70]]
+        self.assertCountEqual(timing(a, b), ["double_attack", "attack_at_frame_zero"])
+
+    def test_unmeasurable_edges_and_masked_pickup(self):
+        silence = np.zeros((5 * RATE, 2), dtype=np.int16)
+        self.assertEqual(locate(silence, silence, 0), ({}, {}, {}))
+        self.assertEqual(protect_accents({"pickup": {"cut": .1}}), ["unmeasured_pickup"])
+        detail = {"cut": 0, "high": {"gain": 0, "interference": 3.2}}
+        self.assertEqual(protect_accents({"pickup": detail}), ["masked_pickup"])
+        attack = {"old": -17, "new": -18, "margin": -1}
+        self.assertEqual(lift_risks({"a": attack}, {"a": {"margin": -2.1}}), ["a"])
+
+    def test_bass_only_probe_cannot_move_faders_or_clock(self):
+        a = example()
+        b = example(envelope=[[1., 0., 0., 1., 1., 0.]])
+        check_control(a, b, slice(2))
+        check_control(a, b, slice(4, None))
+        with self.assertRaisesRegex(ValueError, "clock"):
+            check_control(a, example(lead_frames=1), slice(2))
+        b.plan["envelope"][0][1] = .01
+        with self.assertRaisesRegex(ValueError, "automation"):
+            check_control(a, b, slice(2))
+
+
+if __name__ == "__main__":
+    unittest.main()

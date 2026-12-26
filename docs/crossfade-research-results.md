@@ -1,0 +1,73 @@
+# Adaptive crossfade research results
+
+This is an isolated offline evaluation based on `b9f7d14`. No setting, production selector, playback graph, package or playlist was changed. See the [experiment protocol](crossfade-research.md) and [listening model checks](crossfade-research-models.md).
+
+## Recording split
+
+The original edge library included 20 historical pairs. The random sample used seed 26122607. The structural sample used seed 2026122602. An initial scan found 220 MP3s in the three supplied source folders. It measured the first and last 36 s of eligible recordings. The remaining library was not analyzed.
+
+- Split the recordings first. Reserve random pair slots before ranking. Target close tempo and chroma, a supported 2:1 relation, close tempo with conflicting harmony or foreground, and unrestricted random pairs. Each structural group has five pairs on each side.
+- The tempo check used local autocorrelation and grid persistence across half windows. The octave label is uncertain when both candidate pulses have support. Local chroma, Camelot relations, six-second energy and bass differences and centered activity are evidence about the source windows. They cannot establish subjective compatibility or identify a vocalist.
+- A title review found 12 original control pairs contaminated by historical titles. Before any control mix was rendered, reselect 15 slots from the original holdout partition to retain disjoint groups. The final normalized artist-title check found zero intersections between 80 control recordings and training or intermediate validation. The 80 recordings in the structured subset have distinct file digests. Alternate edits with different names remain a risk.
+- Retain 15 development cases in the final pilot. These include the five previously rated EQ pairs, the first two members per structured development group, one earlier EQ comparison and the manual reference pair. Development results guided iteration.
+- Lock the executable, source file hashes, scripts, split, human-marked evaluation windows and development decisions before any holdout rendering. Use the first pair per structured group and the first simple random holdout. These five transitions give a small control sample. The complete control pool stays outside the tuning process.
+
+The clean structured selection digest was `fba12a4418c39992b0d0d611186148f5db35ce8b8ddb80fa2b3dabd5890768c6`. The control freeze at 2026-12-26 03:19:34 UTC had digest `8f4aa7864f0097beae354593a4b301495fa5149d9aa894920c583a60924c22fd`. The optimized test executable was built with Rust 1.99.1 and had digest `1490bb0fa71023715e0f741a2c891fbf9efd63ce294047bacdd7e58dd755a470`.
+
+A second sample was registered at 03:22:51 UTC after inspecting the primary results. Its seed was the first 64 bits of the original freeze digest. Draw one remaining member per stratum, keep the same executable and decision thresholds, report results separately and stop sampling. Registration digest `d551a43aabdb3ef9df38b86dacfb2d2dbfd19a7c8daea6d7270041fe97de3695`.
+
+## Earlier trials
+
+- The manually preferred D for IRIS OUT to DEMON’S SHOT begins at 130.285 s and 15.275 s. Its exchanged bass arrives at 132.190 s and 17.180 s. The unmodified automatic A starts at 141.130 s and 0, with 5.145 s of overlap. An early offline search found a low return at 17.180 s, a bass break at 132.215 s and a 1.908 s pickup starting at 130.287 s and 15.272 s. This requires omitting about 29.34 s of potentially active content. The result demonstrated localization only. Ordinary playback retains A.
+- The first search produced six candidates in 35 trials. The skipped material ranged from 16.11 to 29.56 s. Keeping both source boundaries while trying a short handoff did not yield an accepted replacement. A short overlap alone could still place the wrong content together.
+- With fixed clocks and volume, 31 of 35 pairs admitted early EQ tests. Four full early mirrors passed the preliminary safeguards. Eleven of 29 local shifts passed and only two improved the bass measure by over 0.10 dB. Forcing a mid and high band relay passed zero of 31. Progressive low-pass sweeps sometimes improved upper-band separation and did little for bass.
+- In the sixth experiment, nine changes survived provisional tests on 60 comparisons. Three were bass changes and six were filter changes. Large upper-band losses and apparently improved drops accompanied by actual deficits in the mix motivated a stricter check on the rendered stems.
+- In the five earlier listening comparisons, the user found the two sharp5 versions equivalent and rejected both options for fresh15, known7, fresh02 and fresh05. Neither alternative earned a preference on those four. These ratings apply only to those specific early EQ versions. Older preferences for A and occasionally E or I were qualitative background.
+- The next trials separated placement, entrance level, sustained support and rhythmic release. Tests of visually suggested volume and filter combinations on sharp5, dev01 and dev16 found no safe general replacement. A 70–160 ms local shift of the relative bass controls alone moved the first 100 ms of incoming bass by at most 0.424 dB in six measured cases. High-pass attenuation in sharp5 still cost about 3.7 dB before the nominal exchange.
+- Later revisions added independent checks on the final high accent and the softer pickup. A short onset can disappear underneath an otherwise favorable one-second average. The final selector includes a half-beat test and compares competing 40 ms onsets before allowing a stronger tail.
+
+## R14 signal results
+
+The table counts proposals. Human preferences on the new proposals are unknown. All 25 baseline mixes matched the original executable byte for byte. Of 67 renders including these references, 42 were alternatives. Unchanged outcomes include missing candidates and guard failures.
+
+| Set | Pairs | Renders | Timing proposals | EQ proposals | Kept A |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Development | 15 | 52 | 5 | 1 | 9 |
+| Primary control | 5 | 7 | 0 | 1 | 4 |
+| Secondary control | 5 | 8 | 1 | 0 | 4 |
+
+For the development pairs the two gain columns below come from separate inspection windows in each original recording. For the control they use the automatically located foreground and 150 ms entrance. Gains compare a processed source contribution with its aligned dry signal. Center reports simultaneous centered mid-band activity in seconds. K400 and K1000 are maximum absolute adjacent movements in dB over the overlap and 100 ms margins. They can increase on a legitimate transition.
+
+| Case and proposal | Ending gain | Entry gain | Center seconds | K400 | K1000 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| fresh02 release | -20.57 → 0 | -23.82 → 0 | 5.63 → 0.21 | 3.52 → 2.40 | 1.23 → 2.53 |
+| fresh15 linger | -6.41 → 0 | -38.84 → 0 | 0.18 → 0 | 3.70 → 15.92 | 2.03 → 6.32 |
+| fresh05 support | -8.75 → 0 | -33.97 → +3 | 1.46 → 0.54 | 3.04 → 4.03 | 2.17 → 5.27 |
+| dev11 release | -21.98 → 0 | -31.82 → 0 | 3.31 → 0.35 | 3.17 → 6.11 | 2.41 → 4.94 |
+| known7 upbeat support | -28.78 → 0 | -50.91 → 0 | 2.89 → 0 | 2.70 → 5.81 | 1.55 → 6.75 |
+| hold12 secondary release | -11.84 → 0 | -33.93 → 0 | 5.04 → 0.68 | 3.00 → 4.61 | 2.43 → 1.75 |
+
+### Timing
+
+- In fresh02 the full-track join moved from 79.34 to 89.34 s. The last two measured outgoing attacks and first two incoming attacks were within 0.01 dB of their original 50 ms powers. The nearest old and new transients were just 60 ms apart. Added 400 ms movement at the entrance fell from 1.14 to 0.09 dB. They may blend or sound crowded. The close low-rise count stayed zero.
+- In fresh15 the 400 ms change was also present in the combined sources. A quieter resonance reduced the unassisted 17.58 dB movement to 15.92 dB. The dry and rendered entrances had the same 370 ms rest. Added 100 ms movement still rose from 2.46 to 3.28 dB. In fresh05 the lift reduced the simple release's K1000 from 7.72 to 5.27 dB. Fixed-window one-second excess relative to the source powers rose from 0.35 to 1.87 dB versus A.
+- dev11 had stronger support for 148 BPM than for the slower 74 BPM local estimate. The phase concentrations were 0.889 and 0.099. The incoming estimate was 147 BPM. This supports a local subdivision on these recordings only.
+- In known7 restoring 660 ms of source pre-roll exposed a possible collision. At 137 BPM the incoming low rises supported the shifted phase ten times versus twice on the first attack. The next 219 ms half beat reduced interference at the last high accent from +5.93 dB in the preceding experiment to -26.47 dB. Fixed-window incoming 400 ms excess decreased from 2.41 to 0.55 dB.
+- In dev06 a late return risked masking the ending despite less simultaneous bass. In dev02 compensating the upper band for the old tail lift reduced masking by only 0.81 dB and still left +2.50 dB interference. dev07 entered at the first frame. dev01 had a stretched outgoing source. Keep A.
+- Secondary hold12 had local half-rate estimates of 89.96 and 88.11 BPM, a 12A/3A key estimate and chroma correlation -0.145. Its join moved from 120.815 to 128.218 s, shortening overlap from 8.262 to 1.549 s. Two distinct outgoing rises lost 12.07 and 14.82 dB in A. The first two incoming rises lost 35.73 and 26.96 dB. All four were restored within 0.01 dB. A 210 ms quiet interval in the incoming recording was preserved to 10 ms resolution. The 100 ms rise at 1.13 s remained large and there were 140 ms more than 4 dB below the stronger source in the short-window inspection. This is a risk for continuity.
+
+### EQ at identical positions and faders
+
+- In sharp5 early bass exchange at a measured 1.95 s arrival reduced old bass by 6.53 dB and raised new bass by 6.02 dB in the first 100 ms. Mixed bass gained 5.41, 3.58 and 3.17 dB over 100, 250 and 400 ms. Similar-level bass decreased from 0.53 to 0.12 s. Close low rises decreased from three to one. The preceding 100 ms lost 5.50 dB. K400 stayed at 4.45 dB.
+- Primary hold16 passed narrowly. Old and new contributions changed by -19.51 and +1.001 dB. Mixed bass gained 1.507 dB over 100 ms and lost 2.685 dB in the preceding 100 ms. The combined 200 ms gained 0.736 dB. At the previous outgoing transient, mixed low power lost 3.25 dB over 50 ms. Across the fixed four-second inspection, the duration of a K-weighted deficit exceeding 4 dB on 400 ms windows rose from 280 to 380 ms. The 400 ms low-band deficit while both dry sources were strong was zero for both. K1000 rose from 1.49 to 1.62 dB. The existing long tail trim and weak initial entrance persisted in both versions.
+- hold10 doubled possible close attacks from two to four. hold18 and fresh12 added excessive movement. hold06 achieved too little. Other unchanged controls lacked an eligible alternative. No guard was relaxed after seeing a control.
+
+### Additional checks
+
+A separate post-hoc check located stereo magnitude increases over 20 ms using 2,048-sample Hann windows every 10 ms. Look for up to two peaks per source within 2.45 s of the source marker, allowing 80 ms across that marker. Require 140 ms spacing and a rise exceeding the median plus 1.5 median absolute deviations and a 0.002 floor. Measure the same events in the two mixes. Use centered 40 ms K-weighted windows every 10 ms over the first 1.8 s of an entrance. The quiet threshold is 12 dB below the incoming 85th percentile with a -42 dB lower limit. It found 590 ms in the 600 ms defect control and zero in the undamaged clip. This diagnostic is excluded from selection.
+
+### Cost and reproducibility
+
+Median base planning, landmark location and bass detection took 494.8, 4.31 and 0.74 ms on development. Full offline generation, analysis and selection had a 2.06 s median and 5.35 s maximum on prepared development edges. Primary and secondary median wall times were 8.45 and 8.25 s with initial input preparation and reference rendering on uncached cases. The maximum was 10.19 s. These are single-core offline measurements. The player has no dependency on this workflow.
+
+The portable auditor reproduced decisions, rejection reasons, automatic region gains, major metrics and stereo spectral percentiles on seven cases spanning 28 renders. A separate end-to-end command check on fresh05 reproduced the selected PCM digest and reverified the capture. The energy comparison cannot determine listener preference. No full-library run or live playback was used.

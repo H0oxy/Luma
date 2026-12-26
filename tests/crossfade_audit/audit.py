@@ -1,0 +1,102 @@
+"""Audit one offline set of pair renders. This command never launches the player or a decoder."""
+
+import argparse
+import json
+import os
+from pathlib import Path
+import time
+
+for variable in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "NUMEXPR_NUM_THREADS"):
+    os.environ[variable] = "1"
+
+from decision import VARIANTS, choose
+from measure import Render, digest, pcm
+
+
+def audit(pair: Path, baseline: Path):
+    start = time.perf_counter()
+    outgoing, incoming = (pcm(pair / (name + ".s16")) for name in ("outgoing", "incoming"))
+    baseline_digest = digest(baseline)
+    renders = {}
+    manifest = {}
+    for name in VARIANTS:
+        folder = pair / "auditions" / name
+        skipped = folder / "skip.json"
+        if skipped.exists():
+            record = json.loads(skipped.read_text(encoding="utf-8"))
+            if (name == "base" or record.get("candidate") != name
+                    or record.get("decision") != "ineligible"
+                    or any((folder / f).exists() for f in ("mix.json", "mix.s16", "stems.f32", "retimed.s16"))):
+                raise ValueError(f"Invalid skip record for {name}")
+            manifest[name] = digest(skipped)
+            continue
+        if name == "base":
+            mix = folder / "mix.s16"
+            if mix.samefile(baseline) or digest(mix) != baseline_digest:
+                raise ValueError("Provide a distinct, byte-identical reference from the unmodified renderer")
+        render = Render.read(folder, outgoing, incoming)
+        manifest[name] = digest(folder / "mix.json")
+        if (folder / "retimed.s16").exists():
+            render.metrics["retimed_sha"] = digest(folder / "retimed.s16")
+        if name == "eq_carry" and render.metrics.get("retimed_sha") != renders["base"].metrics.get("retimed_sha"):
+            raise ValueError("Retimed source changed between EQ probes")
+        renders[name] = render
+
+    measured = time.perf_counter()
+    result = choose(renders, outgoing, incoming)
+    result["protocol"] = "R14"
+    result["base_sha"] = baseline_digest
+    result["sources"] = {s: digest(pair / (s + ".s16")) for s in ("outgoing", "incoming")}
+    result["reports"] = manifest
+    result["elapsed_s"] = {
+        "measure": round(measured - start, 3),
+        "decide_and_hash": round(time.perf_counter() - measured, 3),
+    }
+    return result
+
+
+def verify(result, saved):
+    """Verify a second reading of one capture against a separately retained first audit."""
+    for key in ("protocol", "base_sha", "sources", "reports", "choice", "output", "why"):
+        if result[key] != saved[key]:
+            raise ValueError(f"Different {key} in the saved audit")
+    if result["probes"].keys() != saved["probes"].keys():
+        raise ValueError("Different probes in the saved audit")
+    # Opposite sample errors on the two sides can leave the mix unchanged.
+    for name, probe in result["probes"].items():
+        for field in ("sha", "retimed_sha", "stem_sha"):
+            if probe.get(field) != saved["probes"][name].get(field):
+                raise ValueError(f"Different {field} for {name} in the saved audit")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--variants", action="store_true", help="Print LUMA_PAIR_AUDITION and exit")
+    parser.add_argument("pair", nargs="?", type=Path, help="Directory containing both PCM edges and auditions")
+    parser.add_argument("--baseline", type=Path, help="Original mix.s16 for these inputs")
+    group = parser.add_mutually_exclusive_group()
+    group.add_argument("--output", type=Path, help="A new decision JSON file")
+    group.add_argument("--verify", type=Path, help="An earlier audit of this same capture")
+    args = parser.parse_args()
+    if args.variants:
+        print(",".join(VARIANTS))
+        return
+    if not (args.pair and args.baseline and (args.output or args.verify)):
+        parser.error("Provide the pair directory, --baseline and either --output or --verify")
+    if args.output and args.output.exists():
+        parser.error("Output already exists")
+    try:
+        result = audit(args.pair, args.baseline)
+        if args.verify:
+            verify(result, json.loads(args.verify.read_text(encoding="utf-8")))
+        else:
+            payload = json.dumps(result, indent=2, allow_nan=False)
+            with args.output.open("x", encoding="utf-8") as file:
+                file.write(payload + "\n")
+    except (OSError, KeyError, TypeError, ValueError, IndexError) as error:
+        parser.error(str(error))
+    print(result["choice"], result["output"])
+
+
+if __name__ == "__main__":
+    main()

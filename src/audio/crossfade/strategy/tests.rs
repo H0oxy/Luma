@@ -4,6 +4,18 @@ use crate::audio::{
     crossfade::effects::{Effect, Processor},
 };
 
+impl Processing {
+    // Expose the existing three-band curve to the offline pair test only.
+    pub(in crate::audio::crossfade) fn audition_three_bands(
+        &mut self,
+        n: usize,
+        hit: f32,
+        period: f32,
+    ) {
+        self.treble = Some(equalizer::Treble::spectral(n, hit, period, 1.));
+    }
+}
+
 fn block(value: i16, n: usize) -> Vec<u8> {
     [value.to_le_bytes(), (-value).to_le_bytes()]
         .concat()
