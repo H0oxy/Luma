@@ -81,6 +81,29 @@ second search, a 50-song batch, blocked rows and retrying a partial batch.
 The bundled yt-dlp returned 79 YouTube recommendations and 50 SoundCloud
 recommendations in sample lookups. Availability and ranking vary by track.
 
+The playlist row action starts Endless Jam directly. The server resolves
+the playlist ID and recording URL before and after the lookup. A removed
+row or a newer Jam start or stop invalidates the pending action. Only a
+successful lookup replaces the previous recommendations. Tests cover a
+reorder, stale actions, and preserving the playing song, a viewer request
+and a manual addition.
+
+## Saving the current track
+
+The button next to the heart saves one authorized recording to the
+`Downloads` folder in the player data directory. The dialog captures the
+player instance and entry ID. Changing songs before choosing a format
+invalidates the selection. Changing songs during a download leaves it
+running. Use the same button to cancel.
+
+The server resolves the public page from the current entry. It uses
+yt-dlp without playback cookies or alternate recordings. SoundCloud
+requires the creator's download format. MP4 requires video and audio.
+FFmpeg writes a temporary file before publication without overwriting an
+existing file. The optional `local_download_exports` test generates silence
+and a solid color on loopback and checks both output formats without an
+audio device.
+
 ## Viewer requests and My queue
 
 The dock used to group manual songs with viewer requests. A long mix

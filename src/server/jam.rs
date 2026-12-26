@@ -16,6 +16,10 @@ fn track_page(e: &Engine, d: &Value) -> Option<(url::Url, String)> {
     let track = if d["cmd"] == "hist_jam" {
         history = e.history_track(d)?;
         &history
+    } else if d["cmd"] == "pl_jam" {
+        let pid = d["id"].as_str()?;
+        let index = e.lib.find(pid, d["url"].as_str()?)?;
+        &e.lib.get(pid)?.tracks[index]
     } else {
         e.current_track(d["eid"].as_u64()?)?
     };
@@ -28,7 +32,7 @@ fn track_page(e: &Engine, d: &Value) -> Option<(url::Url, String)> {
 }
 
 pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
-    let (page, title, settings) = {
+    let (page, title, settings, epoch) = {
         let e = server.app.inner.lock();
         if d["instance"] != e.instance {
             return error(restarted());
@@ -45,7 +49,7 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
         }
         let settings = Server::route(&e);
         match music::jam::seed(url.as_str(), &settings) {
-            Ok(page) => (page, title, settings),
+            Ok(page) => (page, title, settings, e.mix_epoch()),
             Err(err) => return error(err),
         }
     };
@@ -53,7 +57,7 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
     // Reopening a mix should not launch another extractor. A queued song
     // can still be saved to a playlist, so keep it in the search results.
     {
-        let e = server.app.inner.lock();
+        let mut e = server.app.inner.lock();
         let searches = server.searches.lock();
         if let Some(hit) = searches.iter().find(|s| {
             s.jam.as_ref().is_some_and(|seed| seed.page == page)
@@ -63,6 +67,9 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
             let mut tracks = hit.tracks.clone();
             filter(&e, &mut tracks);
             if !tracks.is_empty() {
+                if d["cmd"] == "pl_jam" {
+                    return start_playlist_jam(&mut e, d, epoch, page, tracks);
+                }
                 return destinations(
                     &e,
                     response(json!({"instance":e.instance,"search_id":hit.id,"results":tracks})),
@@ -81,7 +88,7 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
             ));
         }
     };
-    let e = server.app.inner.lock();
+    let mut e = server.app.inner.lock();
     if Server::route(&e) != settings {
         return expired();
     }
@@ -92,10 +99,33 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
             "No new similar tracks found.",
         ));
     }
+    if d["cmd"] == "pl_jam" {
+        return start_playlist_jam(&mut e, d, epoch, page, tracks);
+    }
     destinations(
         &e,
         server.remember_search(e.instance, settings, tracks, Some(Seed { page, title })),
     )
+}
+
+// A lookup can outlive both the clicked row and a later Start/Stop in another dock.
+fn start_playlist_jam(
+    e: &mut Engine,
+    d: &Value,
+    epoch: u64,
+    page: String,
+    tracks: Vec<Value>,
+) -> Json<Value> {
+    let Some((url, title)) = track_page(e, d) else {
+        return error(i18n::text(
+            "Трек уже удалён из плейлиста",
+            "The track has already been removed from the playlist",
+        ));
+    };
+    if e.mix_epoch() != epoch || music::jam::seed(url.as_str(), &e.s).ok().as_ref() != Some(&page) {
+        return expired();
+    }
+    response(e.start_mix(page, title, tracks))
 }
 
 fn destinations(e: &Engine, mut reply: Json<Value>) -> Json<Value> {
@@ -292,6 +322,85 @@ mod tests {
             d["instance"] = Value::Null;
             assert_eq!(from_track(&server, &d).await.0["ok"], false);
         }
+    }
+
+    #[tokio::test]
+    async fn playlist_jam_replaces_only_the_previous_mix_and_rechecks_the_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let server = Server::new(app.clone());
+        play(&server, "https://youtu.be/0123456789a");
+        let page = "https://www.youtube.com/watch?v=abcdefghijk";
+        let song = |title: &str| json!({"title":title,"duration":90,"url":format!("https://soundcloud.com/test/{title}")});
+        let (instance, pid, before) = {
+            let mut e = app.inner.lock();
+            let pid = e.lib.create("Test", false, "");
+            e.lib.add(
+                &pid,
+                vec![
+                    song("other"),
+                    json!({"url":page,"title":"Chosen"}),
+                    json!({"url":"https://example.test/a","title":"Unsupported"}),
+                ],
+            );
+            e.received("one", "Viewer", "raw search");
+            e.commit_order("one".into(), "raw search".into(), Ok((song("paid"), None)));
+            e.enqueue_manual(song("manual"));
+            e.start_mix(
+                song("seed")["url"].as_str().unwrap().into(),
+                "Old".into(),
+                vec![song("old")],
+            );
+            (e.instance, pid, e.snapshot())
+        };
+        assert_eq!(before["queue"].as_array().unwrap().len(), 1);
+        let _ = server.remember_search(
+            instance,
+            server.import_settings(),
+            vec![song("related")],
+            Some(Seed {
+                page: page.into(),
+                title: "Cached title".into(),
+            }),
+        );
+        let send = async |data: Value| command(State(server.clone()), Json(data)).await.unwrap().0;
+        let action = json!({"cmd":"pl_jam","id":pid,"url":page,"instance":instance,"index":0,"title":"Forged"});
+        for (key, value) in [
+            ("instance", Value::Null),
+            ("url", json!("https://example.test/a")),
+            ("id", json!("missing")),
+            ("url", Value::Null),
+        ] {
+            let mut invalid = action.clone();
+            invalid[key] = value;
+            assert_eq!(send(invalid).await["ok"], false);
+        }
+        assert_eq!(app.inner.lock().snapshot()["mix"], before["mix"]);
+        app.inner.lock().lib.move_track(&pid, 1, 2, "");
+        assert_eq!(send(action.clone()).await["added"], 1);
+        {
+            let mut e = app.inner.lock();
+            let state = e.snapshot();
+            assert_eq!(state["mix"]["title"], "Chosen");
+            assert_eq!(state["queue"], before["queue"]);
+            assert_eq!(state["now"]["eid"], before["now"]["eid"]);
+            assert_eq!(state["personal_queue"].as_array().unwrap().len(), 2);
+            assert_eq!(state["personal_queue"][0]["title"], "manual");
+            assert_eq!(state["personal_queue"][1]["title"], "related");
+            let epoch = e.mix_epoch();
+            assert_eq!(
+                start_playlist_jam(&mut e, &action, epoch - 1, page.into(), vec![song("late")]).0["ok"],
+                false
+            );
+            e.lib.remove(&pid, page);
+            assert_eq!(
+                start_playlist_jam(&mut e, &action, epoch, page.into(), vec![song("late")]).0["ok"],
+                false
+            );
+            assert_eq!(e.mix_epoch(), epoch);
+        }
+        assert_eq!(send(action).await["ok"], false);
+        assert!(replies.try_recv().is_err());
     }
 
     #[tokio::test]

@@ -22,7 +22,7 @@ use tokio::{
     time::{sleep, timeout},
 };
 
-fn ffmpeg() -> Command {
+pub(crate) fn ffmpeg() -> Command {
     let mut cmd = music::command("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats"]);
     cmd
@@ -34,7 +34,7 @@ pub(crate) fn reconnect(cmd: &mut Command) {
     cmd.args(["-reconnect", "1", "-reconnect_delay_max", "1"]);
 }
 
-fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) {
+pub(crate) fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) {
     cmd.args([
         "-protocol_whitelist",
         "http,https,tls,tcp,crypto,hls,httpproxy",

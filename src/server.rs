@@ -29,6 +29,7 @@ use tokio_util::io::ReaderStream;
 
 use crate::{App, audio, engine::Engine, music, store};
 
+mod download;
 mod jam;
 mod mix_preview;
 mod spotify;
@@ -121,6 +122,7 @@ struct Server {
     app: App,
     save_scheduled: Arc<AtomicBool>,
     searches: Arc<Mutex<VecDeque<Search>>>,
+    download: download::Slot,
     bridge_setup: Arc<tokio::sync::Mutex<()>>,
     preview_slot: Arc<Semaphore>,
     previews: mix_preview::Previews,
@@ -135,6 +137,7 @@ impl Server {
             app,
             save_scheduled: Arc::default(),
             searches: Arc::default(),
+            download: Default::default(),
             bridge_setup: Arc::default(),
             preview_slot: Arc::new(Semaphore::new(1)),
         }
@@ -1031,7 +1034,10 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
     if matches!(cmd, "mix_preview" | "play_transition") {
         return Ok(mix_preview::show(&server, &d).await);
     }
-    if matches!(cmd, "open_track" | "jam" | "hist_jam") {
+    if matches!(cmd, "download" | "download_cancel") {
+        return Ok(download::command(&server, &d).await);
+    }
+    if matches!(cmd, "open_track" | "jam" | "hist_jam" | "pl_jam") {
         return Ok(jam::from_track(&server, &d).await);
     }
     if matches!(cmd, "jam_add" | "mix_start") {

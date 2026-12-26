@@ -750,6 +750,72 @@ fn parse_track(info: &Value, proxy: &str) -> Result<Track> {
     })
 }
 
+fn no_video() -> &'static str {
+    crate::i18n::text(
+        "MP4 недоступен — у трека нет доступного видео",
+        "MP4 unavailable. No video stream for this track.",
+    )
+}
+
+pub async fn download_track(page: &str, proxy: &str, video: bool) -> Result<Track> {
+    let soundcloud = page.starts_with("https://soundcloud.com/");
+    ensure!(!soundcloud || !video, no_video());
+    // Only the creator-enabled download on SoundCloud. Never use playback
+    // cookies, alternate recordings or private sharing links for exports.
+    let format = if soundcloud {
+        "download"
+    } else if video {
+        "bv[ext=mp4][height<=1080]+ba/b[ext=mp4]/ba"
+    } else {
+        "ba/b"
+    };
+    let info = extract(
+        page,
+        proxy,
+        &["--no-playlist", "--no-geo-bypass", "-f", format],
+    )
+    .await
+    .map_err(|err| {
+        if soundcloud && missing_format(&err) {
+            anyhow::anyhow!(crate::i18n::text(
+                "Автор не разрешил скачивание на SoundCloud",
+                "The creator has not enabled downloads on SoundCloud",
+            ))
+        } else {
+            err
+        }
+    })?;
+    download_source(&info, page, proxy, video)
+}
+
+fn download_source(info: &Value, page: &str, proxy: &str, video: bool) -> Result<Track> {
+    let allowed = |f: &Value| {
+        ["is_drm", "has_drm"]
+            .iter()
+            .all(|k| f[k].is_null() || f[k] == false)
+            && ["format_note", "format_id"]
+                .iter()
+                .all(|k| !string(f, k).to_lowercase().contains("preview"))
+    };
+    let soundcloud = page.starts_with("https://soundcloud.com/");
+    ensure!(
+        fallback::public_page(string(info, "webpage_url")).as_deref() == Some(page)
+            && (!soundcloud || info["format_id"] == "download")
+            && (info["availability"] == "public" || (soundcloud && info["availability"].is_null()))
+            && allowed(info)
+            && info["requested_formats"]
+                .as_array()
+                .is_none_or(|fs| fs.iter().all(allowed)),
+        crate::i18n::text(
+            "Скачивание этого трека недоступно",
+            "This track is unavailable for download"
+        )
+    );
+    let track = parse_track(info, proxy)?;
+    ensure!(!video || track.video.is_some(), no_video());
+    Ok(track)
+}
+
 pub async fn resolve(page: &str, proxy: &str) -> Result<Track> {
     ensure!(
         http(page),
@@ -772,6 +838,42 @@ pub(crate) async fn analysis_track(page: &str, proxy: &str) -> Result<Track> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_checks_recording_rights_and_video_before_running_ffmpeg() {
+        let page = "https://www.youtube.com/watch?v=abcdefghijk";
+        let mut info = json!({"webpage_url":page,"availability":"public",
+            "url":"https://example.test/a","acodec":"aac","vcodec":"none"});
+        assert!(download_source(&info, page, "", false).is_ok());
+        assert_eq!(
+            download_source(&info, page, "", true)
+                .err()
+                .unwrap()
+                .to_string(),
+            no_video()
+        );
+        for (k, v) in [
+            ("webpage_url", json!("https://youtu.be/0123456789a")),
+            ("is_live", json!(true)),
+            ("has_drm", json!(true)),
+            ("format_note", json!("Preview")),
+            ("availability", json!("subscriber_only")),
+        ] {
+            let mut denied = info.clone();
+            denied[k] = v;
+            assert!(download_source(&denied, page, "", false).is_err());
+        }
+        info["requested_formats"] = json!([info.clone(),
+            {"url":"https://example.test/v","vcodec":"avc1","acodec":"none"}]);
+        assert!(download_source(&info, page, "", true).is_ok());
+        info["requested_formats"][1]["is_drm"] = json!(true);
+        assert!(download_source(&info, page, "", true).is_err());
+        let page = "https://soundcloud.com/artist/track";
+        let mut sc = json!({"webpage_url":page,"url":"https://example.test/a","acodec":"mp3"});
+        assert!(download_source(&sc, page, "", false).is_err());
+        sc["format_id"] = json!("download");
+        assert!(download_source(&sc, page, "", false).is_ok());
+    }
 
     #[test]
     fn missing_titles_use_only_the_file_name() {

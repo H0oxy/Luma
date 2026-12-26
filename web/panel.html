@@ -264,6 +264,22 @@ ul.list{list-style:none;padding:0;margin:0}
 #np-chip span,#np-origin span{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
 #np-chip{max-width:52%}.meta,.artist,.origin{min-width:0}
 #b-like.on{color:var(--heart)}#b-like.on svg{fill:currentColor}
+.transport{display:grid;grid-template-columns:42px 42px minmax(0,1fr) 42px 42px;gap:0}
+.transport #b-ban{grid-column:5}
+#b-download.busy{color:var(--lilac);background:#ffffff14}
+.download-consent{display:flex;align-items:center;gap:9px;margin:12px 0;cursor:pointer;font-size:14px}
+.toast{overflow-wrap:anywhere}
+@media(max-width:425px),(min-width:681px) and (max-width:739px){
+  .transport{grid-template-columns:38px 38px minmax(0,1fr) 38px}
+  .transport #b-ban{grid-column:4}
+  .transport>button{width:38px}
+  .transport .central{gap:clamp(4px,3vw,12px)}
+}
+@media(max-width:319px){
+  .transport{grid-template-columns:repeat(2,31px) minmax(0,1fr) 31px}
+  .transport>button,.transport .central .icon{width:31px}
+  .transport .central .pause{width:40px}
+}
 button.play:disabled{opacity:.55}
 .seek{height:24px;position:relative;cursor:pointer;touch-action:none;user-select:none;display:flex;align-items:center}
 .seek .bar{width:100%;height:5px;border-radius:10px;background:#ffffff3d;overflow:hidden;transition:height .16s}
@@ -772,6 +788,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <symbol id="i-phones" viewBox="0 0 24 24"><path d="M3 15v-3a9 9 0 0 1 18 0v3"/><rect x="3" y="14" width="4.5" height="7" rx="1.6"/><rect x="16.5" y="14" width="4.5" height="7" rx="1.6"/></symbol>
   <symbol id="i-live" viewBox="0 0 24 24"><circle cx="12" cy="12" r="2"/><path d="M8.5 15.5a5 5 0 0 1 0-7M15.5 8.5a5 5 0 0 1 0 7M5.6 18.4a9 9 0 0 1 0-12.8M18.4 5.6a9 9 0 0 1 0 12.8"/></symbol>
   <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-download" viewBox="0 0 24 24"><path d="M12 3v12m-5-5 5 5 5-5M4 16v3a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-3"/></symbol>
   <symbol id="i-plus" viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></symbol>
   <symbol id="i-shuffle" viewBox="0 0 24 24"><path d="M16 4h4v4M4 20L20 4M20 16v4h-4M14.5 14.5L20 20M4 4l5 5"/></symbol>
   <symbol id="i-trash" viewBox="0 0 24 24"><path d="M4 7h16M10 11v6M14 11v6M6 7l1 13h10l1-13M9 7V4h6v3"/></symbol>
@@ -856,6 +873,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
         </div>
         <div class="transport" id="np-transport">
           <button id="b-like" class="icon" title="В свой плейлист" aria-label="В свой плейлист"><svg class="i" aria-hidden="true"><use href="#i-heart"/></svg></button>
+          <button id="b-download" class="icon" title="Скачать трек" aria-label="Скачать трек" aria-haspopup="dialog" disabled><svg class="i" aria-hidden="true"><use href="#i-download"/></svg></button>
           <div class="central flex"><button id="b-back" class="icon" title="Сначала или предыдущий" aria-label="Сначала или предыдущий"><svg class="i" aria-hidden="true"><use href="#i-prev"/></svg></button>
             <button class="icon pause" id="b-play" title="Пауза"><svg class="i f" id="play-ico"><use href="#i-pause"/></svg></button>
             <button id="b-skip" class="icon" title="Следующий" aria-label="Следующий"><svg class="i" aria-hidden="true"><use href="#i-next"/></svg></button></div>
@@ -2186,6 +2204,7 @@ function renderNow(s) {
     b.setAttribute("aria-pressed",String(!!n?.liked));
   }
   for (const b of ["b-like","b-ban","b-skip"]) $(b).disabled = !n;
+  renderDownload();
   sk.classList.toggle("off", !dur);
   sk.setAttribute("aria-disabled",String(!dur));
   sk.tabIndex = dur ? 0 : -1;
@@ -2371,6 +2390,7 @@ function newTrackRow(t, pid, instance, current=false, mixed=false) {
       const r = await cmd("q_add",identity);
       toast(r.ok ? tr("Трек добавлен в очередь") : r.error);
     }));
+    if (!q) choices.push(choice("jam",tr("Начать джем"),() => playlistJam(identity,t.title)));
     openMenu(t.title,choices);
   };
   const button = (name,title,click,cls) => h("button",{class:cls,title,"aria-label":title,onclick:click},icon(name,name==="play"));
@@ -2710,6 +2730,56 @@ async function like(name) {
   if (r.added && name) toast(tr("♥ теперь сохраняются в «{0}»",r.added));
 }
 $("mini-like").onclick = $("b-like").onclick = () => like();
+
+let downloadJob;
+function renderDownload() {
+  const b = $("b-download");
+  b.disabled = !downloadJob && !S?.now;
+  b.title = downloadJob ? tr("Отменить загрузку · {0}",downloadJob.title) : tr("Скачать трек");
+  b.setAttribute("aria-label",b.title);
+  b.classList.toggle("busy",!!downloadJob);
+  b.firstChild.firstChild.setAttribute("href",downloadJob ? "#i-x" : "#i-download");
+}
+async function cancelDownload(job) {
+  if (job !== downloadJob || job.cancelling) return;
+  job.cancelling = true;
+  const result = await post("/api/cmd",{cmd:"download_cancel",instance:job.instance,job:job.id});
+  if (downloadJob === job && !result.cancelled) {
+    job.cancelling = false;
+    if (!result.ok) toast(result.error);
+  }
+}
+$("b-download").onclick = () => {
+  if (downloadJob) return cancelDownload(downloadJob);
+  if (!S?.now) return;
+  const target = currentTrack(), title = S.now.title;
+  const consent = h("input",{type:"checkbox"});
+  const save = async format => {
+    if (!consent.checked || downloadJob) return;
+    if (target.instance !== S?.instance || target.eid !== S?.now?.eid) {
+      toast(tr("Трек сменился. Выберите формат заново."));
+      return;
+    }
+    const job = downloadJob = {id:crypto.randomUUID(),instance:target.instance,title};
+    renderDownload();
+    const notice = toast(tr("Скачиваю {0}…",title),() => cancelDownload(job),10000,tr("Отмена"));
+    const result = await post("/api/cmd",{cmd:"download",...target,job:job.id,format,permitted:true});
+    notice.remove();
+    downloadJob = null;
+    renderDownload();
+    toast(result.cancelled ? tr("Загрузка отменена") : result.ok ? tr("Сохранено в {0}",result.path) : result.error, null, 10000);
+  };
+  const audio = choice("phones",tr("MP3 · Аудио"),() => save("mp3"));
+  const video = choice("play",tr("MP4 · Видео"),() => save("mp4"));
+  audio.disabled = video.disabled = true;
+  consent.onchange = () => { audio.disabled = video.disabled = !consent.checked; };
+  openMenu(tr("Скачать трек"),[
+    h("div",{class:"cut",text:title,title}),
+    h("p",{class:"hint",text:tr("Файл сохранится в папке Downloads в каталоге Luma.")}),
+    h("label",{class:"download-consent"},consent,tr("У меня есть разрешение на скачивание")),
+    audio,video
+  ]);
+};
 $("like-ok").onclick = () => $("like-name").value.trim() && like($("like-name").value.trim());
 $("like-name").onkeydown = e => { if (e.key === "Enter") $("like-ok").click(); if (e.key === "Escape") $("like-no").click(); };
 $("like-no").onclick = () => $("like-ask").classList.add("hidden");
@@ -3030,6 +3100,16 @@ function resultRow(t, add, source) {
   return h("li", {class:"item"}, t.thumbnail ? thumb(t.thumbnail) : h("span",{class:"thumb"},icon("note")),
     h("div", {class:"it"}, h("div", {class:"t", text:t.title, title:t.title}),
       details && h("div", {class:"s cut", text:details, title:details}),source), add);
+}
+let startingJam = false;
+async function playlistJam(identity,title) {
+  if (startingJam) return;
+  startingJam = true;
+  const notice = toast(tr("Ищу похожие треки для «{0}»…",title),null,33000);
+  const result = await cmd("pl_jam",identity);
+  startingJam = false;
+  notice.remove();
+  if (result.ok && identity.instance === S?.instance) toast(tr("Бесконечный джем включён · {0}",title));
 }
 let jamRequest;
 function clearJam() {

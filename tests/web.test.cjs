@@ -171,6 +171,71 @@ test("widget tolerates transient failures, closes the clip and recovers reused I
   assert.equal(get("sub").textContent, "C");
 });
 
+test("playlist Jam uses the clicked recording across reorders without playing it", async () => {
+  const tracks = ["A","B","C"].map(url => ({url,title:url}));
+  const data = {
+    "/api/state": {instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"Other"}},
+    "/api/library": {rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"test",tracks}]},
+    "/api/cmd": {ok:true}
+  };
+  const {get, posts, run} = await page("panel",data);
+  await run("openPlaylist('p')");
+  const list = get("pl-tracks"), selected = list.children[1];
+  selected.children[1].onclick();
+  const start = get("menu-items").lastChild;
+  assert.equal(start.lastChild,"Начать джем");
+  list.append(selected);
+  const pending = start.onclick();
+  await start.onclick();
+  await pending;
+  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:"B"}]);
+  assert.match(get("toasts").lastChild.textContent,/джем.*B/);
+});
+
+test("downloads require permission, bind to the visible entry and cancel only their own job", async () => {
+  const state = {instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"One"}};
+  const data = {"/api/state":state};
+  const {get, posts, tick} = await page("panel",data,{crypto:{randomUUID:()=>"job-1"}});
+  const download = get("b-download"), items = get("menu-items");
+  function choose() {
+    download.onclick();
+    const [title,,label,audio,video] = items.children;
+    assert.equal(title.textContent,state.now.title);
+    assert.ok(audio.disabled && video.disabled);
+    label.firstChild.checked = true;
+    label.firstChild.onchange();
+    assert.ok(!audio.disabled && !video.disabled);
+    return {audio,video};
+  }
+  const stale = choose();
+  state.now = {eid:4,title:"Two"}; await tick();
+  await stale.audio.onclick();
+  assert.equal(posts.length,0);
+  assert.match(get("toasts").lastChild.textContent,/сменился/);
+  let finish;
+  data["/api/cmd"] = new Promise(resolve => {finish=resolve;});
+  const {video} = choose();
+  const pending = video.onclick();
+  await video.onclick();
+  assert.deepEqual(posts,[{cmd:"download",instance:7,eid:4,job:"job-1",format:"mp4",permitted:true}]);
+  state.now = null; await tick();
+  assert.ok(!download.disabled);
+  data["/api/cmd"] = {ok:true,cancelled:true};
+  await download.onclick();
+  assert.deepEqual(posts[1],{cmd:"download_cancel",instance:7,job:"job-1"});
+  finish({ok:true,cancelled:true}); await pending;
+  assert.match(get("toasts").lastChild.textContent,/отменена/);
+  assert.ok(download.disabled);
+  state.now = {eid:6,title:"Three"}; await tick();
+  data["/api/cmd"] = {ok:false,error:"No video"};
+  await choose().video.onclick();
+  assert.equal(get("toasts").lastChild.textContent,"No video");
+  data["/api/cmd"] = {ok:true,path:"Downloads/test.mp3"};
+  await choose().audio.onclick();
+  assert.equal(posts.at(-1).format,"mp3");
+  assert.match(get("toasts").lastChild.textContent,/Downloads\/test.mp3/);
+});
+
 test("reorder and play use the same track even before the list refreshes", async () => {
   const tracks = ["A","B","C"].map(url => ({url, title: url}));
   const data = {
