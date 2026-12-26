@@ -26,7 +26,10 @@ pub(in super::super) fn locate(base: &Plan, tail: &[u8], head: &[u8]) -> Option<
     origin.leading = 0;
     let edge = super::locate(&origin, tail, head)?;
     // A ramp cannot safely expose a transient at the very first sample.
-    if edge.first < 2 * HOP || edge.first + RATE / 2 > base.leading {
+    if edge.first < 2 * HOP
+        || edge.first + RATE / 2 > base.leading
+        || edge.finish - edge.join >= base.frames
+    {
         return None;
     }
     Some(edge)

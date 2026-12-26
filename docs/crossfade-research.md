@@ -90,6 +90,16 @@ Require at least one second of skipped material, 50 active 10 ms blocks over -42
 
 The initial inspection missed a note preceding the later join by 3.04 s. The entry comparison now reads up to six seconds of the outgoing source before the join. R14 and R16 still read three. Results are descriptive and have no automatic winner.
 
+## Longer endings with full introductions
+
+Use `audit.py --compare-tail --variants` and add `--compare-tail` to audit and verification commands. This independent R18 comparison keeps `base` and `short_intro` from R17. It tests a longer ending only when a continuous decaying source still has material above -36 dBFS near the old endpoint. Reject a return after silence or renewed foreground activity. Each 100 ms window uses its starting index for checking continuity and its center as a source landmark. Allow up to 800 ms after the last such center, subject to the original duration budget.
+
+- `hold_tail` retains unity until that marker and then fades.
+- `power_tail` uses the existing smoothstep in power from the first detected release to the same endpoint. Its incoming stereo stem must match the hold exactly. Neither changes the new offset, first fader opening or fade duration between them.
+- `after_echo` is separate. Detect at least two groups of renewed high-frequency activity and test a later entry so the first attack comes 140 ms after the last rise. Keep the same source ending.
+
+A trial cannot restore music by moving the skip farther forward. The analyzer checks the two clocks, unmodified incoming stem and original R14 vetoes. A measured pass does not replace the ordinary automatic decision.
+
 ## Eligibility and source clocks
 
 A timing alternative cannot increase either skipped source boundary. Effects, explicit edge protection, loop cues, annotated vocal entries and stored references are excluded. Timing changes also decline a stretched outgoing source. For fixed-clock probes the stretched PCM is saved for source-aligned checks. A later active return can only be restored with the entire available tail after an existing rhythmic exit.

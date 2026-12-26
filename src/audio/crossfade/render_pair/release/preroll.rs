@@ -4,7 +4,7 @@
 use super::{FRAME, HOP, Landing, Plan, RATE, average, db, energy, ramp};
 use crate::audio::crossfade::render_pair::tone::attack::low;
 
-fn detail(pcm: &[u8]) -> Vec<f64> {
+pub(super) fn detail(pcm: &[u8]) -> Vec<f64> {
     let mut previous = [0.; 2];
     pcm.as_chunks::<{ HOP * FRAME }>()
         .0

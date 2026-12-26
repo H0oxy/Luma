@@ -4,6 +4,7 @@ use super::{FRAME, Plan, RATE};
 use serde_json::json;
 
 mod bridge;
+pub(super) mod decay;
 mod grid;
 pub(super) mod intro;
 mod preroll;

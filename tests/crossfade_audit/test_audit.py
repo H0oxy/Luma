@@ -8,7 +8,7 @@ import unittest
 from audit import VARIANTS, audit, verify
 from decision import compare_eq, protect_accents, timing
 from equalizer import check_control
-from intro import VARIANTS as INTRO_VARIANTS, check_offsets, omitted, outgoing_digest
+from intro import VARIANTS as INTRO_VARIANTS, check_decay, check_offsets, omitted, stem_digest
 from landmarks import lift_risks, locate, region
 from measure import HOP, RATE, Render, align, movement, pcm, processed
 
@@ -88,10 +88,12 @@ class CaptureTests(unittest.TestCase):
 
     def test_intro_control_requires_both_the_same_clock_and_same_outgoing_audio(self):
         path = self.base / "stems.f32"
-        original = outgoing_digest(path)
+        original = stem_digest(path, 0)
+        incoming = stem_digest(path, 1)
         self.stems[:, 1] = 777
         self.stems.tofile(path)
-        self.assertEqual(original, outgoing_digest(path))
+        self.assertEqual(original, stem_digest(path, 0))
+        self.assertNotEqual(incoming, stem_digest(path, 1))
         a = dict(self.plan, lead_frames=RATE, envelope=[[1., 0.], [0., 1.]])
         b = dict(a, lead_frames=0)
         left = Render(a, 0, 0, {}, {"old_sha": original})
@@ -107,7 +109,7 @@ class CaptureTests(unittest.TestCase):
         b["envelope"] = a["envelope"]
         self.stems[-1, 0, 1] += 1
         self.stems.tofile(path)
-        right.metrics["old_sha"] = outgoing_digest(path)
+        right.metrics["old_sha"] = stem_digest(path, 0)
         with self.assertRaisesRegex(ValueError, "outgoing stem"):
             check_offsets(left, right)
 
@@ -119,6 +121,33 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(result["frames"], 25 * HOP)
         self.assertEqual(result["above_s"], {"-42": .15, "-36": .15, "-30": .05})
         self.assertIsNone(omitted(data[:0])["rms_dbfs"])
+
+    def test_longer_decay_must_retain_the_opening_and_both_controls(self):
+        def capture(join, length, skip=0):
+            plan = dict(self.plan, join_frames=join, output_frames=length, lead_frames=skip,
+                        source_frames=length, trailing_frames=8 * RATE - join - length)
+            return Render(plan, 0, 0, {}, {"new_sha": "same"})
+
+        renders = {"base": capture(RATE, 4 * RATE, RATE), "short_intro": capture(5 * RATE, RATE)}
+        check_decay(renders)
+        renders["hold_tail"] = capture(5 * RATE, 2 * RATE)
+        with self.assertRaisesRegex(ValueError, "Incomplete"):
+            check_decay(renders)
+        power = renders["power_tail"] = capture(5 * RATE, 2 * RATE)
+        check_decay(renders)
+        power.metrics["new_sha"] = "changed"
+        with self.assertRaisesRegex(ValueError, "incoming stem"):
+            check_decay(renders)
+        power.metrics["new_sha"] = "same"
+        power.plan["lead_frames"] = 1
+        with self.assertRaisesRegex(ValueError, "source clock"):
+            check_decay(renders)
+        power.plan["lead_frames"] = 0
+        echo = renders["after_echo"] = capture(6 * RATE, RATE)
+        with self.assertRaisesRegex(ValueError, "echo control"):
+            check_decay(renders)
+        echo.plan["last_echo_frame"] = 6 * RATE
+        check_decay(renders)
 
     def test_longer_observation_measures_a_dry_note_outside_the_three_second_window(self):
         plan = dict(self.plan, join_frames=5 * RATE)
