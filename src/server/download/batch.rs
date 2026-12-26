@@ -1,8 +1,8 @@
 use super::*;
-use std::time::Instant;
 
 pub(super) struct Prepared {
     id: String,
+    page: String,
     created: Instant,
     route: Value,
     output: music::Export,
@@ -12,59 +12,74 @@ pub(super) struct Prepared {
 fn normalize(input: &str) -> String {
     input
         .to_lowercase()
-        .replace(['—', '–'], "-")
-        .split_whitespace()
+        .replace(['—', '–', '‑', '‐', '−', '‒'], "-")
+        .split('-')
+        .map(|s| s.split_whitespace().collect::<Vec<_>>().join(" "))
         .collect::<Vec<_>>()
-        .join(" ")
+        .join("-")
 }
 
 fn matches_title(query: &str, song: &Value) -> bool {
     let title = normalize(text(&song["title"]));
     let artist = normalize(text(&song["artist"]));
     let wanted = normalize(query);
-    !title.is_empty()
-        && (wanted == title
-            || (!artist.is_empty()
-                && (wanted == format!("{artist} - {title}")
-                    || wanted == format!("{artist} {title}"))))
+    if title.is_empty() {
+        return false;
+    }
+    // Extractors sometimes supply a short track tag that omits "live",
+    // "cover" or a remix name from the actual upload title.
+    let original = normalize(text(&song["original_title"]));
+    if !original.is_empty()
+        && original != title
+        && original != format!("{artist}-{title}")
+        && original != format!("{title}-{artist}")
+        && original != format!("{artist} {title}")
+    {
+        return false;
+    }
+    if wanted == title {
+        return true;
+    }
+    if artist.is_empty() {
+        return false;
+    }
+    let bare = title
+        .strip_prefix(&format!("{artist}-"))
+        .or_else(|| title.strip_suffix(&format!("-{artist}")))
+        .unwrap_or(&title);
+    !bare.is_empty()
+        && (wanted == format!("{artist}-{bare}")
+            || wanted == format!("{bare}-{artist}")
+            || wanted == format!("{artist} {bare}"))
 }
 
-fn unique(query: &str, hits: Vec<Value>, route: &Value) -> Result<Value> {
-    let mut found = None;
+fn matches(query: &str, hits: Vec<Value>, route: &Value) -> Result<Vec<String>> {
+    let mut found = vec![];
     for song in hits {
         if !matches_title(query, &song) {
             continue;
         }
-        let Some(page) = music::fallback::public_page(text(&song["url"])) else {
-            continue;
-        };
-        if music::allow(&page, route).is_err() {
-            continue;
-        }
-        if let Some((old, _)) = &found {
-            ensure!(
-                old == &page,
-                i18n::text(
-                    "Несколько совпадений. Укажите прямую ссылку.",
-                    "Multiple matches. Enter a direct link.",
-                )
-            );
-        } else {
-            found = Some((page, song));
+        if let Some(page) = music::fallback::public_page(text(&song["url"]))
+            && music::allow(&page, route).is_ok()
+            && !found.contains(&page)
+        {
+            found.push(page);
         }
     }
-    let (page, mut song) = found.context(i18n::text(
-        "Нет точного совпадения. Проверьте название или укажите ссылку.",
-        "No exact match. Check the title or enter a link.",
-    ))?;
-    song["url"] = json!(page);
-    Ok(song)
+    ensure!(
+        !found.is_empty(),
+        i18n::text(
+            "Нет точного совпадения. Проверьте название или укажите ссылку.",
+            "No exact match. Check the title or enter a link.",
+        )
+    );
+    Ok(found)
 }
 
-async fn find(query: &str, route: &Value, output: music::Export) -> Result<Value> {
+async fn find(query: &str, route: &Value, output: music::Export) -> Result<Vec<String>> {
     if let Some(page) = music::fallback::public_page(query) {
         music::allow(&page, route)?;
-        return Ok(json!({"url":page}));
+        return Ok(vec![page]);
     }
     let first = query.split_whitespace().next().unwrap_or_default();
     ensure!(
@@ -110,44 +125,130 @@ async fn find(query: &str, route: &Value, output: music::Export) -> Result<Value
             "Enable a source in Music settings"
         )
     );
-    unique(query, hits, route)
+    matches(query, hits, route)
+}
+
+// A platform video ID identifies an upload, not a recording. Require a
+// common ISRC or the same verified publisher and measured duration.
+fn preferred(items: &[&Value]) -> Option<usize> {
+    let first = items.first()?;
+    let artist = normalize(text(&first["artist"]));
+    let title = normalize(text(&first["title"]));
+    let isrc = text(&first["isrc"]);
+    let publisher = text(&first["publisher"]);
+    let duration = first["duration"].as_f64().unwrap_or_default();
+    if items.len() < 2
+        || artist.is_empty()
+        || title.is_empty()
+        || !items.iter().all(|m| {
+            let same_code = !isrc.is_empty() && m["isrc"] == isrc;
+            let same_publisher = isrc.is_empty()
+                && text(&m["isrc"]).is_empty()
+                && duration > 0.
+                && !publisher.is_empty()
+                && m["publisher"] == publisher
+                && m["official"] == true;
+            (same_code || same_publisher)
+                && normalize(text(&m["artist"])) == artist
+                && normalize(text(&m["title"])) == title
+                && normalize(text(&m["original_title"]))
+                    == normalize(text(&first["original_title"]))
+                && m["duration"].as_f64().unwrap_or_default() == duration
+        })
+    {
+        return None;
+    }
+    let rank = |m: &Value| {
+        (
+            m["official"] == true,
+            m["view_count"].as_u64().unwrap_or_default(),
+        )
+    };
+    let best = items.iter().map(|m| rank(m)).max()?;
+    let mut winners = items.iter().enumerate().filter(|(_, m)| rank(m) == best);
+    let index = winners.next()?.0;
+    winners.next().is_none().then_some(index)
 }
 
 pub(super) async fn check(
     slot: &Slot,
-    query: &str,
+    d: &Value,
     route: Value,
     output: music::Export,
 ) -> Result<Value> {
-    let song = match find(query, &route, output).await {
-        Ok(song) => song,
-        Err(err) if music::connection_lost(&err) => {
-            return Ok(json!({"error":err.to_string(),"retryable":true,"suggestLink":true}));
-        }
-        Err(err) => return Ok(json!({"skipped":true,"reason":err.to_string()})),
-    };
-    let page = text(&song["url"]);
-    let track = match music::download_track(page, text(&route["music_proxy"]), output).await {
-        Ok(track) => track,
-        Err(err) => {
-            return Ok(
-                json!({"url":page,"title":song["title"],"skipped":err.is::<music::Unavailable>(),
-            "retryable":music::connection_lost(&err),"suggestLink":true,"reason":err.to_string()}),
-            );
-        }
-    };
-    // A flat search result can be stale. Never substitute a different version.
-    if song["title"].is_string() && !matches_title(query, &track.meta) {
-        return Ok(
-            json!({"url":page,"title":track.meta["title"],"skipped":true,
-            "reason":i18n::text("Название изменилось. Проверьте ссылку.", "Title changed. Check the link.")}),
+    let query = text(&d["query"]).trim();
+    let direct = music::fallback::public_page(query);
+    let pages = if let Some(selected) = d["selected"].as_str() {
+        let page = music::fallback::public_page(selected).context("Invalid source")?;
+        ensure!(
+            direct.as_ref().is_none_or(|url| url == &page),
+            "Source changed"
         );
+        music::allow(&page, &route)?;
+        vec![page]
+    } else {
+        match find(query, &route, output).await {
+            Ok(pages) => pages,
+            Err(err) => {
+                let mut data = failure(err);
+                data["skipped"] = json!(data["retryable"] != true && data["rateLimited"] != true);
+                data["suggestLink"] = json!(data["restricted"] != true);
+                return Ok(data);
+            }
+        }
+    };
+    let multiple = pages.len() > 1;
+    let mut choices = vec![];
+    let mut verified = vec![];
+    for page in pages {
+        let track = match music::download_track(&page, text(&route["music_proxy"]), output).await {
+            Ok(track) => track,
+            Err(err) if multiple && err.is::<music::Unavailable>() => continue,
+            Err(err) => {
+                let skipped = err.is::<music::Unavailable>();
+                let mut data = failure(err);
+                data["skipped"] = json!(skipped);
+                data["suggestLink"] = json!(!skipped && data["restricted"] != true);
+                return Ok(data);
+            }
+        };
+        // Recheck the full recording even for a previously selected public link.
+        if direct.is_none() && !matches_title(query, &track.meta) {
+            continue;
+        }
+        if !multiple {
+            return Ok(prepare(slot, text(&d["job"]), route, output, &page, track));
+        }
+        choices.push(json!({"url":page,"artist":track.meta["artist"],"title":track.meta["title"],
+            "height":track.meta["height"],"views":track.meta["view_count"],"official":track.meta["official"]}));
+        verified.push((page, track));
     }
-    Ok(prepare(slot, route, output, page, track))
+    if let Some(index) = preferred(
+        &verified
+            .iter()
+            .map(|(_, track)| &track.meta)
+            .collect::<Vec<_>>(),
+    ) {
+        let (page, track) = verified.swap_remove(index);
+        return Ok(prepare(slot, text(&d["job"]), route, output, &page, track));
+    }
+    let reason = if choices.is_empty() {
+        i18n::text(
+            "Нет подтверждённого совпадения. Проверьте ссылку.",
+            "No verified match. Check the link.",
+        )
+    } else {
+        i18n::text(
+            "Выберите запись для скачивания",
+            "Choose a recording to download",
+        )
+    };
+    Ok(json!({"skipped":true,"choices":choices,"reason":reason}))
 }
 
 fn prepare(
     slot: &Slot,
+    job: &str,
     route: Value,
     output: music::Export,
     page: &str,
@@ -156,13 +257,27 @@ fn prepare(
     let id = rand::random::<u128>().to_string();
     let reply = json!({"ticket":id,"url":page,"title":track.meta["title"],"artist":track.meta["artist"],
         "height":track.meta["height"]});
-    *slot.ready.lock() = Some(Prepared {
-        id,
-        created: Instant::now(),
-        route,
-        output,
-        track,
-    });
+    let mut ready = slot.ready.lock();
+    ready.retain(|_, p| p.created.elapsed() < Duration::from_secs(60));
+    if ready.len() >= 16
+        && let Some(key) = ready
+            .iter()
+            .min_by_key(|(_, p)| p.created)
+            .map(|(key, _)| key.clone())
+    {
+        ready.remove(&key);
+    }
+    ready.insert(
+        job.to_owned(),
+        Prepared {
+            page: page.to_owned(),
+            id,
+            created: Instant::now(),
+            route,
+            output,
+            track,
+        },
+    );
     reply
 }
 
@@ -171,21 +286,50 @@ pub(super) fn take(
     d: &Value,
     route: &Value,
     output: music::Export,
-) -> Result<music::Track> {
+) -> Result<(String, music::Track)> {
+    let job = text(&d["job"]);
     let mut ready = slot.ready.lock();
     ensure!(
-        ready.as_ref().is_some_and(|p| d["ticket"] == p.id
+        ready.get(job).is_some_and(|p| d["ticket"] == p.id
             && p.output == output
             && &p.route == route
             && p.created.elapsed() < Duration::from_secs(60)),
         i18n::text("Проверка устарела. Повторите.", "Check expired. Retry.")
     );
-    Ok(ready.take().unwrap().track)
+    let p = ready.remove(job).unwrap();
+    Ok((p.page, p.track))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn popularity_only_breaks_ties_between_equivalent_recordings() {
+        let a = json!({"artist":"North","title":"Echo","duration":180,"isrc":"ZZABC2600001","view_count":2});
+        let mut b = a.clone();
+        b["view_count"] = json!(1000);
+        assert_eq!(preferred(&[&a, &b]), Some(1));
+        assert_eq!(preferred(&[&b, &a]), Some(0));
+        let mut official = a.clone();
+        official["official"] = json!(true);
+        assert_eq!(preferred(&[&b, &official]), Some(1));
+        assert_eq!(preferred(&[&a, &a]), None);
+        for (k, v) in [
+            ("artist", json!("Somebody")),
+            ("title", json!("Echo live")),
+            ("duration", json!(181)),
+            ("isrc", Value::Null),
+            ("original_title", json!("Echo remix")),
+        ] {
+            let mut other = b.clone();
+            other[k] = v;
+            assert_eq!(preferred(&[&a, &other]), None);
+        }
+        b["isrc"] = Value::Null;
+        official["isrc"] = Value::Null;
+        assert_eq!(preferred(&[&b, &official]), None);
+    }
 
     #[test]
     fn exact_recordings_only_and_no_arbitrary_first_match() {
@@ -197,11 +341,28 @@ mod tests {
             json!({"url":"https://soundcloud.com/group/track","title":"Group - One, Two-Three"});
         let query = "group — One, Two-Three";
         assert_eq!(
-            unique(query, vec![song.clone(), alias.clone()], &route).unwrap()["url"],
+            matches(query, vec![song.clone(), alias.clone()], &route).unwrap()[0],
             alias["url"]
         );
-        assert!(unique(query, vec![alias, other], &route).is_err());
-        assert!(unique(query, vec![], &route).is_err());
+        assert_eq!(matches(query, vec![alias, other], &route).unwrap().len(), 2);
+        assert!(matches(query, vec![], &route).is_err());
+        for q in [
+            "ONE,  Two‐Three– group",
+            " One, Two-Three  — GROUP ",
+            "group - One, Two-Three",
+            "Group One, Two-Three",
+        ] {
+            assert!(matches_title(q, &song), "{q}");
+        }
+        assert!(!matches_title("One, Two-Three — Other", &song));
+        assert!(!matches_title(
+            "Echo — North",
+            &json!({"artist":"North","title":"Echo","original_title":"North - Echo (cover)"})
+        ));
+        assert!(matches_title(
+            "One, Two-Three — Group",
+            &json!({"artist":"Group","title":"Group - One, Two-Three"})
+        ));
         for title in [
             "One, Two-Three (Remix)",
             "One, Two-Three live",
@@ -209,7 +370,8 @@ mod tests {
         ] {
             let mut version = song.clone();
             version["title"] = json!(title);
-            assert!(unique(query, vec![version], &route).is_err());
+            assert!(!matches_title("One, Two-Three — Group", &version));
+            assert!(matches(query, vec![version], &route).is_err());
         }
     }
 
@@ -236,6 +398,7 @@ mod tests {
         let output = music::Export::Mp4(1080);
         let reply = prepare(
             slot,
+            "batch",
             route.clone(),
             output,
             "https://youtu.be/abcdefghijk",
@@ -246,6 +409,15 @@ mod tests {
         let d = json!({"cmd":"download_save","job":"batch","format":"mp4","quality":1080,
             "instance":instance,"ticket":reply["ticket"]});
         assert_eq!(command(&server, &d).await.0["ok"], false);
+        assert!(
+            take(
+                slot,
+                &json!({"job":"other","ticket":reply["ticket"]}),
+                &route,
+                output
+            )
+            .is_err()
+        );
         assert!(take(slot, &d, &route, music::Export::Mp3).is_err());
         assert!(take(slot, &d, &route, music::Export::Mp4(480)).is_err());
         assert!(take(slot, &d, &Value::Null, output).is_err());
@@ -261,7 +433,7 @@ mod tests {
         let mut d = json!({"cmd":"download_check","job":"batch","format":"mp3","instance":instance,
             "query":"https://soundcloud.com/artist/title/private"});
         assert_eq!(command(&server, &d).await.0["ok"], false);
-        assert!(server.download.active.lock().is_none());
+        assert!(server.download.active.lock().is_empty());
         d["permitted"] = json!(true);
         assert_eq!(command(&server, &d).await.0["skipped"], true);
         d["cmd"] = json!("download_save");

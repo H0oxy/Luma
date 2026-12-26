@@ -283,3 +283,16 @@ allowlisting, local origin checks, export isolation and header filtering.
   Toggle pause using the current entry ID. Keep explicit play actions.
 - **Verification** The dock test checks pause, resume, upcoming covers,
   a different song, duplicate URLs across playlists and viewer requests.
+
+### Reversed titles failed and interrupted downloads lost progress
+
+- **Cause** Lookup recognized only artist-first pairs. A single global
+  ticket and a live FFmpeg connection could not survive a panel reload.
+- **Fix** Match both orders, recheck upload titles and rank equivalent,
+  authorized recordings by verified publisher and views. Ask on ambiguity.
+  Windows limits jobs by free memory and CPU and runs one export at a time.
+  The panel restores the list without consent or folder grants. Reselect
+  the same folder to reuse direct HTTP parts in `.luma-parts`. Require a
+  matching validator and exact range, or ask before starting over.
+- **Verification** Local fixtures cover interrupted and changed objects,
+  access denials, split MP4, completed files, cancellation and source choice.

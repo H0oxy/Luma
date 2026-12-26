@@ -1,19 +1,18 @@
 "use strict";
 
-// Only the active row owns a request. The server verifies each recording
-// and keeps its signed streams behind a short-lived, single-use ticket.
+// The server bounds concurrent work and issues a single-use ticket per job.
 const Downloads = (() => {
-  const labels = {wait:"Ожидает",check:"Проверяется",save:"Скачивается",done:"Готово",error:"Ошибка",skip:"Пропущено"};
+  const labels = {wait:"Ожидает",pause:"На паузе",check:"Проверяется",save:"Скачивается",done:"Готово",error:"Ошибка",skip:"Пропущено"};
   const storage = "luma-downloads-v1";
-  let rows = [], active, folder, picking = false, qualityBox;
+  let rows = [], active, folder, batch, customFolder = false, picking = false, qualityBox;
   // Persist display data only. Consent, folder grants and stream tickets
   // always require a new action after a reload.
   function remember() {
     try {
       localStorage.setItem(storage,JSON.stringify({
-        format:$("dl-format").value,quality:qualityBox.value,
-        rows:rows.map(({query,state,message,artist,title,url,duplicate}) =>
-          ({query,state,message,artist,title,url,duplicate}))
+        batch,customFolder,format:$("dl-format").value,quality:qualityBox.value,
+        rows:rows.map(({query,state,message,artist,title,url,duplicate,selected,restart}) =>
+          ({query,state,message,artist,title,url,duplicate,selected,restart}))
       }));
     } catch {}
   }
@@ -21,15 +20,16 @@ const Downloads = (() => {
     let data;
     try { data = JSON.parse(localStorage.getItem(storage)); } catch {}
     if (!Array.isArray(data?.rows) || !data.rows.length) return;
+    batch=data.batch;
+    customFolder=data.customFolder===true;
     $("dl-format").value = data.format==="mp4" ? "mp4" : "mp3";
     qualityBox.value = data.quality || "max";
     rows = data.rows.filter(r=>typeof r?.query==="string").map(r=>{
       const row = make(r.query);
-      if (["done","error","skip"].includes(r.state)) {
-        const {state,message,artist,title,url,duplicate} = r;
-        Object.assign(row,{state,message,artist,title,url,duplicate});
-        render(row);
-      }
+      const {message,artist,title,url,duplicate,selected,restart} = r;
+      const state=["done","error","skip"].includes(r.state) ? r.state : "pause";
+      Object.assign(row,{state,message:state==="pause"?"":message,artist,title,url,duplicate,selected,restart});
+      render(row);
       return row;
     });
     $("dl-input").value = rows.map(r=>r.query).join("\n");
@@ -60,27 +60,41 @@ const Downloads = (() => {
   }
   function controls() {
     const busy = !!active || picking;
+    const needsFolder=customFolder && !folder;
+    if (needsFolder) text("dl-path",tr("Выберите прежнюю папку"));
     for (const id of ["dl-input","dl-format","dl-folder","dl-consent"]) $(id).disabled = busy;
     qualityBox.disabled = busy;
     $("dl-quality").classList.toggle("hidden",$("dl-format").value !== "mp4");
-    $("dl-start").disabled = busy || !$("dl-consent").checked || !entries($("dl-input").value).length ||
-      (rows.length>0 && rows.every(r=>r.state==="done" || r.duplicate));
+    $("dl-start").disabled = busy || needsFolder || !$("dl-consent").checked || !entries($("dl-input").value).length ||
+      (rows.length>0 && rows.every(r=>r.state==="done" || r.duplicate || r.restart || r.choices?.length));
     $("dl-start").classList.toggle("hidden",!!active);
     $("dl-cancel").classList.toggle("hidden",!active);
     $("dl-cancel").disabled = !!active?.cancelled;
-    for (const row of rows) row.retry.disabled = busy || !$("dl-consent").checked;
+    $("dl-pause").classList.toggle("hidden",!active);
+    $("dl-pause").disabled = !!active?.cancelled;
+    for (const row of rows) {
+      row.retry.disabled = busy || needsFolder || !$("dl-consent").checked;
+      for (const button of row.sources.children) button.disabled=row.retry.disabled;
+    }
   }
   function render(row) {
     row.phase.className = "phase "+row.state;
-    row.phase.textContent = tr(labels[row.state]);
+    row.phase.textContent = tr(row.choices?.length?"Нужен выбор":labels[row.state]);
     row.detail.textContent = row.message || "";
     row.source.textContent = [row.artist,row.title,row.url].filter(Boolean).join(" · ");
-    row.retry.classList.toggle("hidden",!["error","skip"].includes(row.state) || row.duplicate);
+    row.retry.textContent = tr(row.restart?"Начать заново":"Повторить");
+    row.retry.classList.toggle("hidden",!["error","skip","pause"].includes(row.state) || row.duplicate || !!row.choices?.length);
+    row.sources.replaceChildren(...(row.choices||[]).map(choice=>{
+      const label=[choice.artist,choice.title,choice.official && tr("Официальный источник"),
+        choice.views!=null && tr("Просмотров: {0}",choice.views),choice.url].filter(Boolean).join(" · ");
+      return h("button",{class:"pill",text:label,title:tr("Подтвердить выбор"),disabled:!!active || !$("dl-consent").checked,
+        onclick:()=>start(row,choice.url)});
+    }));
   }
   function make(query) {
-    const row = {query,state:"wait",phase:h("span"),source:h("small"),detail:h("small"),
-      retry:h("button",{class:"pill",text:tr("Повторить"),onclick:()=>start(row)})};
-    row.el = h("li",{class:"between"},h("div",{class:"col"},row.phase,h("b",{text:query}),row.source,row.detail),row.retry);
+    const row = {query,state:"wait",phase:h("span"),source:h("small"),detail:h("small"),sources:h("div",{class:"sources"}),
+      retry:h("button",{class:"pill",onclick:()=>start(row)})};
+    row.el = h("li",{class:"between"},h("div",{class:"col"},row.phase,h("b",{text:query}),row.source,row.sources,row.detail),row.retry);
     render(row);
     return row;
   }
@@ -99,13 +113,26 @@ const Downloads = (() => {
     progress();
     remember();
   }
-  async function processRow(row,job,options,seen) {
-    const request = (cmd,data) => post("/api/cmd",{cmd,instance:job.instance,job:job.id,permitted:true,...options,...data});
-    const cancelled = () => job.cancelled || job.instance !== S?.instance;
+  function stopped(row,queue) {
+    update(row,queue.paused?"pause":"skip",queue.paused?"":tr("Загрузка отменена"));
+  }
+  async function processRow(row,job,queue,options) {
+    const request = async(cmd,data) => {
+      const result=await post("/api/cmd",{cmd,instance:queue.instance,job:job.id,batch,permitted:true,...options,...data});
+      if (result.rateLimited) {
+        queue.paused = queue.cancelled = true;
+        result.error=tr("Источник ограничил запросы. Продолжите позже.");
+      }
+      if (Number.isInteger(result.limit)) queue.limit=Math.max(1,Math.min(4,result.limit));
+      if (!queue.cancelled && result.ok && result.ticket) queue.pump();
+      return result;
+    };
+    const cancelled = () => queue.cancelled || queue.instance !== S?.instance;
     update(row,"check");
     let result;
     for (let attempt=0;attempt<3;attempt++) {
-      result = await request("download_check",{query:row.query});
+      result = await request("download_check",{query:row.query,selected:row.selected});
+      if (result.rateLimited) return update(row,"error",result.error);
       if (!result.retryable || attempt===2 || cancelled()) break;
       const delay = 2 ** (attempt+1);
       update(row,"check",tr("Сбой сети. Повтор через {0} с",delay));
@@ -116,57 +143,98 @@ const Downloads = (() => {
       job.wake = null;
       if (cancelled()) break;
     }
-    if (cancelled() || result.cancelled) return update(row,"skip",tr("Загрузка отменена"));
+    if (cancelled() || result.cancelled) return stopped(row,queue);
     const {url,title,artist,ticket,height} = result;
-    Object.assign(row,{url,title,artist});
+    Object.assign(row,{url,title,artist,choices:result.choices});
     if (!result.ok || !ticket || !url) {
       const hint = options.format==="mp3" ? tr("Можно указать ссылку SoundCloud с разрешённым автором скачиванием.") :
         tr("Укажите ссылку на видео с открытой лицензией.");
       const message = result.error || result.reason || tr("Не получилось");
       return update(row,result.skipped?"skip":"error",result.suggestLink ? message+" "+hint : message);
     }
-    if (seen.has(url)) {
+    if (queue.seen.has(url)) {
       row.duplicate = true;
       return update(row,"skip",tr("Повтор ссылки"));
     }
-    seen.add(url);
+    queue.seen.add(url);
+    row.selected=url;
     update(row,"save",height ? height+"p" : "");
-    const r = await request("download_save",{ticket,...(folder ? {folder} : {})});
+    const r = await request("download_save",{ticket,restart:!!row.restart,...(folder ? {folder} : {})});
+    row.restart=!!r.restart;
     if (r.ok && r.path) return update(row,"done",saved(r));
-    if (r.cancelled || cancelled()) return update(row,"skip",tr("Загрузка отменена"));
+    if (r.rateLimited) return update(row,"error",r.error);
+    if (r.cancelled || cancelled()) return stopped(row,queue);
     update(row,"error",r.error || tr("Не получилось"));
   }
-  async function start(retry) {
-    if (active || picking || !S || !$("dl-consent").checked) return;
+  async function start(retry,selected) {
+    if (active || picking || !S || (customFolder && !folder) || !$("dl-consent").checked) return;
     if (!retry && !rows.length) {
       rows = entries($("dl-input").value).map(make);
       $("dl-list").replaceChildren(...rows.map(r=>r.el));
     }
     if (!rows.length) return;
+    batch ||= crypto.randomUUID();
     const format = $("dl-format").value;
     const options = format==="mp4" ? {format,quality:limit(qualityBox)} : {format:"mp3"};
-    const job = active = {instance:S.instance,id:crypto.randomUUID()};
-    const seen = new Set(rows.filter(r=>r.state==="done").map(r=>r.url));
-    const pending = retry ? [retry] : rows.filter(r=>r.state!=="done" && !r.duplicate);
+    const queue = active = {instance:S.instance,jobs:new Set(),limit:1,
+      seen:new Set(rows.filter(r=>r.state==="done").map(r=>r.url))};
+    const pending = retry ? [retry] : rows.filter(r=>r.state!=="done" && !r.duplicate && !r.restart && !r.choices?.length);
+    if (selected) retry.selected=selected;
     for (const row of pending) {
-      Object.assign(row,{state:"wait",message:"",url:null,title:null,artist:null});
+      Object.assign(row,{state:"wait",message:"",choices:null});
       render(row);
     }
     controls();
+    remember();
     try {
-      for (const row of pending) {
-        if (job.cancelled || S?.instance !== job.instance) update(row,"skip",tr("Загрузка отменена"));
-        else await processRow(row,job,options,seen);
-      }
+      await new Promise(resolve=>{
+        let next=0;
+        queue.pump=()=>{
+          if (S?.instance!==queue.instance) queue.cancelled=true;
+          if (queue.cancelled) {
+            while (next<pending.length) {
+              const row=pending[next++];
+              row.state=queue.paused?"pause":"skip";
+              row.message=queue.paused?"":tr("Загрузка отменена");
+              render(row);
+            }
+          }
+          while (next<pending.length && queue.jobs.size<queue.limit) {
+            const job={id:crypto.randomUUID()+"-"+next};
+            queue.jobs.add(job);
+            const row=pending[next++];
+            processRow(row,job,queue,options)
+              .catch(()=>update(row,"error",tr("Не получилось")))
+              .finally(()=>{queue.jobs.delete(job);queue.pump();});
+          }
+          if (!queue.jobs.size) resolve();
+        };
+        queue.pump();
+      });
     } finally {
       active = null;
+      remember();
       controls();
       progress();
     }
   }
+  async function stop(paused) {
+    if (!active || active.cancelled) return;
+    const queue=active;
+    queue.paused=paused;
+    queue.cancelled=true;
+    controls();
+    await Promise.all([...queue.jobs].map(async job=>{
+      job.wake?.();
+      const r=await post("/api/cmd",{cmd:"download_cancel",job:job.id,instance:queue.instance});
+      if (!r.ok && active===queue) toast(r.error);
+    }));
+  }
   function reset() {
-    if (active) active.cancelled = true;
-    active?.wake?.();
+    if (active) {
+      active.cancelled=true;
+      for(const job of active.jobs) job.wake?.();
+    }
     folder = null;
     $("dl-path").title = "";
     text("dl-path","Luma / Downloads");
@@ -182,7 +250,9 @@ const Downloads = (() => {
     if (instance === S?.instance && !r.cancelled) {
       if (r.ok && r.folder) {
         folder = r.folder;
+        customFolder = true;
         $("dl-path").title = $("dl-path").textContent = r.path;
+        remember();
       } else toast(r.error);
     }
     picking = false;
@@ -204,8 +274,16 @@ const Downloads = (() => {
     $("dl-consent").checked = false;
     $("dl-input").oninput = () => {
       $("dl-consent").checked = false;
-      const completed = new Map(rows.filter(r=>r.state==="done").map(r=>[r.query,r]));
-      rows = completed.size ? entries($("dl-input").value).map(q=>completed.get(q) || make(q)) : [];
+      const previous=new Map(rows.map(r=>[r.query,r]));
+      const input=entries($("dl-input").value);
+      if (!input.length) {
+        batch=null;
+        if (!folder) {
+          customFolder=false;
+          text("dl-path","Luma / Downloads");
+        }
+      }
+      rows=previous.size ? input.map(q=>previous.get(q)||make(q)) : [];
       $("dl-list").replaceChildren(...rows.map(r=>r.el));
       remember();
       controls();
@@ -214,15 +292,8 @@ const Downloads = (() => {
     $("dl-format").onchange = $("dl-consent").onchange = controls;
     $("dl-folder").onclick = pick;
     $("dl-start").onclick = () => start();
-    $("dl-cancel").onclick = async () => {
-      if (!active || active.cancelled) return;
-      const job = active;
-      job.cancelled = true;
-      job.wake?.();
-      controls();
-      const r = await post("/api/cmd",{cmd:"download_cancel",job:job.id,instance:job.instance});
-      if (!r.ok && active === job) toast(r.error);
-    };
+    $("dl-cancel").onclick = () => stop(false);
+    $("dl-pause").onclick = () => stop(true);
     language();
     restore();
   }

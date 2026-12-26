@@ -824,6 +824,29 @@ pub async fn download_track(page: &str, proxy: &str, output: Export) -> Result<T
         }
     })?;
     let mut track = download_source(&info, page, proxy, output != Export::Mp3)?;
+    // Export metadata only. Never persist signed media URLs or headers.
+    track.meta["resource"] = json!([
+        info["id"],
+        info["format_id"],
+        track.meta["artist"],
+        info["title"],
+        info["duration"],
+        info["isrc"]
+    ]);
+    track.meta["isrc"] = info["isrc"].clone();
+    track.meta["original_title"] = info["title"].clone();
+    track.meta["publisher"] = info["channel_id"].clone();
+    track.meta["official"] = json!(
+        info["channel_is_verified"] == true
+            && !string(&info, "artist").is_empty()
+            && string(&info, "artist").to_lowercase() == string(&info, "channel").to_lowercase()
+    );
+    let direct = |f: &Value| matches!(string(f, "protocol"), "http" | "https");
+    track.meta["direct"] = json!(
+        info["requested_formats"]
+            .as_array()
+            .map_or_else(|| direct(&info), |fs| fs.iter().all(direct))
+    );
     if let Export::Mp4(limit) = output {
         let height = video_height(&info, limit).context(no_video())?;
         track.meta["height"] = json!(height);

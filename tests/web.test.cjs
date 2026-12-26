@@ -259,9 +259,57 @@ test("batch queue verifies titles sequentially, skips aliases and errors, and re
   assert.equal(next.get("dl-list").firstChild.firstChild.firstChild.textContent,"Готово");
   next.allow();
   await next.get("dl-start").onclick();
-  assert.deepEqual(next.calls.map(c=>c.query),["Bad","Ambiguous"]);
+  assert.equal(next.calls.length,0);
+  assert.equal(next.get("dl-path").textContent,"Выберите прежнюю папку");
+  await next.get("dl-folder").onclick();
+  await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.slice(1).map(c=>c.query),["Bad","Ambiguous"]);
   next.enter("New");
   assert.equal(next.get("dl-consent").checked,false);
+});
+
+test("parallel jobs obey the server limit, pause independently and resume their original selections",async()=>{
+  const stored=new Map(),saving=new Map();
+  const fixture=await batchPanel(({cmd,job,query})=>{
+    if(cmd==="download_check")return {ok:true,ticket:query,url:"source/"+query,limit:2};
+    if(cmd==="download_cancel"){saving.get(job)?.({ok:true,cancelled:true});return {ok:true};}
+    return new Promise(resolve=>saving.set(job,resolve));
+  },stored);
+  fixture.enter("One;Two;Three");fixture.allow();
+  const pending=fixture.get("dl-start").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saving.size,2);
+  assert.ok(!fixture.calls.some(c=>c.query==="Three"));
+  await fixture.get("dl-pause").onclick();
+  await pending;
+  assert.equal(fixture.calls.filter(c=>c.cmd==="download_cancel").length,2);
+  assert.ok(fixture.get("dl-list").children.every(r=>r.firstChild.firstChild.textContent==="На паузе"));
+  const next=await batchPanel(({cmd,query})=>cmd==="download_check"?
+    {ok:true,url:"source/"+query,ticket:query,limit:2}:{ok:true,path:"done.mp3"},stored);
+  assert.equal(next.calls.length,0);
+  next.allow();await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.filter(c=>c.query).map(c=>c.selected),["source/One","source/Two",undefined]);
+  assert.equal(next.get("dl-progress").value,3);
+});
+
+test("uncertain sources and restarts require a click, HTTP 429 pauses later rows",async()=>{
+  const {calls,get,enter,allow}=await batchPanel(({query,selected,restart,cmd})=>{
+    if(query==="Wait")return {ok:false,rateLimited:true,limit:1,error:"429"};
+    if(cmd==="download_save")return restart?{ok:true,path:"done.mp3"}:{ok:false,restart:true,error:"Range unavailable"};
+    if(selected)return {ok:true,ticket:"checked",url:selected};
+    return {ok:true,skipped:true,choices:[{title:"Version A",url:"a"},{title:"Version B",url:"b"}]};
+  });
+  enter("Pick;Wait;Later");allow();
+  await get("dl-start").onclick();
+  assert.deepEqual(calls.map(c=>c.query),["Pick","Wait"]);
+  const row=get("dl-list").firstChild;
+  await row.firstChild.children[3].children[1].onclick();
+  assert.equal(calls.at(-2).selected,"b");
+  assert.equal(calls.at(-1).restart,false);
+  assert.equal(row.lastChild.textContent,"Начать заново");
+  await row.lastChild.onclick();
+  assert.equal(calls.at(-1).restart,true);
+  assert.equal(row.firstChild.firstChild.textContent,"Готово");
 });
 
 test("temporary lookup failures back off, cancellation stops retries and permanent errors let the next song start",async()=>{

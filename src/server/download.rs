@@ -1,22 +1,35 @@
-//! One cancellable export per player, independent of the playback cache.
+//! Independent transfers share one converter and never use the playback cache.
 use super::{Server, error, response, restarted, text};
 use crate::{i18n, media, music};
 use anyhow::{Context, Result, ensure};
 use axum::Json;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
-use std::{path::Path, process::Stdio, sync::Arc, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+    process::Stdio,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 use tokio::{sync::watch, time::timeout};
 
 mod batch;
 mod folder;
+mod load;
+mod transfer;
 
 pub(super) type Slot = Arc<Downloads>;
 
 #[derive(Default)]
 pub(super) struct Downloads {
-    active: Mutex<Option<(String, watch::Sender<()>)>>,
-    ready: Mutex<Option<batch::Prepared>>,
+    active: Mutex<Vec<(String, watch::Sender<()>)>>,
+    ready: Mutex<HashMap<String, batch::Prepared>>,
+    saving: Mutex<HashSet<String>>,
+    client: Mutex<Option<(String, reqwest::Client)>>,
+    converter: tokio::sync::Mutex<()>,
+    load: Mutex<load::Load>,
+    blocked: Mutex<Option<Instant>>,
     folder: Mutex<Option<(String, std::path::PathBuf)>>,
     picker: tokio::sync::Mutex<()>,
 }
@@ -33,11 +46,14 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
         return error(i18n::text("Неверный номер загрузки", "Invalid download ID"));
     }
     if d["cmd"] == "download_cancel" {
-        let slot = server.download.active.lock();
+        let slot = &server.download;
         let cancelled = slot
-            .as_ref()
-            .is_some_and(|(key, tx)| key == id && tx.send(()).is_ok());
-        return response(json!({"cancelled":cancelled}));
+            .active
+            .lock()
+            .iter()
+            .any(|(key, tx)| key == id && tx.send(()).is_ok());
+        let ticket = slot.ready.lock().remove(id);
+        return response(json!({"cancelled":cancelled || ticket.is_some()}));
     }
     let Some(output) = music::Export::parse(d).filter(|_| d["permitted"] == true) else {
         return error(i18n::text(
@@ -50,7 +66,7 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
         return run(
             &server.download,
             id,
-            batch::check(&server.download, text(&d["query"]).trim(), route, output),
+            batch::check(&server.download, d, route, output),
         )
         .await;
     }
@@ -87,47 +103,104 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
     };
 
     run(&server.download, id, async {
-        let (track, title) = if let Some((page, title)) = source {
-            (
-                music::download_track(&page, text(&route["music_proxy"]), output).await?,
-                title,
-            )
+        let slot = &server.download;
+        if let Some((page, title)) = source {
+            let _claim = claim(slot, &page)?;
+            let track = music::download_track(&page, text(&route["music_proxy"]), output).await?;
+            let _lock = slot.converter.lock().await;
+            let name = filename(&title, output != music::Export::Mp3, rand::random());
+            let path = export(&dir, &name, &track, output != music::Export::Mp3, None).await?;
+            Ok(json!({"path":path,"height":track.meta["height"]}))
         } else {
-            let track = batch::take(&server.download, d, &route, output)?;
-            let title = text(&track.meta["title"]).to_owned();
-            (track, title)
-        };
-        let path = export(&dir, &title, &track, output != music::Export::Mp3).await?;
-        Ok(json!({"path":path,"height":track.meta["height"]}))
+            let (page, track) = batch::take(slot, d, &route, output)?;
+            let _claim = claim(slot, &page)?;
+            transfer::save(slot, &dir, &page, track, output, d).await
+        }
     })
     .await
+}
+
+struct Claim<'a>(&'a Slot, &'a str);
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        self.0.saving.lock().remove(self.1);
+    }
+}
+fn claim<'a>(slot: &'a Slot, page: &'a str) -> Result<Claim<'a>> {
+    ensure!(
+        slot.saving.lock().insert(page.to_owned()),
+        i18n::text(
+            "Эта запись уже скачивается",
+            "Already downloading this recording"
+        )
+    );
+    Ok(Claim(slot, page))
+}
+
+fn failure(err: anyhow::Error) -> Value {
+    let msg = err.to_string();
+    let rate = msg.contains("429") || msg.to_lowercase().contains("too many requests");
+    let restricted = rate || msg.contains("401") || msg.contains("403");
+    let retryable = !restricted && music::connection_lost(&err);
+    json!({"error":msg,"retryable":retryable,"rateLimited":rate,"restricted":restricted,"restart":err.is::<transfer::Restart>()})
 }
 
 async fn run(slot: &Slot, id: &str, save: impl Future<Output = Result<Value>>) -> Json<Value> {
     let (tx, mut cancel) = watch::channel(());
     {
-        let mut slot = slot.active.lock();
-        // Dropping the HTTP request also releases the slot.
-        if slot.as_ref().is_some_and(|(_, tx)| !tx.is_closed()) {
+        let mut active = slot.active.lock();
+        active.retain(|(_, tx)| !tx.is_closed());
+        if active.len() >= 4 || active.iter().any(|(key, _)| key == id) {
             return error(i18n::text(
                 "Загрузка уже идёт",
                 "A download is already running",
             ));
         }
-        *slot = Some((id.into(), tx));
+        active.push((id.into(), tx));
     }
-    tokio::select! {
+    let task = async {
+        loop {
+            if slot.blocked.lock().is_some_and(|t| t > Instant::now()) {
+                anyhow::bail!(i18n::text(
+                    "HTTP 429. Повторите позже.",
+                    "HTTP 429. Try again later."
+                ));
+            }
+            let limit = slot.load.lock().limit();
+            if slot
+                .active
+                .lock()
+                .iter()
+                .filter(|(_, tx)| !tx.is_closed())
+                .take(limit)
+                .any(|(key, _)| key == id)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        }
+        save.await
+    };
+    let mut data = tokio::select! {
         biased;
-        _ = cancel.changed() => response(json!({"cancelled":true})),
-        result = timeout(Duration::from_secs(900), save) => match result {
-            Ok(Ok(data)) => response(data),
-            Ok(Err(err)) => response(json!({"error":err.to_string(),"retryable":music::connection_lost(&err)})),
-            Err(_) => error(i18n::text("Время загрузки истекло", "Download timed out")),
+        _ = cancel.changed() => json!({"cancelled":true}),
+        result = timeout(Duration::from_secs(3600), task) => match result {
+            Ok(Ok(data)) => data,
+            Ok(Err(err)) => failure(err),
+            Err(_) => json!({"error":i18n::text("Время загрузки истекло", "Download timed out")}),
+        }
+    };
+    if data["rateLimited"] == true {
+        let mut until = slot.blocked.lock();
+        if until.is_none_or(|t| t <= Instant::now()) {
+            *until = Some(Instant::now() + Duration::from_secs(60));
         }
     }
+    slot.load.lock().finish(&mut data);
+    response(data)
 }
 
-fn filename(title: &str, video: bool) -> String {
+fn filename(title: &str, video: bool, suffix: u64) -> String {
     let name: String = title
         .chars()
         .take(50)
@@ -140,25 +213,40 @@ fn filename(title: &str, video: bool) -> String {
         })
         .collect();
     let ext = if video { "mp4" } else { "mp3" };
-    format!(
-        "Luma - {} - {:08x}.{ext}",
-        name.trim(),
-        rand::random::<u32>()
-    )
+    format!("Luma - {} - {:08x}.{ext}", name.trim(), suffix)
 }
 
-async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> Result<String> {
+async fn export(
+    dir: &Path,
+    name: &str,
+    track: &music::Track,
+    video: bool,
+    local: Option<&[std::path::PathBuf]>,
+) -> Result<String> {
     let write_error = i18n::text(
         "Не удалось сохранить файл в выбранной папке",
         "Could not save the file in the selected folder",
     );
     tokio::fs::create_dir_all(dir).await.context(write_error)?;
+    load::space(dir, 0)?;
     let tmp = tempfile::NamedTempFile::new_in(dir)
         .context(write_error)?
         .into_temp_path();
     let mut cmd = media::ffmpeg();
     cmd.args(["-xerror", "-abort_on", "empty_output_stream"]);
-    let input = |cmd: &mut tokio::process::Command, stream: &music::Stream| {
+    let input = |cmd: &mut tokio::process::Command, stream: &music::Stream, index: usize| {
+        cmd.args(["-threads", "1"]);
+        if let Some(paths) = local {
+            cmd.args([
+                "-protocol_whitelist",
+                "file",
+                "-format_whitelist",
+                "mov,matroska,webm,mp3,ogg,flac,wav,aac,aiff",
+                "-i",
+            ])
+            .arg(&paths[index]);
+            return;
+        }
         // HTTP reconnect resumes at the byte offset for seekable inputs.
         // Do not restart a non-seekable stream or retry access denials.
         cmd.args([
@@ -177,14 +265,14 @@ async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> R
         ]);
         media::remote(cmd, stream, &track.proxy, 0.);
     };
-    input(&mut cmd, &track.audio);
+    input(&mut cmd, &track.audio, 0);
     if video {
         let stream = track
             .video
             .as_ref()
             .context(i18n::text("Нет видео для MP4", "No video for MP4"))?;
         if stream.url != track.audio.url {
-            input(&mut cmd, stream);
+            input(&mut cmd, stream, 1);
             cmd.args(["-map", "1:V:0"]);
         } else {
             cmd.args(["-map", "0:V:0"]);
@@ -193,7 +281,7 @@ async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> R
     } else {
         cmd.args(["-vn", "-c:a", "libmp3lame", "-q:a", "2", "-f", "mp3"]);
     }
-    let status = cmd
+    let mut child = cmd
         .args([
             "-map",
             "0:a:0",
@@ -206,12 +294,17 @@ async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> R
         .arg(&tmp)
         .stdout(Stdio::null())
         .stderr(Stdio::null())
-        .status()
-        .await
+        .spawn()
         .context(i18n::text(
             "Не удалось запустить FFmpeg",
             "Could not start FFmpeg",
         ))?;
+    let status = loop {
+        tokio::select! {
+            result=child.wait()=>break result?,
+            _=tokio::time::sleep(Duration::from_millis(500))=>load::space(dir,0)?,
+        }
+    };
     ensure!(
         status.success() && tmp.metadata().is_ok_and(|m| m.len() > 0),
         i18n::text(
@@ -219,7 +312,7 @@ async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> R
             "FFmpeg could not save the track. Check stream availability and free disk space"
         )
     );
-    let path = dir.join(filename(title, video));
+    let path = dir.join(name);
     tmp.persist_noclobber(&path).context(write_error)?;
     Ok(path.display().to_string())
 }
@@ -228,6 +321,25 @@ async fn export(dir: &Path, title: &str, track: &music::Track, video: bool) -> R
 mod tests {
     use super::*;
     use crate::App;
+
+    #[tokio::test]
+    async fn reservations_and_rate_limits_apply_across_docks() {
+        let slot = Slot::default();
+        let first = claim(&slot, "page").unwrap();
+        assert!(claim(&slot, "page").is_err());
+        assert!(claim(&slot, "different").is_ok());
+        drop(first);
+        assert!(claim(&slot, "page").is_ok());
+        let result = run(&slot, "test", async { anyhow::bail!("HTTP 429") })
+            .await
+            .0;
+        assert_eq!(result["limit"], 1);
+        assert_eq!(result["rateLimited"], true);
+        assert_eq!(
+            run(&slot, "next", async { panic!() }).await.0["rateLimited"],
+            true
+        );
+    }
 
     #[tokio::test]
     async fn stale_or_forged_downloads_do_not_start_tools_and_only_the_owner_can_cancel() {
@@ -253,17 +365,23 @@ mod tests {
             invalid[k] = v;
             assert_eq!(command(&server, &invalid).await.0["ok"], false);
         }
-        assert!(server.download.active.lock().is_none());
+        assert!(server.download.active.lock().is_empty());
         let pending = run(&server.download, "one", std::future::pending());
         tokio::pin!(pending);
         assert!(futures_util::poll!(&mut pending).is_pending());
         assert_eq!(
-            run(&server.download, "other", async { panic!() }).await.0["ok"],
+            run(&server.download, "one", async { panic!() }).await.0["ok"],
             false
         );
         d["cmd"] = json!("download_cancel");
         d["job"] = json!("other");
         assert_eq!(command(&server, &d).await.0["cancelled"], false);
+        let second = run(&server.download, "other", std::future::pending());
+        tokio::pin!(second);
+        assert!(futures_util::poll!(&mut second).is_pending());
+        assert_eq!(command(&server, &d).await.0["cancelled"], true);
+        assert_eq!(second.await.0["cancelled"], true);
+        assert!(futures_util::poll!(&mut pending).is_pending());
         d["job"] = json!("one");
         assert_eq!(command(&server, &d).await.0["cancelled"], true);
         assert_eq!(pending.await.0["cancelled"], true);
@@ -310,17 +428,20 @@ mod tests {
                 while !header.ends_with(b"\r\n\r\n") {
                     header.push(socket.read_u8().await.unwrap());
                 }
-                let header = String::from_utf8(header).unwrap();
+                let header = String::from_utf8(header).unwrap().to_ascii_lowercase();
                 let start = header
                     .lines()
-                    .find_map(|s| s.strip_prefix("Range: bytes="))
+                    .find_map(|s| s.strip_prefix("range: bytes="))
                     .and_then(|s| s.split_once('-'))
                     .and_then(|(n, _)| n.parse::<usize>().ok())
                     .unwrap_or(0);
                 offsets.push(start);
+                if start > 0 {
+                    assert!(header.contains("if-range: \"test\""));
+                }
                 let n = bytes.len();
                 let headers = format!(
-                    "HTTP/1.1 206 Partial Content\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{n}\r\nConnection: close\r\n\r\n",
+                    "HTTP/1.1 206 Partial Content\r\nETag: \"test\"\r\nContent-Type: audio/mpeg\r\nAccept-Ranges: bytes\r\nContent-Length: {}\r\nContent-Range: bytes {start}-{}/{n}\r\nConnection: close\r\n\r\n",
                     n - start,
                     n - 1
                 );
@@ -335,7 +456,7 @@ mod tests {
         let track = music::Track {
             initial: None,
             checked: std::time::Instant::now(),
-            meta: Value::Null,
+            meta: json!({"title":"resume","resource":["sample","mp3"],"direct":true}),
             site: "localhost".into(),
             audio: music::Stream {
                 url,
@@ -348,7 +469,14 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         timeout(
             Duration::from_secs(12),
-            export(dir.path(), "resume", &track, false),
+            transfer::save(
+                &Slot::default(),
+                dir.path(),
+                "fixture",
+                track,
+                music::Export::Mp3,
+                &json!({"batch":"test"}),
+            ),
         )
         .await
         .unwrap()
@@ -400,16 +528,26 @@ mod tests {
             video: None,
             proxy: String::new(),
         };
-        assert!(export(dir.path(), "no video", &track, true).await.is_err());
+        assert!(
+            export(dir.path(), "no video", &track, true, None)
+                .await
+                .is_err()
+        );
         for (video, split) in [(false, false), (true, false), (true, true)] {
             let mut stream = track.audio.clone();
             if split {
                 stream.url.push_str("?video");
             }
             track.video = Some(stream);
-            let path = export(dir.path(), "../CON:<|> ?*% --exec", &track, video)
-                .await
-                .unwrap();
+            let path = export(
+                dir.path(),
+                &filename("../CON:<|> ?*% --exec", video, rand::random()),
+                &track,
+                video,
+                None,
+            )
+            .await
+            .unwrap();
             assert_eq!(Path::new(&path).parent(), Some(dir.path()));
             let mut probe = media::ffmpeg();
             probe.arg("-i").arg(path).args(["-map", "0:a:0"]);
@@ -419,8 +557,48 @@ mod tests {
             let output = probe.args(["-f", "null", "-"]).output().await.unwrap();
             assert!(output.status.success());
         }
+        let clone_track = || music::Track {
+            initial: None,
+            checked: Instant::now(),
+            meta: json!({"resource":["fixture","av"],"title":"test","direct":true,"height":64}),
+            site: track.site.clone(),
+            audio: track.audio.clone(),
+            video: track.video.clone(),
+            secondary: None,
+            proxy: String::new(),
+        };
+        let batch = tempfile::tempdir().unwrap();
+        let options = json!({"batch":"batch1"});
+        let out = music::Export::Mp4(720);
+        let saved = transfer::save(
+            &Slot::default(),
+            batch.path(),
+            "fixture",
+            clone_track(),
+            out,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert!(Path::new(text(&saved["path"])).exists());
         server.abort();
-        assert!(export(dir.path(), "failed", &track, false).await.is_err());
+        let cached = transfer::save(
+            &Slot::default(),
+            batch.path(),
+            "fixture",
+            clone_track(),
+            out,
+            &options,
+        )
+        .await
+        .unwrap();
+        assert_eq!(cached["cached"], true);
+        assert_eq!(cached["path"], saved["path"]);
+        assert!(
+            export(dir.path(), "failed", &track, false, None)
+                .await
+                .is_err()
+        );
         assert_eq!(dir.path().read_dir().unwrap().count(), 3);
     }
 }
