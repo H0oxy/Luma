@@ -121,6 +121,61 @@ test("Spotify metadata stays text, opening and queueing a result send only its i
   assert.equal(p.get("q-url").value,"title");
 });
 
+test("a lost Spotify progress reply retries the same job without a second import", async () => {
+  let polls = 0;
+  const p = panel(r=>{
+    if (r.cmd==="spotify_import") return {ok:true,job:"job3"};
+    return ++polls===1 ? {ok:false,error:"offline"} :
+      {ok:true,done:true,result:{ok:true,pid:"mix",added:1},skipped:0};
+  });
+  await p.submit(track);
+  assert.equal(p.commits.length,0);
+  assert.equal(p.get("pl-progress").classList.hidden,false);
+  await p.submit(track);
+  assert.equal(p.calls.length,2);
+  await p.timers.get(900)();
+  assert.deepEqual(p.calls.slice(1),[
+    {cmd:"spotify_progress",instance:39,job:"job3"},
+    {cmd:"spotify_progress",instance:39,job:"job3"}
+  ]);
+  assert.deepEqual(p.commits,[[track,"mix",39,{ok:true,pid:"mix",added:1},0]]);
+  assert.equal(p.get("pl-progress").classList.hidden,true);
+});
+
+test("lost Spotify progress replies eventually report an unknown result and stop polling", async () => {
+  const p = panel(r=>r.cmd==="spotify_import" ? {ok:true,job:"job4"} : {ok:false,error:"offline"});
+  p.run("PanelI18n.setLanguage('en')");
+  await p.submit(track);
+  for (const delay of [900,1800,3600]) {
+    const poll = p.timers.get(delay);
+    p.timers.delete(delay);
+    await poll();
+  }
+  assert.equal(p.timers.size,0);
+  assert.equal(p.calls.length,5);
+  assert.ok(p.calls.slice(1).every(r=>r.cmd==="spotify_progress" && r.job==="job4"));
+  assert.equal(p.get("pl-progress").classList.hidden,true);
+  assert.equal(p.commits.length,1);
+  assert.equal(p.commits[0][3].ok,false);
+  assert.match(p.commits[0][3].error,/Could not check the import status.*offline/);
+});
+
+test("a confirmed cancellation settles an import during a status outage", async () => {
+  const p = panel(r=>{
+    if (r.cmd==="spotify_import") return {ok:true,job:"job5"};
+    if (r.cmd==="spotify_cancel") return {ok:true,done:true,result:{ok:false,error:"cancelled"}};
+    return {ok:false,error:"offline"};
+  });
+  await p.submit(track);
+  const late = p.timers.get(900);
+  await p.get("pl-progress").children[1].onclick();
+  await late();
+  assert.equal(p.calls.length,3);
+  assert.equal(p.commits.length,1);
+  assert.equal(p.commits[0][3].error,"cancelled");
+  assert.equal(p.get("pl-progress").classList.hidden,true);
+});
+
 test("An import can be cancelled by its job and cannot navigate away from another playlist", async () => {
   let cancelled = false;
   const p = panel(r=>{
@@ -135,8 +190,11 @@ test("An import can be cancelled by its job and cannot navigate away from anothe
   await p.submit(track);
   assert.equal(p.calls.length,2);
   p.ctx.viewPl = "other";
+  const pendingPoll = p.timers.get(900);
   await progress.children[1].onclick();
-  await p.timers.get(900)();
+  assert.equal(p.timers.has(900),false);
+  await pendingPoll();
+  assert.equal(p.calls.length,3);
   assert.deepEqual(p.calls[2],{cmd:"spotify_cancel",instance:39,job:"job3"});
   assert.deepEqual(p.notices,["cancelled"]);
   assert.equal(progress.classList.hidden,true);

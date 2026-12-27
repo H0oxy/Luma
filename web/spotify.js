@@ -254,16 +254,28 @@ const Spotify = (() => {
       if (!active()) return;
       cancel.disabled = true;
       const r = await request(instance,"cancel",{job});
-      if (active() && !r.ok) { cancel.disabled = false; label.textContent = r.error; }
+      if (!active()) return;
+      if (r.done) return finish(r);
+      if (!r.ok) { cancel.disabled = false; label.textContent = r.error; }
     };
     progress.replaceChildren(h("span",{},label,bar),cancel);
     visible(progress,true);
     if (button) button.disabled = true;
+    let failures = 0;
     async function poll() {
       if (!active()) return;
       const r = await request(instance,"progress",{job});
       if (!active()) return;
+      // Only a completed job reports the import result. Retry reads, never
+      // the import itself, and leave the cancellation control available.
+      if (!r.ok && !r.done && failures < 3) {
+        label.textContent = r.error || tr("Плеер не отвечает");
+        entry.timer = setTimeout(poll,900 * 2 ** failures);
+        failures++;
+        return;
+      }
       if (r.ok && !r.done) {
+        failures = 0;
         if (r.total) {
           bar.max = r.total;
           bar.value = r.processed;
@@ -272,10 +284,16 @@ const Spotify = (() => {
         entry.timer = setTimeout(poll,900);
         return;
       }
+      return finish(r);
+    }
+    function finish(r) {
+      clearTimeout(entry.timer);
       task = null;
       visible(progress,false);
       progress.replaceChildren();
-      const result = r.result || r;
+      const result = r.result || (r.done ? r : {ok:false,error:L(
+        "Не удалось проверить статус импорта. Проверьте результат перед повтором.",
+        "Could not check the import status. Check the result before importing again.") + (r.error ? " "+r.error : "")});
       if (result.ok) tick();
       if (button) {
         button.disabled = result.ok && !result.banned;

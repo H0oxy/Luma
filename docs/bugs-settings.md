@@ -81,6 +81,56 @@ second search, a 50-song batch, blocked rows and retrying a partial batch.
 The bundled yt-dlp returned 79 YouTube recommendations and 50 SoundCloud
 recommendations in sample lookups. Availability and ranking vary by track.
 
+The playlist row action starts Endless Jam directly. The server resolves
+the playlist ID and recording URL before and after the lookup. A removed
+row or a newer Jam start or stop invalidates the pending action. Only a
+successful lookup replaces the previous recommendations. Tests cover a
+reorder, stale actions, and preserving the playing song, a viewer request
+and a manual addition.
+
+## Saving the current track
+
+The button next to the heart saves one authorized recording to the
+`Downloads` folder in the player data directory. The dialog captures the
+player instance and entry ID. Changing songs before choosing a format
+invalidates the selection. Changing songs during a download leaves it
+running. Use the same button to cancel.
+
+The server resolves the public page from the current entry. It uses
+yt-dlp without playback cookies or alternate recordings. SoundCloud
+requires the creator's download format. YouTube requires a recognized
+open license in the source metadata. User consent is also mandatory.
+MP4 requires video and audio. Both menus default to the highest available
+resolution. The old selector capped separate video at 1080p but left the
+combined fallback uncapped. Rank both by height and check the selected
+video stream against the requested cap before export. Show its actual
+height, including when a lower rendition was used.
+FFmpeg writes a temporary file before publication without overwriting an
+existing file. The optional `local_download_exports` test generates silence
+and a solid color on loopback and checks both output formats without an
+audio device.
+
+## Download queue
+
+The Downloads tab accepts titles and public recording links separated by
+newlines or semicolons. Title lookup checks both artist and title orders,
+then verifies the full source metadata. When several authorized results
+identify the same recording, Luma can rank them by publisher and views.
+If the choice remains ambiguous, use a direct link.
+
+A successful lookup issues a single-use ticket bound to the route and
+output settings. It expires after 60 seconds. Only the player keeps the
+resolved streams. The Windows picker grants access to the chosen folder.
+
+After a panel reload, review the queue and grant permission again.
+Completed rows are skipped. To resume an eligible direct HTTP transfer,
+select the same folder. The player checks the saved parts in
+`.luma-parts`, the source validator and the returned byte range.
+If they no longer match, the transfer requires a fresh start.
+
+Local fixtures cover cancellation, duplicate URLs, interrupted transfers,
+changed sources, access denials and split video and audio streams.
+
 ## Viewer requests and My queue
 
 The dock used to group manual songs with viewer requests. A long mix
@@ -190,6 +240,19 @@ allowlisting, local origin checks, export isolation and header filtering.
   a new process reading the replacement, management-only permissions,
   denial of a single operation, explicit revocation and ambiguous failures.
   The tests use a private credential backend.
+
+### Automatic Twitch renewal and reconnect
+
+Temporary OAuth outages and slow EventSub subscriptions could interrupt
+a valid session. The player retains the grant through temporary failures,
+retries credential writes and flushes rotated tokens during shutdown.
+A confirmed invalid grant requires another login. A stale dock cannot
+replace the Client ID or discard the current grant.
+
+While starting subscriptions, the player handles Ping messages and
+buffers early notifications. During a Twitch-initiated handoff it keeps
+reading the old connection. Local fixtures cover token rotation, stale
+commands, temporary outages, delayed subscriptions and revocation.
 
 ### Confidential Twitch apps stuck on sign-in
 

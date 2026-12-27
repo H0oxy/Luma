@@ -8,7 +8,9 @@ use crate::audio::{
 use std::collections::VecDeque;
 
 mod audition;
-pub(in crate::audio::crossfade) use audition::{audition, best_pickup};
+pub(in crate::audio::crossfade) use audition::{
+    audition, best_dj, best_pickup, focus_bass, foreground_release, phrase_bass, spectral_mix,
+};
 mod rise;
 #[cfg(test)]
 mod tests;
@@ -120,7 +122,29 @@ impl Render {
         self.changes().0
     }
 
+    // A gradual 10 dB sink can have small adjacent steps yet sound
+    // like the beat fell out. Compare the one-second dry shoulders.
+    fn continuity(&self) -> f32 {
+        let end = (self.start + self.count).min(self.blocks.len());
+        let before = &self.blocks[self.start.saturating_sub(20)..self.start];
+        let after = &self.blocks[end..(end + 20).min(self.blocks.len())];
+        if before.len() < 10 || after.len() < 10 {
+            return 0.;
+        }
+        let power =
+            |part: &[Window]| part.iter().map(|w| w.weighted).sum::<f32>() / part.len() as f32;
+        let (a, b) = (power(before), power(after));
+        if a.min(b) < 1e-8 {
+            return 0.;
+        }
+        (10. * (a / b).log10()).abs()
+    }
+
     fn changes(&self) -> (f32, [f32; 2]) {
+        self.changes_with(|_, _, weighted, raw| [weighted.abs(), raw.abs()])
+    }
+
+    fn changes_with(&self, adjust: impl Fn(usize, usize, f32, f32) -> [f32; 2]) -> (f32, [f32; 2]) {
         // Check adjacent 400 ms and 1 s windows in both the listening
         // band and full-band power. A kick alone must not pick the fade.
         let mut cost = 0.;
@@ -137,11 +161,16 @@ impl Render {
                 let ratio = |read: fn(&Window) -> f32| {
                     let a = left.iter().map(read).sum::<f32>();
                     let b = right.iter().map(read).sum::<f32>();
-                    (10. * (a.max(1e-8) / b.max(1e-8)).log10()).abs()
+                    -10. * (a.max(1e-8) / b.max(1e-8)).log10()
                 };
-                let step = ratio(|w| w.weighted);
+                let [step, raw] = adjust(
+                    i - self.start,
+                    span,
+                    ratio(|w| w.weighted),
+                    ratio(|w| w.raw),
+                );
                 weighted[k] = weighted[k].max(step);
-                largest = largest.max(0.75 * step + 0.25 * ratio(|w| w.raw));
+                largest = largest.max(0.75 * step + 0.25 * raw);
             }
             cost += weight * largest;
         }
@@ -501,6 +530,33 @@ fn select(
 }
 
 #[test]
+fn continuity_catches_a_gradual_level_sag_that_small_steps_miss() {
+    let blocks = (0..100)
+        .map(|i| {
+            let power = if i < 20 {
+                100.
+            } else if i >= 80 {
+                10.
+            } else {
+                100. - (i - 20) as f32 * 1.5
+            };
+            Window {
+                weighted: power,
+                raw: power,
+                peak: 0.,
+            }
+        })
+        .collect();
+    let render = Render {
+        blocks,
+        start: 20,
+        count: 60,
+    };
+    assert!((render.continuity() - 10.).abs() < 0.01);
+    assert!(render.changes().0 < render.continuity());
+}
+
+#[test]
 fn half_length_requires_a_confirmed_even_phrase() {
     let beat = RATE * 60 / 110;
     assert_eq!(half_phrase(beat * 16 + 12, beat), Some(8 * beat));
@@ -509,3 +565,6 @@ fn half_length_requires_a_confirmed_even_phrase() {
     assert_eq!(half_phrase(beat * 8, beat), None);
     assert_eq!(half_phrase(beat * 16, 0), None);
 }
+
+#[cfg(test)]
+pub(in crate::audio::crossfade) use audition::experimental_relay;

@@ -1,7 +1,19 @@
 //! Optional offline check using local, already normalized stereo PCM.
 //! Feed the same planner, transfer and output callback as live playback.
+use super::interval::placement as release;
 use super::*;
-use std::{fs, io::Write, path::PathBuf};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Instant,
+};
+
+mod audition;
+mod presence;
+pub(super) mod tone;
+#[cfg(test)]
+mod transfer_tests;
 
 #[test]
 #[ignore = "Set LUMA_PAIR_DIR to a folder containing outgoing.s16 and incoming.s16"]
@@ -51,54 +63,143 @@ fn render_local_pair() {
         .min(lookahead)
         .max(hints.reference.map_or(0., |r| r.head()))
         .max((hints.intro + window).min(hints.incoming_seconds - 1.25));
-    let head = &second[..head_bytes(head_seconds).min(second.len())];
-    let mut plan = Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
-        .expect("no automatic transition");
-    let join = length - plan.target();
-    let mut old = Buffers {
-        pcm: first[join * FRAME..].to_vec().into(),
-        frames: (track_frames - plan.target()) as u64,
-        ..Default::default()
+    let deep = std::env::var_os("LUMA_PAIR_DEEP").is_some();
+    let head = if deep {
+        &second[..]
+    } else {
+        &second[..head_bytes(head_seconds).min(second.len())]
     };
-    let mut next = Buffers {
-        volume: [1., 1.],
-        ..Default::default()
+    let max = (lookahead.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize;
+    let started = Instant::now();
+    let mut plan = if deep {
+        // Rehearse the same background plan the local queue uses, including
+        // musical landmarks. The full prefix is only read in this test.
+        hints.deep_entry = true;
+        let index = CueIndex::new(head);
+        render_preview_with_cues(
+            &first,
+            head,
+            track_frames as f64 / RATE as f64,
+            hints,
+            [None, None],
+            index.as_ref(),
+        )
+    } else {
+        Plan::prepare(tail, head, max, track_frames, true, hints, (None, None))
+    }
+    .expect("no automatic transition");
+    let pair = Pair {
+        first: &first,
+        head,
+        second: &second,
+        track_frames,
     };
-    let (_, seconds) = plan
-        .transfer(&mut old, &mut next, head.to_vec().into())
-        .unwrap();
-    let render = plan.frames + plan.recovery;
-    let mut mix = vec![0_i16; 2 * render];
-    for block in mix.chunks_mut(882) {
-        assert_eq!(next.render(block), block.len() / 2);
+    if let Ok(variants) = std::env::var("LUMA_PAIR_AUDITION") {
+        assert!(deep && hints.deep_entry && !hints.preserve_edges && hints.reference.is_none());
+        assert!(std::env::var_os("LUMA_BASS_RELAY").is_none());
+        plan.info["analysis_ms"] = (started.elapsed().as_secs_f64() * 1000.).into();
+        pair.compare(&dir, &plan, &variants);
+        return;
     }
-    assert!(next.fade.as_ref().unwrap().done());
-    let rest = (plan.leading + render) * FRAME;
-    assert_eq!(mix.last().unwrap().to_le_bytes(), second[rest - 2..rest]);
-    // Keep rendering beyond the handoff so the dry suffix is checked
-    // against actual callback output, including any vocal entrance.
-    let check = (head.len() - rest).min(2 * RATE * FRAME);
-    let mut dry = vec![0i16; check / 2];
-    assert_eq!(next.render(&mut dry), check / FRAME);
-    assert!(
-        dry.iter()
-            .flat_map(|x| x.to_le_bytes())
-            .eq(second[rest..rest + check].iter().copied())
-    );
-    plan.info["join_frames"] = join.into();
-    plan.info["output_frames"] = plan.frames.into();
-    plan.info["lead_frames"] = plan.leading.into();
-    plan.info["recovery_frames"] = plan.recovery.into();
-    plan.info["seconds"] = seconds.into();
-    let mut pcm = fs::File::create_new(dir.join("mix.s16")).unwrap();
-    let mut report = fs::File::create_new(dir.join("mix.json")).unwrap();
-    pcm.write_all(&first[..join * FRAME]).unwrap();
-    pcm.write_all(&mix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
-        .unwrap();
-    pcm.write_all(&second[rest..]).unwrap();
-    serde_json::to_writer_pretty(&mut report, &plan.info).unwrap();
-    for k in ["incoming", "outgoing", "envelope"] {
-        plan.info.as_object_mut().unwrap().remove(k);
+    if let Ok(relay) = std::env::var("LUMA_BASS_RELAY") {
+        if matches!(relay.as_str(), "adaptive_relay" | "adaptive_hybrid") {
+            strategy::experimental_relay(&mut plan, &first, head, relay == "adaptive_hybrid");
+        } else {
+            assert!(matches!(
+                relay.as_str(),
+                "instruments_first"
+                    | "bass_first"
+                    | "mirrored"
+                    | "mirrored_early"
+                    | "mirrored_sharp"
+                    | "mirrored_balanced"
+                    | "hybrid_bass"
+                    | "hybrid_mirror"
+            ));
+            assert!(
+                strategy::experiment_band_relay(&mut plan, &relay),
+                "protected or unsupported transition"
+            );
+        }
     }
-    println!("{}", plan.info);
+    pair.write(&dir, plan, false);
+}
+
+pub(super) struct Pair<'a> {
+    pub(super) first: &'a [u8],
+    pub(super) head: &'a [u8],
+    pub(super) second: &'a [u8],
+    pub(super) track_frames: usize,
+}
+
+impl Pair<'_> {
+    pub(super) fn transfer(&self, plan: &mut Plan) -> (Buffers, f64) {
+        let join = self.first.len() / FRAME - plan.target();
+        let mut old = Buffers {
+            pcm: self.first[join * FRAME..].to_vec().into(),
+            frames: (self.track_frames - plan.target()) as u64,
+            ..Default::default()
+        };
+        let mut next = Buffers {
+            volume: [1., 1.],
+            ..Default::default()
+        };
+        let (_, seconds) =
+            presence::residual::transfer(plan, &mut old, &mut next, self.head.to_vec().into())
+                .unwrap();
+        (next, seconds)
+    }
+
+    fn write(&self, dir: &Path, mut plan: Plan, inspect: bool) {
+        let Self {
+            first,
+            head,
+            second,
+            ..
+        } = *self;
+        let join = first.len() / FRAME - plan.target();
+        let probe = inspect.then(|| self.transfer(&mut plan.clone()).0);
+        if inspect {
+            plan.info["source_frames"] = plan.source_frames().into();
+            plan.info["trailing_frames"] = plan.trailing.into();
+        }
+        let (mut next, seconds) = self.transfer(&mut plan);
+        let render = plan.frames + plan.recovery;
+        let mut mix = vec![0_i16; 2 * render];
+        for block in mix.chunks_mut(882) {
+            assert_eq!(next.render(block), block.len() / 2);
+        }
+        assert!(next.fade.as_ref().unwrap().done());
+        if let Some(buffers) = probe {
+            audition::capture(dir, buffers, &mix);
+        }
+        let rest = (plan.leading + render) * FRAME;
+        assert_eq!(mix.last().unwrap().to_le_bytes(), second[rest - 2..rest]);
+        // Keep rendering beyond the handoff so the dry suffix is checked
+        // against actual callback output, including any vocal entrance.
+        let check = (head.len() - rest).min(2 * RATE * FRAME);
+        let mut dry = vec![0i16; check / 2];
+        assert_eq!(next.render(&mut dry), check / FRAME);
+        assert!(
+            dry.iter()
+                .flat_map(|x| x.to_le_bytes())
+                .eq(second[rest..rest + check].iter().copied())
+        );
+        plan.info["join_frames"] = join.into();
+        plan.info["output_frames"] = plan.frames.into();
+        plan.info["lead_frames"] = plan.leading.into();
+        plan.info["recovery_frames"] = plan.recovery.into();
+        plan.info["seconds"] = seconds.into();
+        let mut pcm = fs::File::create_new(dir.join("mix.s16")).unwrap();
+        let mut report = fs::File::create_new(dir.join("mix.json")).unwrap();
+        pcm.write_all(&first[..join * FRAME]).unwrap();
+        pcm.write_all(&mix.iter().flat_map(|x| x.to_le_bytes()).collect::<Vec<_>>())
+            .unwrap();
+        pcm.write_all(&second[rest..]).unwrap();
+        serde_json::to_writer_pretty(&mut report, &plan.info).unwrap();
+        for k in ["incoming", "outgoing", "envelope", "waveform"] {
+            plan.info.as_object_mut().unwrap().remove(k);
+        }
+        println!("{}", plan.info);
+    }
 }

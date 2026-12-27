@@ -16,10 +16,11 @@ pub use rules::Rules;
 use crate::{Shared, engine, store};
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, VecDeque},
-    path::PathBuf,
+    collections::{BTreeMap, HashSet, VecDeque},
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -44,12 +45,121 @@ struct Link {
     status: Mutex<&'static str>,
 }
 
+#[derive(Clone, Deserialize, Serialize)]
 pub(crate) struct Request {
-    name: &'static str,
+    pub id: String,
+    name: String,
     pub label: String,
     pub user: String,
     pub query: String,
     pub test: bool,
+}
+
+// Old installations saved just the completed IDs. Accepted requests now stay
+// in the same journal until their terminal history record has been saved.
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(untagged)]
+enum Receipt {
+    Done(String),
+    Pending(Request),
+}
+
+impl Receipt {
+    fn id(&self) -> &str {
+        match self {
+            Self::Done(id) => id,
+            Self::Pending(request) => &request.id,
+        }
+    }
+}
+
+pub(crate) struct ReceiptBook {
+    rows: Mutex<Option<VecDeque<Receipt>>>,
+    path: PathBuf,
+}
+
+impl ReceiptBook {
+    pub(crate) fn new(dir: &Path) -> Self {
+        let path = dir.join("donation-receipts.json");
+        let rows = Mutex::new(Self::load(&path));
+        Self { rows, path }
+    }
+
+    fn load(path: &Path) -> Option<VecDeque<Receipt>> {
+        match std::fs::read(path) {
+            Ok(raw) => serde_json::from_slice(&raw).ok(),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(VecDeque::new()),
+            Err(_) => None,
+        }
+    }
+
+    fn rows(&self) -> parking_lot::MutexGuard<'_, Option<VecDeque<Receipt>>> {
+        let mut rows = self.rows.lock();
+        if rows.is_none() {
+            *rows = Self::load(&self.path);
+        }
+        rows
+    }
+
+    fn pending(&self) -> Vec<Request> {
+        self.rows()
+            .iter()
+            .flatten()
+            .filter_map(|row| match row {
+                Receipt::Pending(request) => Some(request.clone()),
+                Receipt::Done(_) => None,
+            })
+            .collect()
+    }
+
+    fn is_pending(&self, id: &str) -> bool {
+        self.rows()
+            .iter()
+            .flatten()
+            .any(|row| matches!(row, Receipt::Pending(r) if r.id == id))
+    }
+
+    // Keep at most 4096 terminal IDs, but never evict an unfinished payment.
+    fn trim(rows: &mut VecDeque<Receipt>) {
+        let excess = rows
+            .iter()
+            .filter(|row| matches!(row, Receipt::Done(_)))
+            .count()
+            .saturating_sub(4096);
+        let mut remaining = excess;
+        rows.retain(|row| {
+            if remaining > 0 && matches!(row, Receipt::Done(_)) {
+                remaining -= 1;
+                false
+            } else {
+                true
+            }
+        });
+    }
+
+    pub(crate) fn complete(&self, ids: &HashSet<&str>) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let mut rows = self.rows();
+        let saved = rows
+            .as_mut()
+            .context("Could not read the donation history")?;
+        let mut next = saved.clone();
+        let mut changed = false;
+        for row in &mut next {
+            if matches!(row, Receipt::Pending(_)) && ids.contains(row.id()) {
+                *row = Receipt::Done(row.id().to_owned());
+                changed = true;
+            }
+        }
+        if changed {
+            Self::trim(&mut next);
+            store::write_synced_json(&self.path, &next)?;
+            *saved = next;
+        }
+        Ok(())
+    }
 }
 
 pub struct Hub {
@@ -57,12 +167,12 @@ pub struct Hub {
     links: BTreeMap<&'static str, Link>,
     enabled: watch::Sender<bool>,
     dx: Mutex<donatex::Session>,
+    dx_rotation: tokio::sync::Mutex<()>,
     last: Mutex<String>,
     stop: tokio::sync::Notify,
     tx: mpsc::Sender<Request>,
     rx: Mutex<Option<mpsc::Receiver<Request>>>,
-    receipts: Mutex<Option<VecDeque<String>>>,
-    path: PathBuf,
+    receipts: Arc<ReceiptBook>,
 }
 
 pub(super) struct Sink {
@@ -116,20 +226,19 @@ impl Hub {
                 )
             })
             .collect();
-        let path = dir.join("donation-receipts.json");
-        let receipts = Self::load_receipts(&path);
+        let receipts = inner.lock().donation_receipts.clone();
         let (tx, rx) = mpsc::channel(64);
         Arc::new(Self {
             inner,
             links,
             enabled: watch::channel(enabled).0,
             dx: Mutex::new(dx),
+            dx_rotation: Default::default(),
             last: Mutex::default(),
             stop: Default::default(),
             tx,
             rx: Mutex::new(Some(rx)),
-            receipts: Mutex::new(receipts),
-            path,
+            receipts,
         })
     }
 
@@ -139,22 +248,6 @@ impl Hub {
             *old = value;
             changed
         });
-    }
-
-    fn load_receipts(path: &std::path::Path) -> Option<VecDeque<String>> {
-        match std::fs::read(path) {
-            Ok(raw) => serde_json::from_slice(&raw).ok(),
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Some(VecDeque::new()),
-            Err(_) => None,
-        }
-    }
-
-    fn receipts(&self) -> parking_lot::MutexGuard<'_, Option<VecDeque<String>>> {
-        let mut receipts = self.receipts.lock();
-        if receipts.is_none() {
-            *receipts = Self::load_receipts(&self.path);
-        }
-        receipts
     }
 
     pub fn start(self: &Arc<Self>) -> tokio::task::JoinHandle<Result<()>> {
@@ -176,13 +269,33 @@ impl Hub {
         }
         feeds.spawn(self.clone().retry_donatex_saves());
         let mut waiting = Vec::new();
+        let mut handled = HashSet::new();
+        let mut recovery = VecDeque::new();
+        let mut retry = tokio::time::interval(Duration::from_secs(3));
         loop {
+            let recovering = !recovery.is_empty();
             let r = tokio::select! {
                 biased;
                 _ = self.stop.notified() => break,
+                r = async { recovery.pop_front().unwrap() }, if recovering => r,
+                _ = retry.tick() => {
+                    if self.inner.lock().history_available() {
+                        let pending = self.receipts.pending();
+                        handled.retain(|id| pending.iter().any(|r| &r.id == id));
+                        recovery.extend(pending.into_iter().filter(|r| !handled.contains(&r.id)));
+                    }
+                    continue;
+                }
                 Some(r) = rx.recv() => r,
             };
-            let name = r.name;
+            let eligible = {
+                let mut e = self.inner.lock();
+                e.history_available() && !e.donation_recorded(&r.id)
+            };
+            if !eligible || !self.receipts.is_pending(&r.id) || !handled.insert(r.id.clone()) {
+                continue;
+            }
+            let name = r.name.clone();
             // Keep the original until the engine has either queued the track or
             // recorded its refusal. Never block exit on a catalogue lookup.
             let result = tokio::select! {
@@ -191,7 +304,7 @@ impl Hub {
                     waiting.push(r);
                     break;
                 }
-                result = engine::donation(self.inner.clone(), r.query.clone(), r.user.clone(), r.label.clone(), r.test) => result,
+                result = engine::donation(self.inner.clone(), r.query.clone(), r.user.clone(), r.label.clone(), r.test, Some(r.id.clone())) => result,
             };
             let status = match result {
                 Ok(()) => crate::tr!("{name} · Трек в очереди", "{name} · Track queued"),
@@ -209,9 +322,17 @@ impl Hub {
         // close rejects new permits, recv waits for a submission that already
         // reserved space and is still committing its receipt on disk.
         rx.close();
+        // A refresh can spend the previous token before its response arrives.
+        // Wait for that bounded exchange and prevent another one during shutdown.
+        let _rotation = self.dx_rotation.lock().await;
         feeds.shutdown().await;
-        while let Some(r) = rx.recv().await {
-            waiting.push(r);
+        while rx.recv().await.is_some() {}
+        // Include recovered requests and submissions not yet handled, but never
+        // write a second result for a donation already settled in history.
+        for r in self.receipts.pending() {
+            if !handled.contains(&r.id) && !self.inner.lock().donation_recorded(&r.id) {
+                waiting.push(r);
+            }
         }
         self.inner.lock().interrupt_donations(waiting);
         self.flush_donatex()
@@ -237,7 +358,7 @@ impl Hub {
             *link.status.lock() = "connecting";
             let started = Instant::now();
             let failed_refresh = if provider == "donatex" {
-                match donatex::renew(&self.dx, link, &token).await {
+                match donatex::renew(&self, &token, donatex::TOKEN_URL).await {
                     Ok(true) => continue,
                     Ok(false) => false,
                     Err(_) => true,
@@ -266,7 +387,7 @@ impl Hub {
     }
 
     pub fn summary(&self) -> Value {
-        let receipts_ready = self.receipts().is_some();
+        let receipts_ready = self.receipts.rows().is_some();
         let unsaved = self.dx.lock().unsaved();
         let (instance, port, history_blocked) = {
             let mut e = self.inner.lock();
@@ -462,29 +583,18 @@ impl Hub {
             provider
         };
         let id = format!("{namespace}/{}", payment.id);
-        let mut receipts = self.receipts();
+        let mut receipts = self.receipts.rows();
         let seen = receipts.as_mut().context(crate::i18n::text(
             "Не удалось прочитать историю донатов",
             "Could not read the donation history",
         ))?;
-        if seen.contains(&id) {
+        if seen.iter().any(|row| row.id() == id) {
             return Ok(json!({"accepted":false,"duplicate":true}));
         }
         let permit = self.tx.try_reserve().context(crate::i18n::text(
             "Очередь проверок заполнена",
             "The verification queue is full",
         ))?;
-        let mut next = seen.clone();
-        next.push_back(id);
-        while next.len() > 4096 {
-            next.pop_front();
-        }
-        store::write_json(&self.path, &json!(next)).context(crate::i18n::text(
-            "Не удалось сохранить номер доната",
-            "Could not save the donation ID",
-        ))?;
-        *seen = next;
-        *self.last.lock() = crate::i18n::text("Проверяю трек…", "Checking the track…").into();
         let name = if payment.donatex_test {
             crate::i18n::text("Тест DonateX", "DonateX test")
         } else {
@@ -494,13 +604,32 @@ impl Hub {
                 .unwrap()
                 .1
         };
-        permit.send(Request {
-            name,
+        let request = Request {
+            id,
+            name: name.into(),
             label: format!("{name} · {} {}", payment.amount, payment.currency),
             test: payment.donatex_test,
             user: payment.user,
             query,
-        });
+        };
+        // A crash after this write no longer loses the accepted request.
+        ensure!(
+            seen.iter()
+                .filter(|row| matches!(row, Receipt::Pending(_)))
+                .count()
+                < 4096,
+            "Too many unfinished donation requests"
+        );
+        let mut next = seen.clone();
+        next.push_back(Receipt::Pending(request.clone()));
+        ReceiptBook::trim(&mut next);
+        store::write_synced_json(&self.receipts.path, &next).context(crate::i18n::text(
+            "Не удалось сохранить номер доната",
+            "Could not save the donation ID",
+        ))?;
+        *seen = next;
+        *self.last.lock() = crate::i18n::text("Проверяю трек…", "Checking the track…").into();
+        permit.send(request);
         Ok(json!({"accepted":true}))
     }
 }

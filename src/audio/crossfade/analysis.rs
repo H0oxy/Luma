@@ -3,6 +3,7 @@ use super::blend::{Blend, Style};
 use super::{FRAME, RATE};
 use serde_json::{Value, json};
 
+pub(super) mod dj;
 pub(super) mod entrance;
 mod lead;
 mod levels;
@@ -12,6 +13,7 @@ pub(crate) mod preview;
 mod pulse;
 pub(super) mod release;
 mod structure;
+pub(crate) use structure::cues::CueIndex;
 
 const HOP: usize = RATE / 100; // 10 ms
 
@@ -919,7 +921,20 @@ impl Plan {
     }
 
     pub(super) fn record_envelope(&mut self) {
-        self.info["envelope"] = super::blend::envelope(&self.curve, self.sweep.as_ref());
+        let mut envelope = super::blend::envelope(&self.curve, self.sweep.as_ref());
+        if let Some(treble) = &self.processing.treble {
+            let n = self.curve.len() - 1;
+            let rows = envelope.as_array_mut().unwrap();
+            let count = rows.len() - 1;
+            for (i, row) in rows.iter_mut().enumerate() {
+                let at = (i * n + count / 2) / count;
+                let [a, b, ..] = self.curve[at];
+                if let Some(gains) = treble.band_gains(at, [a, b]) {
+                    row.as_array_mut().unwrap().extend(gains.map(Value::from));
+                }
+            }
+        }
+        self.info["envelope"] = envelope;
     }
 
     pub(super) fn source_frames(&self) -> usize {
@@ -928,6 +943,10 @@ impl Plan {
 
     pub(crate) fn target(&self) -> usize {
         self.source_frames() + self.trailing
+    }
+
+    pub(crate) fn exit_window(&self) -> (usize, usize) {
+        (self.target(), self.trailing)
     }
 
     pub(crate) fn offset(&self) -> f64 {

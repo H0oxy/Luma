@@ -14,7 +14,7 @@ use std::{
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
-const TOKEN_URL: &str = "https://donatex.gg/api/connect/token";
+pub(super) const TOKEN_URL: &str = "https://donatex.gg/api/connect/token";
 const SCOPE: &str = "openid offline_access donations.subscribe";
 
 struct Login {
@@ -288,10 +288,10 @@ async fn complete(session: &Mutex<Session>, link: &Link, d: &Value, url: &str) -
 
 // SignalR authenticates on connection. Keep a working subscription open and
 // rotate both credentials before reconnecting with an expiring access token.
-pub(super) async fn renew(session: &Mutex<Session>, link: &Link, token: &str) -> Result<bool> {
-    rotate(session, link, token, TOKEN_URL).await
-}
-async fn rotate(session: &Mutex<Session>, link: &Link, token: &str, url: &str) -> Result<bool> {
+pub(super) async fn renew(hub: &Hub, token: &str, url: &str) -> Result<bool> {
+    let _rotation = hub.dx_rotation.lock().await;
+    let session = &hub.dx;
+    let link = &hub.links["donatex"];
     let old = {
         let session = session.lock();
         let Some(old) = &session.grant else {

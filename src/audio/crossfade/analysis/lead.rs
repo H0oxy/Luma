@@ -90,6 +90,75 @@ fn voiced(edge: &Edge<'_>, at: usize) -> bool {
     support[0] >= 3 && support[1] >= 3 && changing >= 4
 }
 
+// Reuse the measured centre only if the prefix had credible pitched material.
+// A stronger bass entrance can make an already prominent part seem quiet.
+#[derive(Default)]
+pub(super) struct Foreground(Vec<Band>);
+
+impl Foreground {
+    pub(super) fn sustained(&self, levels: &[f32], start: usize, skip: usize, at: usize) -> bool {
+        if skip.saturating_sub(start) < 200 {
+            return false;
+        }
+        if self.0.len() != levels.len() || at >= levels.len() || skip > at {
+            return true;
+        }
+        let end = at.saturating_add(400).min(self.0.len());
+        let power = |part: &[Band]| part.iter().map(|b| b.mid * b.mid).sum::<f32>();
+        let floor = 0.65_f32.powi(2) * power(&self.0[at..end]) / (end - at) as f32;
+        // Two separate seconds must each carry a sustained part. Use the same
+        // centre band for both levels and keep all quiet ticks in the RMS.
+        let second = |i: usize| {
+            let count = |j: usize| {
+                (j..j + 50)
+                    .filter(|&t| self.0[t].prominent(levels[t]))
+                    .count()
+            };
+            let (left, right) = (count(i), count(i + 50));
+            left >= 15
+                && right >= 15
+                && left + right >= 55
+                && power(&self.0[i..i + 100]) >= 100. * floor
+        };
+        // Include the last full pair even when the cut falls between grid points.
+        let last = skip - 200;
+        (start..last)
+            .step_by(50)
+            .chain([last])
+            .any(|i| second(i) && second(i + 100))
+    }
+}
+
+// Centred drums and steady instruments alone do not prove a vocal.
+// Protect a sustained prominent centre when its one-second PCM also
+// supports the existing voice-like periodicity test. Unknown or occluded
+// vocal material is not a stem classification.
+pub(super) fn protected_prefix(edge: &Edge<'_>) -> (usize, Foreground) {
+    let band = bands(edge, edge.levels.len());
+    let start = band
+        .chunks(50)
+        .enumerate()
+        .find(|(i, part)| {
+            let start = *i * 50;
+            // A 30-second cut ceiling makes later blocks irrelevant.
+            start <= 3000
+                && part.len() >= 30
+                && part
+                    .iter()
+                    .enumerate()
+                    .filter(|(j, b)| b.prominent(edge.levels[start + *j]))
+                    .count()
+                    >= 25
+                && edge.pcm.len() >= (start + 100) * HOP
+                && voiced(edge, start)
+        })
+        .map(|(i, _)| i * 50);
+    match start {
+        Some(i) => (i, Foreground(band)),
+        None => (usize::MAX, Foreground::default()),
+    }
+}
+
 pub(super) fn entrance(edge: &Edge<'_>, limit: usize) -> Option<usize> {
     // Demand support throughout the following second, allowing short
     // gaps between words. A bass hit or isolated snare is insufficient.

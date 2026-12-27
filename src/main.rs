@@ -237,12 +237,14 @@ async fn start(dir: &Path) -> Result<()> {
         app.twitch.answer(&oid, ok);
     }
     app.twitch.shutdown().await;
-    let mut engine = app.inner.lock();
-    engine.lib.flush_on_exit();
-    engine.retry_history();
-    engine.save_settings();
+    app.inner.lock().lib.flush_on_exit();
+    let history_result = engine::Engine::flush_history_on_exit(&app.inner).await;
+    app.inner.lock().save_settings();
     drop(socket);
-    outcome.and(donation_result)
+    match (outcome.and(donation_result), history_result) {
+        (Err(e), Err(history)) => Err(e.context(format!("{history:#}"))),
+        (outcome, history) => outcome.and(history),
+    }
 }
 
 #[tokio::main]

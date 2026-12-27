@@ -15,11 +15,11 @@ Run `build.bat` for the portable folder and ZIP or `build_installer.bat` to also
 
 Use the packaging scripts for public builds. They remap the checkout, home directory and custom Cargo home in compiler diagnostics. Before publishing, verify that the executable contains no local profile paths and that the archive contains no user data.
 
-The portable ZIP contains an explicit list of four executables and the standalone `guide/Гайд.html` next to the player. Keep the guide self-contained and save `build.ps1` as UTF-8 with BOM for Windows PowerShell 5.1. The portable test compares the extracted guide with its source.
+The portable ZIP contains the player, FFmpeg, Deno, the yt-dlp Windows bundle (including `tools/_internal`) and the standalone `Гайд.html` next to the player. Keep the guide self-contained and save `build.ps1` as UTF-8 with BOM for Windows PowerShell 5.1. The portable test compares the extracted guide with its source.
 
 The icon source is `assets/cp-player.png`. The Windows SDK resource compiler embeds `assets/cp-player.ico` as resource 101 via `build.rs`. Keep the 16 through 256 px representations when replacing the artwork. The tray loads the resource at the system small icon size. Inno Setup uses the same ICO.
 
-The build script verifies the pinned standalone Windows yt-dlp executable against its SHA-256 digest. It downloads the release from GitHub if missing. For offline packaging, place the verified executable under `build/rust-tools/yt-dlp.exe` and populate the Cargo cache first. Put standalone `ffmpeg.exe` and `deno.exe` there or install them on PATH. Only the four executables are included in the installer.
+The build script verifies the SHA-256 digest of the pinned yt-dlp Windows ZIP. It downloads the release from GitHub if missing. For offline packaging, cache the archive at `build/rust-tools/yt-dlp_2026.12.12_win.zip` and populate the Cargo cache first. Put standalone `ffmpeg.exe` and `deno.exe` in the same directory or install them on PATH. Keep the generated yt-dlp file list and its runtime files together when building the installer.
 
 ## GitHub release notes
 
@@ -35,14 +35,29 @@ Run the following checks from the project root.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-node --test tests/web.test.cjs
+node --test tests/web.test.cjs tests/spotify.test.cjs
 .\build_installer.bat
 cargo test --locked -- --include-ignored
 ```
 
-The Node tests run the embedded panel and widget scripts against a local DOM fixture without npm packages. Node is only required for this developer check.
+For a low-load Rust run, use `cargo test --locked --jobs 1 -- --test-threads=1`. The two options limit compilation and test execution separately.
+
+The Node tests run the embedded panel, widget and Spotify scripts against local fixtures without npm packages. Node is only required for this developer check.
 
 The last command needs a Windows desktop with Explorer, an audio output, Windows tar.exe and the built portable ZIP. It additionally exercises FFmpeg interruptions with and without duration metadata, cached playback with the origin offline, a missing stream device, deferred loudness analysis, tray registration and the packaged executable extracted into an isolated temporary directory. The packaged test uses only Windows system folders on PATH and zero player volume. Twitch API and EventSub tests use local fixtures.
+
+To smoke-test a particular portable ZIP, set `LUMA_PORTABLE_ZIP` to its
+absolute path. Run the tests one at a time, for example:
+
+```powershell
+cargo test --locked --test portable portable_active_graph_tracks_the_next_song -- --ignored --nocapture
+cargo test --locked --test portable portable_with_bundled_tools -- --ignored --nocapture
+```
+
+The graph smoke test serves two synthetic WAV files on loopback, checks
+the actual upcoming pair and changes to it, seeks, and rejects an old
+graph key after playlist editing. Both output volumes are zero. Neither
+test reads the installed user's library.
 
 ## Code map
 

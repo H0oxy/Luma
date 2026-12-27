@@ -38,6 +38,93 @@ fn pause_and_priority_keep_the_current_envelope() {
 }
 
 #[test]
+fn rapid_manual_switches_keep_only_the_immediate_predecessor() {
+    // Priority is the old manual path. Its short mixed tail is the control.
+    let control = switch_chain(false);
+    let manual = switch_chain(true);
+    eprintln!("Discarded-channel peak after 10 ms: {control} -> {manual}");
+    assert!(control > 1000);
+    assert_eq!(manual, 0);
+}
+
+fn switch_chain(manual: bool) -> u16 {
+    let mut p = Playback::new();
+    let mut last = [0; 2];
+    // A and B have only a left channel. C and D have only a right one.
+    for (i, [l, r]) in [[16000_i16, 0_i16], [-9000, 0], [0, 25000], [0, 26000]]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            let mode = if manual {
+                Switch::Manual { allow_stream: true }
+            } else {
+                Switch::Priority
+            };
+            let fade = p.switch_fade(800, 30., None, mode, None).unwrap();
+            if manual {
+                assert!(p.buffers.lock().fade.is_none());
+            }
+            p = p.successor();
+            p.start_priority(Some(fade));
+        }
+        p.volume(1., 1.);
+        let frame = [l.to_le_bytes(), r.to_le_bytes()].concat();
+        p.buffers.lock().pcm.extend(frame.repeat(RATE));
+        let n = if i == 3 { RATE } else { RATE / 25 };
+        let mut out = vec![0; n * 2];
+        assert_eq!(p.buffers.lock().render(&mut out), n);
+        let pairs = out.as_chunks::<2>().0;
+        if manual && i > 0 {
+            assert!(pairs[0][0].abs_diff(last[0]) <= 1);
+            assert!(pairs[0][1].abs_diff(last[1]) <= 1);
+        }
+        if i == 3 {
+            let after = &pairs[RATE / 100..];
+            let peak = after.iter().map(|x| x[0].unsigned_abs()).max().unwrap();
+            if !manual {
+                return peak;
+            }
+            assert!(after[0][1] > 24000);
+            assert_eq!(p.entry_fade_seconds(), 0.8);
+            assert_eq!(pairs.last(), Some(&[0, 26000]));
+            assert!(pairs.windows(2).all(|w| w[0][1].abs_diff(w[1][1]) < 500));
+            return peak;
+        }
+        last = *pairs.last().unwrap();
+    }
+    unreachable!()
+}
+
+#[test]
+fn an_interrupted_underrun_joins_from_the_actual_silence() {
+    let p = Playback::new();
+    p.volume(1., 1.);
+    let mut old = Buffers::default();
+    old.pcm.extend(12000i16.to_le_bytes().repeat(RATE * 2));
+    Plan::plain(RATE)
+        .unwrap()
+        .transfer(
+            &mut old,
+            &mut p.buffers.lock(),
+            5000i16.to_le_bytes().repeat(RATE * 4).into(),
+        )
+        .unwrap();
+    let mut before = [0; 4];
+    {
+        let mut b = p.buffers.lock();
+        b.pcm.truncate(FRAME);
+        assert_eq!(b.render(&mut before), 1);
+        assert_eq!(before, [12000, 12000, 0, 0]);
+        b.pcm.extend(5000i16.to_le_bytes().repeat(2 * RATE));
+    }
+    let mut fade = p
+        .switch_fade(500, 30., None, Switch::Manual { allow_stream: true }, None)
+        .unwrap();
+    assert_eq!(fade.block()([8000; 2]), [0; 2]);
+}
+
+#[test]
 fn priority_during_an_overlap_continues_the_mixed_signal() {
     let p = Playback::new();
     p.volume(1., 1.);
@@ -69,8 +156,20 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
     p.buffers.lock().frames = (RATE * 10) as u64;
     p.buffers.lock().pcm.extend(vec![0; 5 * RATE * FRAME]);
     let head = vec![0; 5 * RATE * FRAME];
-    let plan = p
-        .plan_fade(&head, 5., false, None, CueHints::default(), None)
+    let (plan, _) = p
+        .plan_fade(
+            &head,
+            5.,
+            false,
+            None,
+            CueHints::default(),
+            FadeContext {
+                source_duration: 0.,
+                max_target_seconds: f64::INFINITY,
+                inputs: None,
+                prepared: None,
+            },
+        )
         .await
         .unwrap();
     assert_eq!(plan.frames, 5 * RATE);
@@ -86,6 +185,28 @@ async fn plain_transition_keeps_an_unmeasurable_window_without_measuring_tempo()
         assert!((outgoing * outgoing + incoming * incoming - 1.).abs() < 0.00001);
         assert_eq!((x, y), (0., 0.));
     }
+}
+
+#[test]
+fn protected_plain_fallback_records_the_actual_envelope() {
+    let pcm = vec![0; 5 * RATE * FRAME];
+    let hints = CueHints {
+        preserve_edges: true,
+        ..Default::default()
+    };
+    assert!(Plan::entry(&pcm, &pcm, 2 * RATE, 15 * RATE, true, hints, (None, None)).is_none());
+    let mut plan =
+        Plan::prepare(&pcm, &pcm, 2 * RATE, 15 * RATE, true, hints, (None, None)).unwrap();
+    assert_eq!(plan.info["preserve_edges"], true);
+    assert_eq!(plan.info["simple"], true);
+    assert_eq!(plan.info["style"], "plain");
+    let expected = plan.graph_report()["envelope"].clone();
+    assert_eq!(plan.info["envelope"], expected);
+    let mut old = Buffers::default();
+    old.pcm.resize(plan.frames * FRAME, 0);
+    let mut next = Buffers::default();
+    plan.transfer(&mut old, &mut next, pcm.into()).unwrap();
+    assert_eq!(plan.info["envelope"], expected);
 }
 
 #[test]
@@ -406,4 +527,322 @@ fn crossfade_mirror_keeps_queued_audio_without_advancing_the_new_clock() {
         assert_eq!(buf.stream_frames, u64::from(sample == 300));
         assert_eq!(buf.stream_position, buf.stream_frames);
     }
+}
+
+#[test]
+fn stream_overlap_requires_verified_permission_and_a_live_route() {
+    fn buffers() -> (Buffers, Buffers) {
+        let mut old = Buffers {
+            stream_required: true,
+            broadcast_stream: true,
+            mirror: Some(VecDeque::new()),
+            ..Default::default()
+        };
+        old.pcm.extend(7000i16.to_le_bytes().repeat(RATE * 4));
+        let new = Buffers {
+            stream_required: true,
+            ..Default::default()
+        };
+        (old, new)
+    }
+    let head: VecDeque<_> = 4000i16.to_le_bytes().repeat(RATE * 6).into();
+    let (mut old, mut new) = buffers();
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), false)
+            .is_none()
+    );
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), true)
+            .is_some()
+    );
+    assert!(new.stream_required && new.mirror.is_some());
+    let (mut old, mut new) = buffers();
+    old.mirror = None;
+    assert!(
+        Plan::plain(2 * RATE)
+            .unwrap()
+            .transfer_checked(&mut old, &mut new, &mut head.clone(), true)
+            .is_none()
+    );
+}
+
+#[test]
+fn automatic_release_never_stacks_with_a_prepared_crossfade() {
+    let old = Playback::new();
+    let next = Playback::new();
+    old.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 5));
+    old.soften_end(5000);
+    assert!(old.has_release());
+    let mut plan = Plan::plain(5 * RATE).unwrap();
+    // Transfer while the fallback is merely armed, not audible.
+    plan.transfer(
+        &mut old.buffers.lock(),
+        &mut next.buffers.lock(),
+        8000i16.to_le_bytes().repeat(RATE * 2 * 5).into(),
+    )
+    .unwrap();
+    assert!(!old.has_release());
+    assert_eq!(next.entry_fade_seconds(), 5.);
+    next.soften_end(5000);
+    assert!(!next.has_release());
+    assert!(next.transition_status().1);
+
+    let late = Playback::new();
+    late.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 5));
+    late.soften_end(5000);
+    late.buffers.lock().render(&mut vec![0; RATE * 2 * 4]);
+    assert!(
+        Plan::plain(RATE)
+            .unwrap()
+            .transfer(
+                &mut late.buffers.lock(),
+                &mut Buffers::default(),
+                8000i16.to_le_bytes().repeat(RATE * 2).into()
+            )
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn planned_exit_marker_is_cleared_when_wait_is_cancelled() {
+    let playback = Playback::new();
+    playback
+        .buffers
+        .lock()
+        .pcm
+        .extend(vec![0; 10 * RATE * FRAME]);
+    let worker = tokio::spawn({
+        let playback = playback.clone();
+        async move { playback.wait_fade((2 * RATE, RATE / 2)).await }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while playback.transition_status().0.is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(playback.transition_status().0, Some((8., 10., 0.5)));
+    worker.abort();
+    let _ = worker.await;
+    assert!(playback.transition_status().0.is_none());
+}
+
+#[test]
+fn disabling_or_shortening_an_unheard_release_updates_the_envelope() {
+    let p = Playback::new();
+    p.buffers
+        .lock()
+        .pcm
+        .extend(12000i16.to_le_bytes().repeat(RATE * 2 * 12));
+    p.soften_end(5000);
+    assert_eq!(p.transition_status().0, Some((9.5, 12., 0.)));
+    p.soften_end(1000);
+    assert_eq!(p.transition_status().0, Some((11.5, 12., 0.)));
+    p.soften_end(0);
+    assert!(!p.has_release());
+    p.soften_end(5000);
+    p.buffers.lock().render(&mut vec![0; RATE * 2 * 10]);
+    p.soften_end(0);
+    assert!(
+        p.has_release(),
+        "an audible release must finish without a jump"
+    );
+}
+
+#[tokio::test]
+async fn cancelled_live_planner_keeps_its_slot_across_playback_generations() {
+    let old = Playback::new();
+    let next = old.successor();
+    let slot = old.planning_slot().await;
+    let (started, listening) = tokio::sync::oneshot::channel();
+    let (release, hold) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+        let _slot = slot;
+        let _ = started.send(());
+        let _ = hold.recv();
+    });
+    listening.await.unwrap();
+    // Tokio cannot stop an already running blocking task.
+    worker.abort();
+    let waited = tokio::time::timeout(Duration::from_millis(20), next.planning_slot())
+        .await
+        .is_err();
+    release.send(()).unwrap();
+    worker.await.unwrap();
+    assert!(waited, "a seek opened a competing live planner");
+    assert!(
+        tokio::time::timeout(Duration::from_secs(1), next.planning_slot())
+            .await
+            .is_ok()
+    );
+}
+
+#[tokio::test]
+async fn live_graph_is_read_only_and_clears_with_the_cancelled_exit() {
+    let playback = Playback::new();
+    playback
+        .buffers
+        .lock()
+        .pcm
+        .extend(vec![0; 10 * RATE * FRAME]);
+    let plan = Plan::plain(2 * RATE).unwrap();
+    let graph = plan.transition_graph();
+    let revision = graph.revision;
+    let worker = tokio::spawn({
+        let playback = playback.clone();
+        async move {
+            playback
+                .wait_fade_graph((2 * RATE, 0), Some(graph), None)
+                .await
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(1), async {
+        while playback.planned_graph().is_none() {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    let before = playback.planned_graph().unwrap();
+    assert_eq!(before.revision, revision);
+    assert_eq!(before.report["seconds"], 2.);
+    assert!(before.report["envelope"].is_array());
+    assert!(Arc::ptr_eq(
+        &before.report,
+        &playback.planned_graph().unwrap().report
+    ));
+    worker.abort();
+    let _ = worker.await;
+    assert!(playback.planned_graph().is_none());
+}
+
+#[tokio::test]
+async fn paid_target_cap_rejects_long_cached_mix_and_keeps_plain_overlap() {
+    let source_duration = 35.;
+    let mut plan = Plan::plain(3 * RATE).unwrap();
+    plan.trailing = 2 * RATE;
+    plan.info["join"] = 30.0.into();
+    let tail = vec![0; 6 * RATE * FRAME];
+    let head = vec![0; 8 * RATE * FRAME];
+    let ready = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    let playback = Playback::new();
+    {
+        let mut b = playback.buffers.lock();
+        b.frames = (29 * RATE) as u64;
+        b.pcm = tail.into();
+    }
+    let worker = {
+        let p = playback.clone();
+        tokio::spawn(async move {
+            p.plan_fade(
+                &head,
+                12.,
+                true,
+                None,
+                CueHints {
+                    incoming_seconds: 90.,
+                    ..Default::default()
+                },
+                FadeContext {
+                    source_duration,
+                    max_target_seconds: 2.,
+                    inputs: None,
+                    prepared: Some(ready),
+                },
+            )
+            .await
+        })
+    };
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(graph) = playback.planned_graph() {
+                assert_eq!(playback.transition_status().0, Some((33., 35., 0.)));
+                assert_eq!(graph.report["seconds"], 2.);
+                assert_eq!(graph.report["preserve_edges"], true);
+                assert_eq!(graph.report["style"], "plain");
+                assert!(playback.planned_pair().is_none());
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    worker.abort();
+    let _ = worker.await;
+}
+
+#[tokio::test]
+async fn live_planner_reuses_the_saved_bass_curve_after_a_seek() {
+    let source_duration = 198.;
+    let mut plan = Plan::plain((5.3 * RATE as f64).round() as usize).unwrap();
+    plan.trailing = (14.9 * RATE as f64).round() as usize;
+    plan.info["join"] = (source_duration - plan.target() as f64 / RATE as f64).into();
+    plan.info["bass"] = true.into();
+    plan.info["bass_focus"] = true.into();
+    let n = plan.curve.len() - 1;
+    for (i, [a, b, x, y]) in plan.curve.iter_mut().enumerate() {
+        let t = i as f32 / n as f32;
+        *x = *a * t;
+        *y = *b * (1. - t);
+    }
+    plan.record_envelope();
+    let tail = vec![1; 29 * RATE * FRAME];
+    let head = vec![2; 12 * RATE * FRAME];
+    let ready = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    let playback = Playback::new();
+    playback.buffers.lock().pcm = tail[4 * RATE * FRAME..].to_vec().into();
+    let worker = {
+        let p = playback.clone();
+        let ready = ready.clone();
+        tokio::spawn(async move {
+            p.plan_fade(
+                &head,
+                25. / 3.,
+                true,
+                None,
+                CueHints {
+                    incoming_seconds: 180.,
+                    ..Default::default()
+                },
+                FadeContext {
+                    source_duration,
+                    max_target_seconds: f64::INFINITY,
+                    inputs: None,
+                    prepared: Some(ready),
+                },
+            )
+            .await
+        })
+    };
+    let (saved, _) = tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if let Some(pair) = playback.planned_pair() {
+                return pair;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(
+        Arc::ptr_eq(&saved, &ready),
+        "the planner did not reuse the original exact plan"
+    );
+    let graph = playback.planned_graph().unwrap();
+    assert_eq!(graph.revision, ready.revision);
+    assert_eq!(*graph.report, ready.plan.graph_report());
+    worker.abort();
+    let _ = worker.await;
 }

@@ -16,6 +16,31 @@ fn rms(bytes: &[u8]) -> f32 {
     (power / samples.len() as f32).sqrt()
 }
 
+// Recover context only when the entire normal view is silent and an
+// earlier signal exists in the already decoded stereo window. Keep the
+// same 40 ms release as silence(), including for a one-channel return.
+pub(super) fn hidden_ending(tail: &[u8], ordinary: usize) -> Option<usize> {
+    if tail.len() <= ordinary {
+        return None;
+    }
+    // A soft panned return can vanish under joint stereo RMS. Require the
+    // quiet threshold independently in both channels before moving the cut.
+    let blocks = tail.rchunks_exact(HOP * FRAME).position(|block| {
+        let mut energy = [0_u64; 2];
+        for frame in block.as_chunks::<FRAME>().0 {
+            for (sum, &word) in energy.iter_mut().zip(frame.as_chunks::<2>().0) {
+                let x = i32::from(i16::from_le_bytes(word));
+                *sum += x.pow(2) as u64;
+            }
+        }
+        energy.into_iter().any(|e| e >= 18 * 18 * HOP as u64)
+    })?;
+    let quiet = blocks * HOP;
+    let available = tail.len() / FRAME;
+    (quiet * FRAME >= ordinary && available >= quiet + 2 * RATE + RATE / 2)
+        .then(|| quiet.saturating_sub(4 * HOP))
+}
+
 // 8 kHz mono from an already downloaded file. Err on the side of keeping
 // a larger buffer. A phase cancellation here cannot cut stereo material.
 pub(crate) fn estimate_ending(bytes: &[u8]) -> f64 {
@@ -176,6 +201,10 @@ pub(super) fn plan(
 fn balance(plan: &mut Plan, outgoing: &[u8], incoming: &[u8]) {
     let first = rms(&outgoing[..outgoing.len() / 2]);
     let last = rms(&incoming[incoming.len() / 2..]);
+    balance_levels(plan, first, last);
+}
+
+pub(super) fn balance_levels(plan: &mut Plan, first: f32, last: f32) {
     if first.min(last) < 18. || plan.frames < RATE / 2 {
         return;
     }
@@ -204,6 +233,22 @@ mod tests {
         let mut frame = [0; FRAME];
         frame[2 * channel..2 * channel + 2].copy_from_slice(&value.to_le_bytes());
         frame.repeat(hops * HOP)
+    }
+
+    #[test]
+    fn preview_recovers_only_a_verified_ending_outside_the_normal_view() {
+        let normal = 29 * RATE * FRAME;
+        let mut tail = block(0, 0, 4600);
+        assert_eq!(hidden_ending(&tail, normal), None);
+        let hit = |hops: usize| (4600 - hops - 1) * HOP * FRAME;
+        let one_side = block(18, 1, 1);
+        for hops in [4540, 3142, 2901, 2900, 2899, 20] {
+            let at = hit(hops);
+            tail[at..at + one_side.len()].copy_from_slice(&one_side);
+            let expected = (2900..=4350).contains(&hops).then_some((hops - 4) * HOP);
+            assert_eq!(hidden_ending(&tail[FRAME..], normal), expected);
+        }
+        assert_eq!(hidden_ending(&tail[..normal], normal), None);
     }
 
     #[test]

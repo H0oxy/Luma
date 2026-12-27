@@ -2,18 +2,25 @@
 
 CP Player is a Rust music player for Windows with Twitch song requests and an OBS widget.
 
-Run `cargo run --locked` for development. Check changes with `cargo test --locked` and `node --test tests/web.test.cjs`. Build both Windows packages with `build_installer.bat`.
+Run `cargo run --locked` for development. Check changes with `cargo test --locked` and `node --test tests/web.test.cjs tests/spotify.test.cjs`. Build both Windows packages with `build_installer.bat`.
 
 For every GitHub release, follow the [release notes instructions](docs/development.md#github-release-notes) and compare the update with the previous stable version.
 
 - [Development](docs/development.md) covers setup, tests, packaging and releases.
 - [Bugs](docs/bugs.md) records symptoms, fixes and verification.
+- [Playback recovery](docs/bugs-playback-recovery.md) covers listening credit, proxy changes and transition state after seeking.
+- [Navigation](docs/bugs-navigation.md) covers repeated clicks, replay order and stale panel settings.
+- [Library recovery](docs/bugs-library-recovery.md) covers playlist files, likes, the stop list and imports.
+- [Paid request recovery](docs/bugs-requests-recovery.md) covers Twitch sessions, rewards, donation feeds and receipts.
 - [Track transitions](docs/crossfade.md) covers buffering, timing and playback.
 - [Drum alignment](docs/crossfade-drums.md) covers matching active percussion before a quiet ending.
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.
+- [Musical timing](docs/crossfade-dj.md) covers local rhythm, pitch evidence and stereo checks.
+- [Entry and exit points](docs/crossfade-cues.md) covers cached landmarks, protected introductions and verified shorter overlaps.
+- [Outgoing midrange](docs/crossfade-foreground.md) covers one-sided EQ and the checks that keep it optional.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
-- [Playlist transition monitor](docs/crossfade-preview.md) covers pair previews, live graphs and the comparison with the Spotify recording.
+- [Playlist transition monitor](docs/crossfade-preview.md) covers pair previews, live graphs and queue lookahead.
 - [Spotify](docs/spotify.md) covers public links, native sign-in and recording selection.
 - [Harmonic ordering](docs/harmonic.md) covers playlist measurements, caching and pair selection.
 - [Tempo checks](docs/harmonic-tempo.md) explains pulse verification and upgrades of saved measurements.

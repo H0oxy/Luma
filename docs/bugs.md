@@ -6,6 +6,14 @@
 
 [Paid requests, reconnects and duplicates](donations.md)
 
+[Playback recovery and transition state](bugs-playback-recovery.md)
+
+[Navigation and stale panel settings](bugs-navigation.md)
+
+[Library recovery, likes and the stop list](bugs-library-recovery.md)
+
+[Twitch and donation recovery](bugs-requests-recovery.md)
+
 [Dock settings and music providers](bugs-settings.md)
 
 [Auto used a second player and stopped after the overlap](crossfade-preview.md#auto-and-playback)
@@ -261,10 +269,5 @@ Numbers below refer to the December 20 audit of commit `6675d74`. See [Local lat
 
 ## 0.7.4 track transitions
 
-- **Symptom** Even a cached song left a gap after a skip or a normal ending. A slow response could add most of its startup time to the gap. Track titles on the panel and in the widget lagged behind the sound.
-- **Cause** The queue predicted upcoming files but launched the decoder at selection. Each track waited for device timestamps and closed its own streams. Direct files were opened for inspection and then again for playback. Browsers waited for their next state poll. The player also recompiled the blacklist patterns at every policy check.
-- **Fix** Prepare a single decoder for the predicted next file. If the file is unavailable, start the resolved remote stream when the current decoder reaches EOF and up to two seconds of PCM are still playing. A different file, position, gain or remote stream invalidates the prediction. Recheck policy on activation. No speculative decoder advances a playlist or answers a redemption.
-- **Fix** Transfer a healthy pair of CPAL streams to the next playback in the same engine. The device continues playing submitted frames. A normal ending waits for both output queues to consume the source frames. Each playback has separate buffers, positions and order counters. Release idle devices after three seconds. A failed, stale or changed route requires a fresh open.
-- **Fix** A direct file on an allowed host can continue from its probe for up to one second on an unfiltered start at offset zero. Use sequential HTTP for the initial WAV read. Retain normal seeking on resume. Merge simultaneous identical catalogue checks. A repeat can use a matching eligible signed stream for 30 seconds on the same route while the cache is incomplete. Keep the five-minute limit for completed files. Each order still has its own queue position, final policy check and redemption decision. Reuse compiled rules while their source patterns match.
-- **Fix** The panel subscribes to `/api/updates`. The widget receives state, levels and order notices on `/api/orders?updates=true`. Clock refreshes and fallback polling handle stale or lost connections.
-- **Verification** See [Track transition measurements](latency.md#track-transitions-in-074). Tests cover two device clocks, direction changes in the queue, late gain measurements, a stalled cache request, release after idle, rejection of a stale response and independent decisions after a shared lookup.
+See [gaps and delayed titles between tracks](bugs-playback-recovery.md#gaps-and-delayed-titles-between-tracks)
+for standby decoder reuse, device continuity and panel updates.

@@ -3,7 +3,7 @@
 const Studio = (() => {
   // Positive values enable Smart crossfade in existing profiles.
   const SMART_ON = 5;
-  const DEFAULT_SWITCH_MS = 5000;
+  const DEFAULT_SWITCH_MS = 5000, DEFAULT_MANUAL_MS = 1500;
   const L = (ru,en) => PanelI18n.lang==="en" ? en : ru;
   const label = name => ({social:tr("Чат и рулетка"),viewers:tr("Блокировки зрителей"),fade:tr("Переходы между треками"),duck:tr("Приглушение при речи")})[name];
   const api = (cmd,extra={}) => post("/api/cmd",{cmd,instance:S?.instance,...extra});
@@ -84,11 +84,18 @@ const Studio = (() => {
       hint(L("При одном выходе громкость меняется для всех. Luma измеряет уровень микрофона локально и не сохраняет голос.","A shared output affects everyone. Luma measures the microphone level locally without recording your voice.")));
     duckLabel(S?.ducking_status || prefs.ducking_status);
   }
+  function cueProgress(report){
+    if(!Number.isFinite(report?.cue_at)||!Number.isFinite(report.intro)||
+      !Number.isFinite(report.seconds)||report.seconds<=0)return null;
+    const t=(report.cue_at-report.intro)/report.seconds;
+    return t>=0&&t<=1?t:null;
+  }
   function plot(canvas,report,envelope,bass) {
     const ctx=canvas.getContext?.("2d");
     if(!ctx)return;
     const w=canvas.width, height=canvas.height, W=w*.78, left=w*.11;
-    const scale=envelope.reduce((max,[a,b,x,y])=>Math.max(max,a,b,x,y),1);
+    const scale=envelope.reduce((max,row)=>Math.max(max,...row.slice(0,4),...row.slice(6)),1);
+    const bands=envelope.every(row=>row.length===10);
     ctx.clearRect(0,0,w,height);
     ctx.fillStyle="#ffffff06";ctx.fillRect(left,0,W,height);
     for(let i=0;i<2;i++){
@@ -110,6 +117,7 @@ const Studio = (() => {
         }
         ctx.strokeStyle=color;ctx.lineWidth=4;ctx.stroke();
       }
+      if(bands){line("#9ee3c0",6);line("#bcabfa",8);}
       if(bass)line("#f6c650",2);
       line("#7bcbff",0);
       if(envelope.some(row=>row[4+i]>0)){
@@ -117,6 +125,11 @@ const Studio = (() => {
         line("#ff9ee3",4);
         ctx.setLineDash([]);
       }
+    }
+    const cue=cueProgress(report);
+    if(cue!==null){
+      ctx.fillStyle="#d8ffbc";
+      for(let y=8;y<height-8;y+=16)ctx.fillRect(left+cue*W-1,y,2,9);
     }
   }
   let fadeKey="", fadeNodes=[];
@@ -141,14 +154,19 @@ const Studio = (() => {
       change("crossfade_seconds",v?SMART_ON:0,el);fadeTools(host);
     });
     host.replaceChildren(
-      section(simple,ms?slider(L("Длительность","Duration"),"switch_fade_ms",100,5000,DEFAULT_SWITCH_MS,L(" с"," s"),null,100):null),
-      hint(L("Заказы зрителей звучат целиком. Кнопка «Далее» и команда скипа переключают сразу.",
-        "Viewer requests play in full. Next and the chat skip command switch immediately.")),
+      section(simple,smart?hint(L("При умном кроссфейде это резерв: два перехода не накладываются.","With Smart crossfade this is a fallback; the two transitions never stack.")):null,
+        ms?slider(L("Длительность","Duration"),"switch_fade_ms",100,5000,DEFAULT_SWITCH_MS,L(" с"," s"),null,100):null),
+      section(
+        box(prefs.switch_fade_manual!==false,L("Плавно при ручной смене трека","Smooth manual track changes"),
+          (v,el)=>{change("switch_fade_manual",v,el);fadeTools(host);}),
+        prefs.switch_fade_manual!==false?slider(L("Длительность ручного перехода","Manual transition duration"),"switch_fade_manual_ms",100,3000,DEFAULT_MANUAL_MS,L(" с"," s"),null,100):null,
+        box(prefs.crossfade_gapless!==false,L("Без пауз — обрезать тихие края","Gapless — trim quiet track edges"),
+          (v,el)=>change("crossfade_gapless",v,el))),
       section(toggle,hint(smart
-        ? L("Для личных треков Luma сама выбирает момент и длину перехода, громкость и обработку звука. Если ритмы подходят, совмещает доли. Длительность выше действует на остальные автосмены.",
-            "For personal tracks Luma chooses timing, levels and processing, aligning beats when possible. The duration above applies to other automatic transitions.")
-        : L("Включите, чтобы Luma подбирала переход для каждой пары личных треков.",
-            "Enable to let Luma choose a transition for each pair of personal tracks."))),...fadeNodes);
+        ? L("В любых очередях Luma выбирает длительность, выравнивает громкость и ритм. Быстрая смена использует готовый звук, если полное сведение недоступно.",
+            "Luma chooses timing, levels and beat alignment across queues. Immediate changes use buffered audio if a full mix is unavailable.")
+        : L("Включите, чтобы Luma подбирала переход между треками в любой очереди.",
+            "Enable automatic mixing for tracks from any queue.")),button(L("Показать текущую схему","Show upcoming graph"),openCurrentGraph,"tint")),...fadeNodes);
   }
   function processing(report,time){
     const pick=(key,values)=>Object.hasOwn(values,key)?values[key]:null;
@@ -160,6 +178,7 @@ const Studio = (() => {
       adaptive:L("громкость по уровню треков","level-matched blend"),
       slow:L("медленное затухание","slow crossfade"),
       smooth:L("плавное сведение","smooth crossfade"),
+      spectral:L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u0447\u0430\u0441\u0442\u043e\u0442\u0430\u043c\u0438","spectral blend"),
       overlap:L("перекрытие","overlap"),
       rise_fall:L("нарастание и затухание","rise and fade"),
       quick_in:L("быстрый вход с затуханием","quick entrance and fade"),
@@ -210,19 +229,16 @@ const Studio = (() => {
         report.balance_db.toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" дБ"," dB"):"";
     return {curve,tail,eq,filter,effect,loop,trim,balance};
   }
-  function transitionParts(report,time){
-    const parts=processing(report,time);
-    return parts.curve?Object.values(parts).filter(Boolean).join(" · "):"";
-  }
-  function transitionNodes(report){
+  function transitionNodes(report, kind="last"){
     const samples=report?.envelope;
     const recorded=Array.isArray(samples)&&samples.length>1&&samples.every(row=>
       Array.isArray(row)&&row.length>=6&&row.every(Number.isFinite)) ? samples : null;
     if(!recorded){
-      return [hint(L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."))];
+      return [hint(kind==="last"?L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."):L("Схема этой пары пока недоступна.","This pair has no graph yet."))];
     }
     const canvas=h("canvas",{class:"mix-plot",width:800,height:448,role:"img"});
     const filter=recorded.some(row=>row[4]>0||row[5]>0);
+    const bands=recorded.every(row=>row.length===10);
     const style={
       plain:L("плавная автосмена","smooth automatic transition"),
       smooth:L("плавное сведение","smooth blend"),
@@ -238,28 +254,206 @@ const Studio = (() => {
     }[report?.style];
     const ratio=report?.tempo_ratio;
     const tempo=Number.isFinite(ratio)&&ratio>0&&Math.abs(ratio-1)>=.0005
-      ? L(" · темп на выходе "," · outgoing tempo ")+(ratio-1).toLocaleString(PanelI18n.lang,
+      ? L("темп на выходе ","outgoing tempo ")+(ratio-1).toLocaleString(PanelI18n.lang,
         {style:"percent",maximumFractionDigits:1,signDisplay:"exceptZero"}) : "";
     const bass=report.bass===true;
     plot(canvas,report,recorded,bass);
     const legend=L("Голубая линия — громкость","Blue shows volume")+
       (bass?L(", жёлтая — бас",", yellow shows bass"):"")+
+      (bands?L(", \u043c\u044f\u0442\u043d\u0430\u044f - \u0441\u0435\u0440\u0435\u0434\u0438\u043d\u0430, \u0441\u0438\u0440\u0435\u043d\u0435\u0432\u0430\u044f - \u0432\u0435\u0440\u0445\u0438",", mint shows mids, lilac shows highs"):"")+
       (filter?L(", пунктир — сила фильтра",", dashes show filter strength"):"")+".";
-    canvas.setAttribute("aria-label",legend);
+    canvas.setAttribute("aria-label",legend+(cueProgress(report)!==null
+      ? L(" \u0421\u0432\u0435\u0442\u043b\u043e-\u0437\u0435\u043b\u0451\u043d\u044b\u0439 \u043f\u0443\u043d\u043a\u0442\u0438\u0440 \u2014 \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430."," Light green dashes mark the musical cue."):""));
     const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
     const level=Number.isFinite(report.level_db)&&report.recovery_seconds>0
-      ? L(" · вход "," · entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
+      ? L("вход ","entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
         {maximumFractionDigits:1,signDisplay:"exceptZero"})+L(" дБ · возврат за "," dB · restored over ")+time(report.recovery_seconds) : "";
-    const processing=transitionParts(report,time)||style;
-    const note=legend+" "+L("Последний переход","Last transition")+" · "+time(report.seconds)+
-      (processing?" · "+processing:"")+(report.matched ? L(" · ритм совпал"," · beats aligned"):"")+tempo+level+
-      (report.rhythmic_exit ? L(" · выход по ритму до затухания, конец −"," · beat exit before fade, outro −")+time(report.outro)
-        :report.outro>=.05 ? L(" · конец −"," · outro −")+time(report.outro):"")+
-      (report.musical_entry ? L(" · вход по ритму с "," · rhythmic entry at ")+time(report.intro)
-        :report.intro>=.05 ? L(" · начало −"," · intro −")+time(report.intro):"");
-    const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name}),bpm?h("b",{text:bpm+" BPM"}):null);
-    return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),canvas,
-      song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),hint(note)];
+    const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
+      report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
+      report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
+    const heading=kind==="mixing"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u0438\u0434\u0451\u0442","Mixing now"):
+      kind==="mixing_paused"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"):
+      kind==="paused"?L("\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Plan on pause"):
+      kind==="live"?L("Подтверждённый план","Confirmed plan"):
+      kind==="prepared"?L("Предварительный план","Preliminary plan"):L("Последний переход","Last transition");
+    // Keep the legend in sync with the lines actually drawn on the canvas.
+    const swatch=(name,color)=>h("span",{class:"mix-legend-item"},
+      h("i",{class:"mix-swatch "+color,"aria-hidden":"true"}),h("span",{text:name}));
+    const cue=cueProgress(report);
+    const cueKind=report.entry_section==="drop"?L("\u0414\u0440\u043e\u043f / \u0432\u0441\u0442\u0443\u043f\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430","Drop / bass entrance"):
+      report.entry_section==="lead_cue"?L("\u0412\u0435\u0440\u043e\u044f\u0442\u043d\u044b\u0439 \u0432\u0445\u043e\u0434 \u0432\u043e\u043a\u0430\u043b\u0430","Likely vocal entrance"):
+      L("\u041d\u043e\u0432\u0430\u044f \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0444\u0440\u0430\u0437\u0430","Musical phrase");
+    const timestamp=v=>{const t=Math.round(v*10);return Math.floor(t/600)+":"+((t%600)/10).toFixed(1).padStart(4,"0");};
+    const legendNodes=h("div",{class:"mix-legend"},
+      swatch(L("Громкость","Volume"),"volume"),
+      bass?swatch(L("Бас","Bass"),"bass"):null,
+      bands?swatch(L("Середина","Mids"),"mids"):null,
+      bands?swatch(L("Верхи","Highs"),"highs"):null,
+      filter?swatch(report.filter_curve==="cutoff"?L("\u0427\u0430\u0441\u0442\u043e\u0442\u0430 \u0441\u0440\u0435\u0437\u0430","Cutoff position"):L("Сила фильтра","Filter strength"),"filter"):null,
+      cue!==null?swatch(L("\u041c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430","Musical cue"),"cue"):null);
+    const row=(name,values,tone="")=>{
+      const items=values.filter(Boolean);
+      return items.length?h("div",{class:"mix-report-group "+tone},h("span",{class:"mix-report-label",text:name}),
+        h("div",{class:"mix-report-items"},...items.map(value=>h("span",{class:"mix-report-item",text:value})))):null;
+    };
+    const plan=processing(report,time);
+    const reportNodes=h("div",{class:"mix-report"},
+      legendNodes,
+      h("div",{class:"mix-report-status "+kind},
+        h("span",{class:"mix-status-label",text:heading}),
+        h("b",{class:"mix-report-duration",text:time(report.seconds)})),
+      cue!==null?row(L("\u0412\u0445\u043e\u0434 \u0432 \u0442\u0440\u0435\u043a","Musical entry"),[
+        L("\u0421\u0442\u0430\u0440\u0442 ","Start ")+timestamp(report.intro),
+        cueKind+" · "+timestamp(report.cue_at),
+        report.cue_quiet_entry===true?L("\u0412\u0445\u043e\u0434 \u0432 \u043d\u0430\u0441\u044b\u0449\u0435\u043d\u043d\u0443\u044e \u0447\u0430\u0441\u0442\u044c","Fuller musical section"):""],"highlights"):null,
+      row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
+      row(L("Особенности","Highlights"),[
+        report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
+        report.foreground_release===true?L("Мягкий уход середины","Soft foreground release"):"",
+        report.bass_focus===true?L("чёткая смена баса","defined bass handoff"):"",
+        report.filter_curve==="cutoff"?L("\u041f\u0440\u043e\u0445\u043e\u0434 \u0447\u0430\u0441\u0442\u043e\u0442\u044b \u0441\u0440\u0435\u0437\u0430","Cutoff sweep"):"",
+        report.matched?L("ритм совпал","beats aligned"):""],"highlights"),
+      row(L("Коррекция","Adjustments"),[plan.trim,plan.balance,tempo,level]),
+      row(L("Границы","Track edges"),[
+        report.rhythmic_exit?L("выход по ритму до затухания, конец −","beat exit before fade, outro −")+time(report.outro):
+          report.outro>=.05?L("конец −","outro −")+time(report.outro):"",
+        cue!==null?"":report.musical_entry?L("вход по ритму с ","rhythmic entry at ")+time(report.intro):
+          report.intro>=.05?L("начало −","intro −")+time(report.intro):""]));
+    const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
+    let picture=canvas;
+    if(kind!=="last"){
+      const line=h("span",{class:"active-mix-playhead","aria-hidden":"true"});
+      const timeLabel=h("span",{class:"active-mix-time","aria-hidden":"true"});
+      picture=h("div",{class:"active-mix-chart"},canvas,line,timeLabel);
+      graphCursor={line,timeLabel,revision:S?.active_transition?.plan_revision,progress:0,lastTime:""};
+    }
+    return [song(report.title_out || L("Конец трека","Outgoing"),report.bpm_out),picture,
+      song(report.title_in || L("Следующий трек","Incoming"),report.bpm_in),reportNodes];
+  }
+
+  // Only the active card asks for a full report. Track changes replace the
+  // old graph immediately; a response for an old pair can never repaint it.
+  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null,graphCursor=null;
+  // Called by the player's existing display-rate frame loop. Only the
+  // compositor moves the overlay; the waveforms and curves stay static.
+  function clock(el,moving){
+    const c=graphCursor,s=S?.active_transition;
+    if(!graphOpen||tab!=="now"||!c||!s?.ready||c.revision!==s.plan_revision)return;
+    const mix=s.cursor;
+    let progress=0,label="",labelKey="";
+    const mixing=Number.isFinite(mix?.elapsed)&&Number.isFinite(mix.span)&&Number.isFinite(mix.advance)&&mix.span>mix.advance&&mix.advance>=0;
+    const seconds=v=>v.toLocaleString(PanelI18n.lang,{minimumFractionDigits:1,maximumFractionDigits:1})+L(" \u0441"," s");
+    if(mixing){
+      // The sampled fade index is authoritative. Extrapolate with the
+      // same catch-up ramp as the mixer between ordinary state polls.
+      const delta=moving?Math.min(1,Math.max(0,el-(S.now?.elapsed||0))):0;
+      const t=Math.max(0,Math.min(mix.span-mix.advance,mix.elapsed+delta));
+      const caught=Math.min(1,t/.25)*mix.advance;
+      progress=Math.min(1,Math.max(0,(t+caught)/mix.span));
+      if(moving&&progress<c.progress&&c.progress-progress<.08)progress=c.progress;
+      const tenth=Math.floor(t*10);labelKey="m:"+tenth+":"+mix.span+":"+mix.advance;
+      if(labelKey!==c.lastTime)label=seconds(tenth/10)+" / "+seconds(mix.span-mix.advance);
+    }else if(Number.isFinite(s.join)){
+      const remaining=Math.max(0,s.join-el);
+      const tenth=remaining>=60?Math.ceil(remaining)*10:Math.ceil(remaining*10);labelKey="w:"+tenth;
+      if(labelKey!==c.lastTime)label=remaining>.05?L("\u0414\u043e \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f ","Mix in ")+(tenth>=600?fmt(tenth/10):seconds(tenth/10)):L("\u041d\u0430\u0447\u0430\u043b\u043e \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f","Mix start");
+    }else {labelKey="before";label=L("\u0414\u043e \u043d\u0430\u0447\u0430\u043b\u0430 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u044f","Before the mix");}
+    const transform="translate3d("+(78*progress).toFixed(4)+"%,0,0)";
+    if(c.line.style.transform!==transform)c.line.style.transform=transform;
+    if(c.mixing!==mixing){c.mixing=mixing;c.line.classList.toggle("waiting",!mixing);}
+    if(c.lastTime!==labelKey){c.lastTime=labelKey;c.timeLabel.textContent=label;}
+    c.progress=progress;
+  }
+  function openCurrentGraph(){
+    graphOpen=true;graphChrome();go("now");return currentGraph(S);
+  }
+  function graphChrome(){
+    const toggle=$("mix-graph-toggle");
+    const title=graphOpen?L("Громкость","Volume"):L("Схема кроссфейда","Crossfade graph");
+    toggle.title=title;toggle.setAttribute("aria-label",title);
+    toggle.setAttribute("aria-pressed",String(graphOpen));
+    text("mixer-title",graphOpen?L("Кроссфейд","Crossfade"):L("Громкость","Volume"));
+    $("mixpanel").classList.toggle("hidden",graphOpen);
+    $("active-transition-panel").classList.toggle("hidden",!graphOpen);
+  }
+  function crossfadeSwitch(){
+    const input=h("input",{id:"mix-enable",type:"checkbox",role:"switch","aria-label":tr("Умный кроссфейд")});
+    input.onchange=async()=>{
+      // Only a new player snapshot can replace the disabled view with a plan.
+      input.checked=false;
+      if(input.getAttribute("aria-disabled")==="true" || S?.crossfade_seconds!==0)return;
+      input.setAttribute("aria-disabled","true");
+      try{await queueEdit(input,"crossfade_seconds",SMART_ON,0);}
+      finally{input.removeAttribute("aria-disabled");}
+    };
+    return h("label",{class:"check current-mix-enable"},
+      h("span",{text:L("Кроссфейд выключен","Crossfade is off")}),input);
+  }
+  function graphPlaceholder(state,message,off=false){
+    const labels={
+      idle:L("Нет трека","Nothing playing"),
+      no_next:L("Нет следующего трека","No next track"),
+      disabled:L("Автопереходы выключены","Automatic transitions are off"),
+      switching:L("Готовится переключение","Preparing the switch"),
+      no_overlap:state?.reason==="repeat"?L("Повтор трека без сведения","Repeat without overlap"):
+        state?.reason==="protected"?L("Смена без перекрытия","Switch without overlap"):
+        L("Недостаточно аудио для сведения","Not enough audio for an overlap"),
+      mixing:L("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043c \u0442\u0435\u043a\u0443\u0449\u0435\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435\u2026","Loading the current mix…"),
+      mixing_paused:L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"),
+      paused_pending:L("\u041f\u0430\u0443\u0437\u0430 \u00b7 \u0440\u0430\u0441\u0447\u0451\u0442 \u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0438\u0442\u0441\u044f \u043f\u0440\u0438 \u0432\u043e\u0441\u043f\u0440\u043e\u0438\u0437\u0432\u0435\u0434\u0435\u043d\u0438\u0438","Paused · analysis resumes with playback"),
+      paused:L("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043c \u0441\u0445\u0435\u043c\u0443\u2026","Loading graph…"),
+      awaiting_live:L("Предварительный план недоступен · расчёт при переходе","Preview unavailable · calculation at transition"),
+      pending:state?.reason==="files"?L("Ожидаем загрузку аудио…","Waiting for audio files"):
+        state?.reason==="gain"?L("Измеряем громкость треков…","Measuring track loudness"):
+        L("Ожидаем расчёт сведения…","Waiting for the transition plan"),
+      prepared:L("Загружаем схему…","Loading graphâ¦"),
+      live:L("Загружаем схему…","Loading graphâ¦")
+    };
+    const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title,title})):null;
+    const content=off ? crossfadeSwitch() :
+      [icon("transition"),h("span",{text:message||labels[state?.status]||labels.idle})];
+    return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:off?null:"status"},content),
+      song(state?.title_in)].filter(Boolean);
+  }
+  async function currentGraph(s){
+    const host=$("active-transition-panel");
+    if(!graphOpen||tab!=="now"){
+      if(graphKey){graphKey="";graphReportKey="";graphReport=null;graphCursor=null;++graphRequest;host.replaceChildren();}
+      return;
+    }
+    const state=s?.active_transition;
+    const off=s?.crossfade_seconds===0;
+    const key=JSON.stringify([s?.instance,off,off?[state?.title_out,state?.title_in]:state?.key,PanelI18n.lang]);
+    if(key===graphKey)return;
+    graphKey=key;
+    const seq=++graphRequest;
+    // A confirmed plan becomes preliminary while its exact PCM is
+    // reopened after seeking. The underlying report is still identical.
+    const reportKey=!off&&state?.ready&&state.plan_revision?JSON.stringify([s.instance,state.plan_revision,state.title_out,state.title_in]):"";
+    if(reportKey&&reportKey===graphReportKey&&graphReport){
+      host.replaceChildren(...transitionNodes(graphReport,state.status));
+      clock(s.now?.elapsed||0,false);
+      return;
+    }
+    graphReportKey="";graphReport=null;graphCursor=null;
+    const focused=document.activeElement?.id==="mix-enable";
+    host.replaceChildren(...graphPlaceholder(state,null,off));
+    if(focused)$(off?"mix-enable":"mix-graph-toggle").focus({preventScroll:true});
+    if(off||!state?.ready)return;
+    let data;
+    try{data=await api("active_transition",{key:state.key});}catch{}
+    if(!graphOpen||tab!=="now"||seq!==graphRequest||S?.active_transition?.key!==state.key||S?.instance!==s.instance)return;
+    const result=data?.transition;
+    if(data?.ok&&result?.key===state.key&&result.preview){
+      graphReportKey=reportKey;graphReport=result.preview;
+      host.replaceChildren(...transitionNodes(result.preview,result.status));
+      clock(S?.now?.elapsed||0,false);
+    }else if(result?.key&&result.key!==state.key){
+      // A newer engine snapshot will request the new pair.
+      graphKey="";
+    }else{
+      host.replaceChildren(...graphPlaceholder(state,L("Не удалось получить схему","Graph unavailable")),button(L("Повторить","Retry"),()=>{graphKey="";return currentGraph(S);},"tint"));
+    }
   }
 
   function defaults(){
@@ -268,7 +462,15 @@ const Studio = (() => {
       .map(([action,ru,en])=>({name:L(ru,en),action,on:true,cooldown:10,access:action==="skip"?"mods":"all",reply:""}))};
   }
   function social(host,data,tw){
-    const c=data.config?.commands ? data.config:defaults(),r=c.roulette;
+    // Older or partially edited profiles may contain only one of the sections.
+    const c=defaults(), saved=data.config;
+    if(Array.isArray(saved?.commands)){
+      c.commands=saved.commands.filter(row=>row && typeof row==="object"&&!Array.isArray(row));
+      c.enabled=saved.enabled===true;
+    }
+    if(saved?.roulette && typeof saved.roulette==="object" && !Array.isArray(saved.roulette))
+      c.roulette={...c.roulette,...saved.roulette};
+    const r=c.roulette;
     const note=hint(""),list=h("div"),status=h("div",{class:"status",role:"status"});
     const save=button(L("Сохранить","Save"),async()=>{
       save.disabled=true;
@@ -304,7 +506,14 @@ const Studio = (() => {
     function audience(row,caption){
       const days=numberField(L("Минимум дней фолловинга","Minimum days following"),row,"follow_days",0,0,3650);
       const role=pick(access,row.access||"all",v=>{row.access=v;update();});
-      function update(){days.classList.toggle("hidden",role.value!=="followers");}
+      function update(){
+        days.classList.toggle("hidden",role.value!=="followers");
+        if(role.value!=="followers" && row.follow_days!==undefined &&
+          (!Number.isInteger(row.follow_days)||row.follow_days<0||row.follow_days>3650)){
+          delete row.follow_days;
+          days.lastChild.value="0";
+        }
+      }
       update();
       return h("div",{class:"chat-access"},field(caption,role),days);
     }
@@ -321,6 +530,7 @@ const Studio = (() => {
             options.append(field(L("Пропуск","Skip mode"),pick([["direct",L("Сразу","Instant")],["vote",L("Голосование","Vote")]],voting?"vote":"direct",v=>{
               row.vote_percent=v==="vote"?25:0;
               if(v==="vote")row.vote_min??=2;
+              else delete row.vote_min;
               update();
             })));
             if(voting)options.append(
@@ -335,6 +545,10 @@ const Studio = (() => {
         const actions=pick(slots,row.action,v=>{
           row.action=v;desc.textContent=slots.find(([k])=>k===v)[1];
           if(v==="skip")row.access="mods";
+          else {
+            delete row.vote_percent;
+            delete row.vote_min;
+          }
           update();
         });
         return h("details",{class:"chat-rule"},
@@ -536,22 +750,102 @@ const Studio = (() => {
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0;
+    let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer;
+    let limited=!on&&p.tracks.length>50;
+    const customizable=!on&&p.tracks.length>2&&!limited;
+    const scopeHelp=hint("");
+    const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
+      maxlength:15,"aria-label":L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks")});
+    const drafts={tracks:String(Math.min(100,p.tracks.length)),hours:"6"};
+    scopeNumber.value=drafts.tracks;
+    const scopeSelect=pick([
+      ["tracks",L("\u0427\u0438\u0441\u043b\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Track count")],
+      ["hours",L("\u0427\u0430\u0441\u044b \u043c\u0443\u0437\u044b\u043a\u0438","Listening hours")],
+      ["all",L("\u0411\u0435\u0437 \u043e\u0433\u0440\u0430\u043d\u0438\u0447\u0435\u043d\u0438\u0439","Unlimited")]
+    ],scope==="all"?"all":"tracks",value=>{
+      if(value!=="all")scopeNumber.value=drafts[value];
+      scopeNumber.setAttribute("inputmode",value==="hours"?"decimal":"numeric");
+      scopeNumber.setAttribute("aria-label",value==="hours"?L("\u0427\u0430\u0441\u044b \u043c\u0443\u0437\u044b\u043a\u0438","Listening hours"):L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks"));
+      scopeNumber.classList.toggle("hidden",value==="all");
+      previewScope();
+    });
+    scopeNumber.classList.toggle("hidden",scopeSelect.value==="all");
+    scopeNumber.oninput=()=>{
+      drafts[scopeSelect.value]=scopeNumber.value;
+      ++planSeq;scopePending=true;scopeValid=false;scopeTotal=null;toggle.disabled=true;
+      clearTimeout(planTimer);
+      planTimer=setTimeout(previewScope,250);
+    };
+    scopeNumber.onchange=()=>{drafts[scopeSelect.value]=scopeNumber.value;clearTimeout(planTimer);previewScope();};
+    const scopeField=h("div",{class:"tool-group mix-scope"},
+      field(L("\u041e\u0431\u044a\u0451\u043c \u0430\u043d\u0430\u043b\u0438\u0437\u0430","Analysis scope"),h("div",{class:"mix-scope-inputs"},scopeSelect,scopeNumber)),scopeHelp);
+    async function previewScope(){
+      if(!limited||!ready())return;
+      clearTimeout(planTimer);
+      const seq=++planSeq;
+      const mode=scopeSelect.value,raw=scopeNumber.value.trim().replace(",",".");
+      const value=Number(raw);
+      scope=mode==="all"?"all":mode==="hours"?raw+"h":raw;
+      scopeTotal=null;
+      scopeValid=mode==="all" || (mode==="hours"?/^\d+(?:\.\d+)?$/.test(raw)&&Number.isFinite(value)&&value>0:
+        /^\d+$/.test(raw)&&Number.isSafeInteger(value)&&value>=2);
+      scopeNumber.setAttribute("aria-invalid",String(!scopeValid));
+      toggle.disabled=true;
+      if(!scopeValid){
+        scopePending=false;
+        scopeHelp.textContent=mode==="hours"?L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u0447\u0438\u0441\u043b\u043e \u0447\u0430\u0441\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0443\u043b\u044f.","Enter a positive number of hours."):L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043c\u0438\u043d\u0438\u043c\u0443\u043c 2 \u0442\u0440\u0435\u043a\u0430.","Enter at least 2 tracks.");
+        return;
+      }
+      scopePending=true;
+      scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
+      const res=await api("harmonic_plan",{instance,pid,scope}).catch(()=>null);
+      if(!ready()||seq!==planSeq)return;
+      scopePending=false;
+      scopeValid=!!res?.ok&&Number.isFinite(res.total);
+      toggle.disabled=!scopeValid;
+      if(!scopeValid){
+        scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
+        scopeHelp.append(" ",button(L("Повторить","Retry"),()=>previewScope(),"tint"));
+        return;
+      }
+      scopeTotal=res.total;
+      const minutes=v=>Math.max(1,Math.ceil(v/60));
+      const eta=res.new_scans===0?L("Без новых замеров","No new scans"):
+        L("примерно ","about ")+minutes(res.eta_low)+"–"+minutes(res.eta_high)+L(" мин"," min");
+      scopeHelp.textContent=res.total+" / "+p.tracks.length+L(" треков · "," tracks · ")+
+        L("до ","up to ")+res.new_scans+L(" новых замеров · "," new scans · ")+eta+
+        (res.estimated_duration&&scope.endsWith("h")?L(" (длительности оценочные)"," (estimated durations)"):"");
+    }
     const toggle=h("button",{type:"button",class:"mix-toggle",role:"switch","aria-checked":String(on),
       "aria-describedby":"mix-help",onclick:()=>{
         if(!ready()||toggle.disabled)return;
         toggle.disabled=true;
+        scopeSelect.disabled=true;
+        scopeNumber.disabled=true;
         status.textContent=on?L("Возвращаем исходный порядок…","Restoring original order…"):L("Готовим микс…","Preparing mix…");
         return run(on?"harmonic_off":"harmonic_start");
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
     function showSwitch(message){
       const focused=controls.contains?.(document.activeElement);
-      if(controls.firstChild!==toggle)controls.replaceChildren(toggle);
-      toggle.disabled=false;
+      if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
+        controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
+        if(limited)previewScope();
+      }
+      toggle.disabled=scopePending||limited&&!scopeValid;
+      scopeSelect.disabled=false;
+      scopeNumber.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
       status.textContent=message||(on
         ?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order.")
         :L("Расставит треки по темпу, тональности и звучанию.","Matches tracks by tempo, key and sound."));
+      if(customizable&&!limited){
+        status.append(" ",button(L("Ограничить анализ","Limit analysis"),()=>{
+          if(!ready()||toggle.disabled)return;
+          limited=true;
+          showSwitch();
+        },"tint"));
+      }
       if(on&&!message&&!S.crossfade_seconds&&!edits.has("crossfade_seconds")){
         const enable=button(L("Включить умный кроссфейд","Enable Smart crossfade"),async()=>{
           if(!ready()||enable.disabled)return;
@@ -580,8 +874,14 @@ const Studio = (() => {
     async function run(action,job){
       clearTimeout(jobTimer);
       const current=++request;
-      const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):await api(action,{instance,pid,job});
+      const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
+        await api(action,{instance,pid,job,...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
       if(!ready()||current!==request)return;
+      if(action==="harmonic_start"&&limited&&res?.plan_changed){
+        showSwitch(res.error);
+        await previewScope();
+        return;
+      }
       if(!res || (action==="harmonic_cancel"&&!res.state)){
         cancel.disabled=false;
         if(res?.error)toast(res.error);
@@ -768,21 +1068,32 @@ const Studio = (() => {
     showStream(data);
   }
   function state(s){
+    const edit=edits.get("crossfade_seconds");
+    if(s.crossfade_seconds!=null && s.crossfade_seconds!==prefs.crossfade_seconds && (!edit || edit.error)){
+      prefs.crossfade_seconds=s.crossfade_seconds;
+      badges();
+      if(active("fade"))fadeTools($("extra-tools"));
+    }
     if(air&&tab==="hist")history();
     if(active("duck"))duckLabel(s.ducking_status);
     showJam(s);
     if(studioLang!==PanelI18n.lang){
       studioLang=PanelI18n.lang;
       badges();
+      graphChrome();
       if(sheet.open&&label(sheet.dataset.view)&&sheet.dataset.view!=="social")open(sheet.dataset.view);
     }
     if(active("fade")&&transitionKey(s)!==fadeKey)refreshFade($("extra-tools"));
+    currentGraph(s);
   }
   function init(){
+    $("mix-graph-toggle").onclick=()=>{
+      graphOpen=!graphOpen;graphChrome();return currentGraph(S);
+    };
     $("air-tab").onclick=()=>{air=true;return history(true);};
     $("orders-tab").onclick=()=>{air=false;history();};
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }
-  return {init,settings,state,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
+  return {init,settings,state,currentGraph,clock,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
 })();

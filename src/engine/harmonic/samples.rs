@@ -104,10 +104,17 @@ impl Capture {
         self.used == 0 && seconds > 0. && (self.written as f64 / 16000. - seconds).abs() <= 1.
     }
 
-    pub(super) fn profile(mut self, seconds: f64) -> super::Profile {
+    pub(super) fn profile(
+        mut self,
+        seconds: f64,
+        cached: Option<super::Profile>,
+    ) -> super::Profile {
         let body = self.body.take();
-        let (head, tail) = self.windows();
-        let mut profile = super::measure(&head, tail.as_deref(), tail.is_none());
+        // Learning only the middle tempo must not replace already measured edges.
+        let mut profile = cached.filter(|p| p.needs_body(seconds)).unwrap_or_else(|| {
+            let (head, tail) = self.windows();
+            super::measure(&head, tail.as_deref(), tail.is_none())
+        });
         if profile.needs_body(seconds)
             && let Some(body) = body
         {

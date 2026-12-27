@@ -271,7 +271,11 @@ pub fn sync(e: &mut Engine) {
     }
     if !link::recent(&l.player) {
         l.setup.store(0, SeqCst);
-        l.read.store(l.written.load(SeqCst), SeqCst);
+        // A delayed heartbeat from this same player does not transfer
+        // ownership. Leave the live sender's read cursor to the mixer.
+        if PLAYER_PORT.load(SeqCst) != port || l.port.load(SeqCst) != port {
+            l.read.store(l.written.load(SeqCst), SeqCst);
+        }
     }
     l.port.store(port, SeqCst);
     l.player.store(link::now(), SeqCst);
@@ -294,7 +298,7 @@ pub fn sync(e: &mut Engine) {
     let api = connected && l.api.load(SeqCst) == 1;
     let shader = api && l.shader.load(SeqCst) == 1;
     let glass = eligible && shader;
-    let requested = glass && e.s["widget_theme"] == "glass";
+    let requested = glass && crate::store::uses_glass(&e.s["widget_theme"]);
     l.glass.store(requested as u32, SeqCst);
     let active = link::within(&l.active, 200);
     let audio = e.s["device_stream"] == AUDIO;
@@ -376,6 +380,7 @@ pub struct Sender {
     start: u32,
     port: u32,
     written: u32,
+    pending: bool,
 }
 impl Sender {
     pub fn open() -> Option<Self> {
@@ -397,6 +402,7 @@ impl Sender {
             start: l.written.load(SeqCst),
             port,
             written: 0,
+            pending: false,
         })
     }
     // Called on the audio thread. No allocation, I/O or waiting for OBS.
@@ -408,7 +414,7 @@ impl Sender {
         );
         self.written = self.written.wrapping_add(1);
     }
-    pub fn flush(&self) -> Option<u64> {
+    pub fn flush(&mut self) -> Option<u64> {
         let l = self.link;
         if self.port != l.port.load(SeqCst)
             || !link::within(&l.active, 100)
@@ -418,13 +424,20 @@ impl Sender {
         }
         let end = self.start.wrapping_add(self.written);
         let read = l.read.load(SeqCst);
-        if end.wrapping_sub(read) > 4410 {
+        // The v1 cable also advances read when discarding a stale packet.
+        // A fresh heartbeat alone cannot confirm delivery across that gap.
+        let previous = l.sent.load(SeqCst);
+        let now = link::now();
+        if end.wrapping_sub(read) > 4410
+            || self.pending && (previous == 0 || now.wrapping_sub(previous) >= 125)
+        {
             return None;
         }
         if l.written.load(SeqCst) != end {
-            l.sent.store(link::now(), SeqCst);
+            l.sent.store(now, SeqCst);
             l.written.store(end, SeqCst);
         }
+        self.pending = read != end;
         Some(self.written.saturating_sub(end.wrapping_sub(read)) as u64)
     }
 }
@@ -569,6 +582,31 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_stale_cable_reset_cannot_confirm_pending_frames() {
+        let l = test_link();
+        l.active.store(link::now(), SeqCst);
+        l.obs.store(link::now(), SeqCst);
+        let mut tx = Sender {
+            link: l,
+            start: 0,
+            port: 0,
+            written: 0,
+            pending: false,
+        };
+        for _ in 0..441 {
+            tx.send([500, 300]);
+        }
+        assert_eq!(tx.flush(), Some(0));
+        l.sent.store(link::now().wrapping_sub(200), SeqCst);
+        l.read.store(441, SeqCst);
+        l.active.store(link::now(), SeqCst);
+        tx.send([500, 300]);
+        assert_eq!(tx.flush(), None);
+        assert_eq!(l.written.load(SeqCst), 441);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn only_mixer_acknowledgements_advance_audio_across_ring_wrap() {
         let l = test_link();
         l.active.store(link::now(), SeqCst);
@@ -579,6 +617,7 @@ mod tests {
             start: u32::MAX,
             port: 0,
             written: 0,
+            pending: false,
         };
         tx.send([-100, 200]);
         tx.send([1, -1]);
@@ -589,6 +628,8 @@ mod tests {
         l.read.store(0, SeqCst);
         assert_eq!(tx.flush(), Some(1));
         l.read.store(1, SeqCst);
+        assert_eq!(tx.flush(), Some(2));
+        l.sent.store(link::now().wrapping_sub(200), SeqCst);
         assert_eq!(tx.flush(), Some(2));
         l.port.store(1, SeqCst);
         assert_eq!(tx.flush(), None);

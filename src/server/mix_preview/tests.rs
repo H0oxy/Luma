@@ -27,6 +27,68 @@ fn setup(dir: &std::path::Path, host: &str) -> (Server, Value) {
     (Server::new(app), req)
 }
 
+#[test]
+fn a_warmed_preview_follows_the_current_verified_interval() {
+    let pair = Pair {
+        rows: [json!({"url":"a"}), json!({"url":"b"})],
+        settings: json!({"normalize":true}),
+        intro: 0.,
+        outro: 0.,
+    };
+    let mut reversed = pair.clone();
+    reversed.rows.reverse();
+    for play in [false, true] {
+        for (saved, current) in [(None, Some(4)), (Some(4), Some(5)), (Some(4), None)] {
+            assert_eq!(reuse(&pair, &pair, saved, current, play), Reuse::Expired);
+        }
+        for revision in [None, Some(4)] {
+            assert_eq!(
+                reuse(&pair, &pair, revision, revision, play),
+                if play { Reuse::Play } else { Reuse::Display }
+            );
+        }
+        assert_eq!(
+            reuse(&pair, &reversed, Some(4), None, play),
+            Reuse::OtherPair
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_edges_refresh_the_graph_and_click_key_without_editing_the_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, request) = setup(dir.path(), "127.0.0.1");
+    let e = server.app.inner.lock();
+    let old = Pair::select(&e, &request).unwrap();
+    let rev = e.lib.rev;
+    assert_eq!((old.hints().outro, old.hints().intro), (0., 0.));
+    e.seed_test_profile(&json!({
+        "url":request["from"], "duration":16, "mix_outro":0.7, "mix_intro":2.4,
+    }));
+    e.seed_test_profile(&json!({
+        "url":request["to"], "duration":60, "mix_intro":1.2,
+    }));
+    let first = Pair::select(&e, &request).unwrap();
+    assert_eq!((first.hints().outro, first.hints().intro), (0.7, 0.));
+    e.seed_test_profile(&json!({
+        "url":request["to"], "duration":16, "mix_intro":1.2, "mix_outro":3.1,
+    }));
+    let current = Pair::select(&e, &request).unwrap();
+    assert_eq!((current.hints().outro, current.hints().intro), (0.7, 1.2));
+    assert_eq!(current.rows, old.rows);
+    assert_eq!(e.lib.rev, rev);
+    for play in [false, true] {
+        for (before, after) in [(&old, &first), (&first, &current)] {
+            assert_eq!(reuse(before, after, None, None, play), Reuse::OtherPair);
+        }
+    }
+    let mut row = current.rows[1].clone();
+    row["mix_intro"] = json!(2.5);
+    assert_eq!(e.playlist_edge_hint(&row, true), 2.5);
+    row["mix_intro"] = json!(25.);
+    assert_eq!(e.playlist_edge_hint(&row, true), 1.2);
+}
+
 #[tokio::test]
 async fn only_current_adjacent_smart_mix_rows_are_eligible() {
     let dir = tempfile::tempdir().unwrap();

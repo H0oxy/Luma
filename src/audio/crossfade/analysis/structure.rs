@@ -272,5 +272,7 @@ pub(super) fn select(
         .collect()
 }
 
+pub(super) mod cues;
+
 #[cfg(test)]
 mod tests;

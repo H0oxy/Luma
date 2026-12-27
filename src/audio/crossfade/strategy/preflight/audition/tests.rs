@@ -150,3 +150,81 @@ fn foreground_transfer_keeps_the_endpoint_gains_and_reduces_shared_midrange() {
     assert_eq!(plan.frames, 8 * RATE);
     assert_eq!(plan.leading + plan.trailing, 0);
 }
+
+#[test]
+fn dj_rejects_bad_render_even_when_its_musical_score_is_better() {
+    let source = [5000i16.to_le_bytes(), (-5000i16).to_le_bytes()]
+        .concat()
+        .repeat(10 * RATE);
+    let base = Plan::plain(5 * RATE).unwrap();
+    let mut broken = base.clone();
+    let n = broken.curve.len();
+    broken.curve[n / 4..3 * n / 4].fill([0.; 4]);
+    assert!(
+        best_dj(
+            &base,
+            10.,
+            [(0., broken)].into_iter(),
+            &source,
+            &source,
+            &(None, None)
+        )
+        .is_none()
+    );
+    assert!(
+        best_dj(
+            &base,
+            0.,
+            [(0., base.clone())].into_iter(),
+            &source,
+            &source,
+            &(None, None)
+        )
+        .is_none()
+    );
+}
+
+#[test]
+fn clearer_bass_handoff_reduces_shared_lows_without_a_level_drop() {
+    let source = |hz: f64, ch: usize| {
+        (0..10 * RATE)
+            .flat_map(|i| {
+                let t = i as f64 / RATE as f64;
+                let v = (3500. * (std::f64::consts::TAU * hz * t).sin()
+                    + 7500. * (std::f64::consts::TAU * (600. + ch as f64 * 120.) * t).sin())
+                    as i16;
+                let mut out = [0u8; FRAME];
+                out[2 * ch..2 * ch + 2].copy_from_slice(&v.to_le_bytes());
+                out
+            })
+            .collect::<Vec<_>>()
+    };
+    let a = source(70., 0);
+    let b = source(110., 1);
+    let mut p = Plan::plain(6 * RATE).unwrap();
+    p.info["simple"] = false.into();
+    p.info["bass"] = true.into();
+    p.info["pivot"] = 0.5.into();
+    p.info["bass_width"] = 0.6.into();
+    let base = Trial::measure(&p, &a, &b, &(None, None));
+    focus_bass(&mut p, &a, &b, &(None, None));
+    assert_eq!(p.info["bass_focus"], true);
+    let actual = Trial::measure(&p, &a, &b, &(None, None));
+    assert!(bass_overlap(&actual.stems) < 0.85 * bass_overlap(&base.stems));
+    println!(
+        "competing bass before {:.2}s, after {:.2}s; cost {:.2} -> {:.2}",
+        bass_overlap(&base.stems),
+        bass_overlap(&actual.stems),
+        base.cost,
+        actual.cost
+    );
+
+    assert!(actual.cost <= base.cost + 0.25);
+    assert!(p.info["bass_width"].as_f64().unwrap() * 6. < 0.45);
+    let center = p.info["pivot"].as_f64().unwrap();
+    let k = (p.curve.len() - 1) as f64;
+    let before = p.curve[((center - 0.1) * k) as usize];
+    let after = p.curve[((center + 0.1) * k) as usize];
+    assert!(before[0] - before[2] > 0. && before[1] - before[3] < 0.001);
+    assert!(after[0] - after[2] < 0.001 && after[1] - after[3] > 0.);
+}

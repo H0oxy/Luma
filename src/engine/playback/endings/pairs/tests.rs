@@ -1,5 +1,7 @@
 use super::*;
 
+mod interval_queue;
+
 #[tokio::test]
 async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     let dir = tempfile::tempdir().unwrap();
@@ -26,24 +28,83 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
             .collect::<Vec<_>>()
     };
     let old = ids(&e);
+    next.swap(3, 4);
+    e.prepare_pairs(&next);
+    assert_eq!(ids(&e)[..3], old[..3]);
+    assert!(ids(&e)[3..].iter().all(|id| !old.contains(id)));
+    let old = ids(&e);
     next.swap(0, 1);
     e.prepare_pairs(&next);
-    assert_eq!(&ids(&e)[3..], &old[3..]);
+    assert_eq!(ids(&e)[3..], old[3..]);
     assert!(ids(&e)[..3].iter().all(|id| !old.contains(id)));
     let old = ids(&e);
-    next[3].meta["mix_intro"] = json!(3.);
+    next[0].meta["mix_intro"] = json!(3.);
     e.prepare_pairs(&next);
-    assert_ne!(ids(&e)[3], old[3]);
-    assert_eq!(ids(&e)[4], old[4]);
-    next[3].origin = Origin::Test;
+    assert_ne!(ids(&e)[0], old[0]);
+    assert_eq!(ids(&e)[1..], old[1..]);
+    let old = ids(&e);
+    next[0].meta["mix_outro"] = json!(4.);
     e.prepare_pairs(&next);
-    assert_eq!(ids(&e), old[..3]);
+    assert_ne!(ids(&e)[1], old[1]);
+    assert_eq!(ids(&e)[0], old[0]);
+    assert_eq!(ids(&e)[2..], old[2..]);
+    let old = ids(&e);
+    next[0].origin = Origin::Test;
+    e.prepare_pairs(&next);
+    assert_eq!(ids(&e), old);
     e.s["normalize"] = json!(e.s["normalize"] != true);
     e.prepare_pairs(&next);
     assert!(ids(&e).iter().all(|id| !old.contains(id)));
+    next[0].origin = Origin::Order("short".into());
+    next[0].meta["duration"] = json!(20.);
+    e.prepare_pairs(&next);
+    assert_eq!(ids(&e).len(), 3); // exclude only edges around the protected request
     e.paused = true;
     e.prepare_pairs(&next);
     assert!(ids(&e).is_empty());
+}
+
+#[tokio::test]
+async fn live_pair_priority_suppresses_only_its_pending_edge_and_generation() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = (0..4)
+        .map(|i| json!({"url":format!("https://example.test/{i}")}))
+        .collect::<Vec<_>>();
+    e.lib.add(&pid, rows.clone());
+    e.take_next();
+    e.paused = false;
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["prefetch_count"] = json!(5);
+    let next = e.lookahead();
+    e.prepare_pairs(&next);
+    let n = next.len();
+    assert_eq!(e.endings.1.jobs.len(), n);
+    let pending = Arc::downgrade(&e.endings.1.jobs[0].alive);
+    let future = e.endings.1.jobs[1].task.id();
+    let guard = e.prioritize_live_pair(&rows[0], &rows[1]);
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
+    assert_eq!(pending.strong_count(), 0);
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs[0].task.id(), future);
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
+
+    let mut changed = next.clone();
+    changed.swap(0, 1);
+    e.prepare_pairs(&changed);
+    assert_eq!(e.endings.1.jobs.len(), n);
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), n - 1);
+    drop(guard);
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), n);
+
+    let _guard = e.prioritize_live_pair(&rows[0], &rows[1]);
+    e.generation += 1;
+    e.prepare_pairs(&next);
+    assert_eq!(e.endings.1.jobs.len(), n);
 }
 
 fn tone(hz: f32) -> Vec<u8> {
@@ -75,7 +136,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
     let cache = app.inner.lock().cache.clone();
-    let rows = ["a", "b"].map(|id| json!({"url":format!("http://{host}/{id}.wav"),"duration":16}));
+    let rows = ["a", "b"]
+        .map(|id| json!({"url":format!("http://{host}/{id}.wav"),"title":id,"duration":16}));
     for r in &rows {
         let url = string(r, "url");
         let key = url_key(url);
@@ -96,11 +158,25 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.s["normalize"] = json!(false);
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
+        // Both files exist, but the worker still has its debounce. Serving
+        // the passive graph must not start another task or decode a file.
+        let job = e.endings.1.jobs[0].task.id();
+        let pending = e.active_transition(true);
+        assert_eq!(pending["status"], "pending");
+        assert_eq!(pending["title_out"], "a");
+        assert_eq!(pending["title_in"], "b");
+        assert!(pending.get("preview").is_none());
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
     }
     let warm = || {
-        app.inner
-            .lock()
-            .prepared_mix(&rows[0], &rows[1], CueHints::default())
+        app.inner.lock().prepared_mix(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+        )
     };
     let ready = tokio::time::timeout(Duration::from_secs(25), async {
         loop {
@@ -117,14 +193,197 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         ready.plan.info["waveform"][0].as_array().unwrap().len(),
         640
     );
+    {
+        let mut e = app.inner.lock();
+        // The same recording can follow as a queued item. A panel lookup
+        // must reuse the prepared pair, even while the HTTP server is down.
+        let next = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(next.clone());
+        let job = e.endings.1.jobs[0].task.id();
+        let forecast = e.forecast_exit().unwrap();
+        assert_eq!(forecast.1, "prepared");
+        assert_eq!(forecast.0.0, ready.plan.info["join"].as_f64().unwrap());
+        let descriptor = e.active_transition(false);
+        assert_eq!(descriptor["status"], "prepared");
+        assert_eq!(descriptor["ready"], true);
+        assert!(descriptor.get("preview").is_none());
+        let graph = e.active_transition(true);
+        assert_eq!(graph["key"], descriptor["key"]);
+        assert_eq!(graph["preview"]["title_out"], "a");
+        assert_eq!(graph["preview"]["title_in"], "b");
+        assert!(graph["preview"]["envelope"].is_array());
+        assert!(graph["preview"].get("waveform").is_none());
+        // A catalog can be stale by more than the planner's half-second
+        // range tolerance, but a verified complete local file is precise.
+        e.current.as_mut().unwrap().meta["duration"] = json!(15.);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        assert_eq!(e.active_transition(true)["status"], "prepared");
+        assert!((e.now(true).unwrap()["duration"].as_f64().unwrap() - 16.).abs() < 0.1);
+        // Reject a short local file if later metadata exposes a truncation.
+        e.current.as_mut().unwrap().meta["duration"] = json!(18.);
+        assert_eq!(
+            e.display_duration(&e.current.as_ref().unwrap().meta, e.current.as_ref()),
+            Some(18.)
+        );
+        assert_ne!(e.active_transition(true)["status"], "prepared");
+        e.current.as_mut().unwrap().meta["duration"] = json!(16.);
+        let priority = e.prioritize_live_pair(&rows[0], &rows[1]);
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        drop(priority);
+        e.orders.front_mut().unwrap().meta["duration"] = json!(0.);
+        let unknown = e.active_transition(true);
+        assert_eq!(
+            unknown["status"], "prepared",
+            "the verified local duration should suffice"
+        );
+        assert_eq!(unknown["preview"]["title_in"], "b");
+        assert_eq!(e.forecast_exit().unwrap().1, "prepared");
+        e.orders.front_mut().unwrap().meta["duration"] = json!(16.);
+        let other = e.entry(
+            Origin::Manual,
+            json!({"url":"https://example.test/other","title":"other","duration":180.}),
+            String::new(),
+        );
+        e.orders.push_front(other);
+        let fresh = e.active_transition(true);
+        assert_ne!(fresh["key"], graph["key"]);
+        assert_eq!(fresh["title_in"], "other");
+        assert_eq!(fresh["status"], "pending");
+        assert!(fresh.get("preview").is_none());
+        e.orders.pop_front();
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        let started = std::time::Instant::now();
+        for _ in 0..1000 {
+            std::hint::black_box(e.forecast_exit());
+        }
+        println!("1000 cached marker reads: {:?}", started.elapsed());
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        for pos in [0.05, 0.] {
+            e.command(&json!({"cmd":"seek","t":pos}));
+            e.prepare_pairs(std::slice::from_ref(&next));
+            assert_eq!(e.endings.1.jobs[0].task.id(), job);
+            assert!(e.forecast_exit().is_some());
+            assert!(e.snapshot()["now"]["transition"]["exit"].is_array());
+        }
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        // A seek close to the cached join leaves only a fraction of the
+        // original song but all the samples needed to perform this mix.
+        let join = forecast.0.0;
+        e.command(&json!({"cmd":"seek","t":join-0.8}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        let after = e.active_transition(true);
+        assert_eq!(after["key"], graph["key"]);
+        assert_eq!(after["preview"]["bass"], graph["preview"]["bass"]);
+        assert_eq!(after["preview"]["envelope"], graph["preview"]["envelope"]);
+        assert_eq!(after["preview"]["seconds"], graph["preview"]["seconds"]);
+        // Jumping into the planned overlap is different: do not advertise
+        // the old plan as if its first mixed frame were still ahead.
+        e.command(&json!({"cmd":"seek","t":join+0.1}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_ne!(e.active_transition(true)["status"], "prepared");
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        e.command(&json!({"cmd":"seek","t":0.}));
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        e.command(&json!({"cmd":"pause"}));
+        assert!(e.paused);
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        assert_eq!(e.forecast_exit(), Some(forecast));
+        e.paused = false;
+        e.orders.pop_back();
+    }
     let read_side = |r: &Value| cache.file(&url_key(string(r, "url"))).unwrap();
     let (a, t) = read(read_side(&rows[0]), 0., true).await.unwrap();
     let (b, u) = read(read_side(&rows[1]), 0., false).await.unwrap();
     assert_eq!(ready.for_click(&a, &b, t, u).unwrap().info, ready.plan.info);
+    let left = read_side(&rows[0]);
+    let right = read_side(&rows[1]);
+    let stamp = PairInputs::new([&left.path, &right.path], [0., 0.]);
+    let mut shifted = vec![0; 13 * 4];
+    shifted.extend_from_slice(&b[..b.len() - shifted.len()]);
+    assert!(ready.for_click(&a, &shifted, t, u).is_none());
+    assert!(
+        ready
+            .reuse_after_seek(&a, &shifted, t, u, Some(&stamp))
+            .is_some()
+    );
+    let wrong_files = PairInputs::new([&right.path, &left.path], [0., 0.]);
+    let wrong_gain = PairInputs::new([&left.path, &right.path], [0., 1.]);
+    for actual in [Some(&wrong_files), Some(&wrong_gain), None] {
+        assert!(ready.reuse_after_seek(&a, &shifted, t, u, actual).is_none());
+    }
+    // A live pair with no decoder stamp cannot inherit a speculative job's
+    // real file identities or gain, even if its exact PCM happened to match.
+    let unverified = Arc::new(PreparedPair::new(ready.plan.clone(), &a, &b).unwrap());
+    {
+        let mut e = app.inner.lock();
+        e.remember_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            unverified.clone(),
+        );
+        assert!(Arc::ptr_eq(
+            &e.prepared_mix(
+                &rows[0],
+                &rows[1],
+                CueHints {
+                    deep_entry: true,
+                    ..Default::default()
+                }
+            )
+            .unwrap(),
+            &unverified
+        ));
+        assert!(
+            unverified
+                .reuse_after_seek(&a, &shifted, t, u, Some(&stamp))
+                .is_none()
+        );
+        assert!(Arc::ptr_eq(
+            &e.endings.1.jobs[0].result.get().unwrap().prepared,
+            &ready
+        ));
+    }
+    let verified = Arc::new(
+        PreparedPair::new(ready.plan.clone(), &a, &b)
+            .unwrap()
+            .with_inputs(Some(stamp)),
+    );
+    {
+        let mut e = app.inner.lock();
+        e.remember_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            verified.clone(),
+        );
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+    }
+    assert!(Arc::ptr_eq(&warm().unwrap(), &verified));
+
     assert!(
         app.inner
             .lock()
-            .prepared_mix(&rows[1], &rows[0], CueHints::default())
+            .prepared_mix(
+                &rows[1],
+                &rows[0],
+                CueHints {
+                    deep_entry: true,
+                    ..Default::default()
+                }
+            )
             .is_none()
     );
     // Normalization can finish long after the two files are present.
@@ -136,11 +395,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.prepare_pairs(&next[..1]);
     }
     assert!(warm().is_none());
-    sleep(Duration::from_millis(1300)).await;
-    for r in &rows {
-        let key = url_key(string(r, "url"));
-        cache.fetch(key, read_side(r).track, 16., true);
-    }
+    // No manual fetch: the pair itself requests missing gains for the
+    // already downloaded files (the server is offline).
     tokio::time::timeout(Duration::from_secs(25), async {
         while warm().is_none() {
             sleep(Duration::from_millis(50)).await;
@@ -148,6 +404,212 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     })
     .await
     .unwrap();
+    {
+        let mut e = app.inner.lock();
+        let next = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(next);
+        // A live streaming gain can still be active while the background
+        // cache has already computed a full normalized plan. Both views
+        // must advertise the same provisional timing.
+        let old = e.current.as_mut().unwrap();
+        old.gain = Some(0.);
+        old.live_gain = Some(crate::audio::LiveGain::default());
+        let before = e.active_transition(true);
+        assert_eq!(before["status"], "prepared");
+        let (range, state) = e.forecast_exit().unwrap();
+        assert_eq!(state, "prepared");
+        assert_eq!(Some(range.0), before["join"].as_f64());
+        // Explicit seek before the join opens the same cached fixed-gain
+        // recording instead of unnecessarily inheriting the original live meter.
+        e.command(&json!({"cmd":"seek","t":range.0-1.}));
+        let old = e.current.as_ref().unwrap();
+        assert!(old.live_gain.is_none());
+        assert_eq!(old.gain, cache.gain(&old.audio_key()));
+        let after = e.active_transition(true);
+        assert_eq!(after["plan_revision"], before["plan_revision"]);
+        assert_eq!(after["preview"]["envelope"], before["preview"]["envelope"]);
+        assert_eq!(e.forecast_exit().unwrap().0, range);
+        e.orders.pop_back();
+    }
+    let replay_pair = warm().unwrap();
+    // Model a completed worker that found no usable transition. Keep it
+    // terminal for the same file identities, not forever across eviction.
+    let failed = {
+        let mut e = app.inner.lock();
+        let j = &mut e.endings.1.jobs[0];
+        assert!(j.attempted.get().is_some());
+        j.task.abort();
+        j.task = tokio::spawn(async {});
+        j.result = Arc::new(OnceLock::new());
+        j.task.id()
+    };
+    sleep(Duration::from_millis(20)).await;
+    {
+        let mut e = app.inner.lock();
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        assert_eq!(e.endings.1.jobs[0].task.id(), failed);
+        let successor = e.entry(Origin::Manual, rows[1].clone(), String::new());
+        e.orders.push_back(successor);
+        assert_eq!(e.active_transition(true)["status"], "awaiting_live");
+        e.orders.pop_back();
+    }
+    {
+        let mut e = app.inner.lock();
+        // A successful live mix pins one stamped pair, not its decoders.
+        e.remember_previous_pair(
+            &rows[0],
+            &rows[1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+            replay_pair.clone(),
+        );
+        e.finish(true);
+        e.take_next();
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[1], "url"));
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        e.position = 5.;
+        e.entry_mix = Some((0., 8., 5.));
+        e.current.as_mut().unwrap().heard = 1.;
+        e.command(&json!({"cmd":"back"}));
+        let next = e.lookahead();
+        assert_eq!(next[0].resume_at, 0.);
+        assert_eq!(next[0].heard, 0.);
+        e.prepare_pairs(&next[..1]);
+        assert!(
+            e.endings.1.jobs.is_empty(),
+            "the previous verified pair was recalculated"
+        );
+        let graph = e.active_transition(true);
+        assert_eq!(graph["status"], "prepared");
+        assert_eq!(
+            graph["plan_revision"],
+            format!("pair:{}", replay_pair.revision)
+        );
+        assert_eq!(
+            graph["preview"]["envelope"],
+            replay_pair.plan.info["envelope"]
+        );
+        assert_eq!(
+            e.forecast_exit().unwrap().0.0,
+            replay_pair.plan.info["join"].as_f64().unwrap()
+        );
+    }
     cache.invalidate(&url_key(string(&rows[1], "url")));
     assert!(warm().is_none());
+    {
+        let mut e = app.inner.lock();
+        let next = e.lookahead();
+        e.prepare_pairs(&next[..1]);
+        assert_ne!(e.endings.1.jobs[0].task.id(), failed);
+    }
+}
+
+#[tokio::test]
+#[ignore = "Uses FFmpeg and loopback to verify five precomputed queue edges"]
+async fn five_cached_edges_survive_next_previous_and_pause() {
+    use axum::{Router, routing::get};
+    let files = Router::new().route(
+        "/{name}",
+        get(
+            |axum::extract::Path(name): axum::extract::Path<String>| async move {
+                tone(330. + 70. * name.trim_end_matches(".wav").parse::<f32>().unwrap())
+            },
+        ),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, files).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let cache = app.inner.lock().cache.clone();
+    let rows = (0..6).map(|id| json!({"url":format!("http://{host}/{id}.wav"),"title":format!("song-{id}"),"duration":16})).collect::<Vec<_>>();
+    for r in &rows {
+        let url = string(r, "url");
+        let key = url_key(url);
+        let track = music::direct::probe(url, "").await.unwrap();
+        cache.fetch(key.clone(), Arc::new(track), 16., false);
+    }
+    tokio::time::timeout(Duration::from_secs(12), async {
+        for r in &rows {
+            cache.wait_for_file(&url_key(string(r, "url"))).await;
+        }
+    })
+    .await
+    .unwrap();
+    serving.abort();
+    {
+        let mut e = app.inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(&pid, rows.clone());
+        e.take_next();
+        e.paused = false;
+        e.s["crossfade_seconds"] = json!(5);
+        e.s["normalize"] = json!(false);
+        e.s["prefetch_count"] = json!(5);
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert_eq!(e.endings.1.jobs.len(), 5);
+    }
+    let warm = |e: &Engine, i: usize| {
+        e.prepared_mix(
+            &rows[i],
+            &rows[i + 1],
+            CueHints {
+                deep_entry: true,
+                ..Default::default()
+            },
+        )
+    };
+    let started = std::time::Instant::now();
+    let prepared = tokio::time::timeout(Duration::from_secs(40), async {
+        loop {
+            let ready = {
+                let e = app.inner.lock();
+                (0..5).map(|i| warm(&e, i)).collect::<Option<Vec<_>>>()
+            };
+            if let Some(ready) = ready {
+                break ready;
+            }
+            sleep(Duration::from_millis(25)).await;
+        }
+    })
+    .await
+    .unwrap();
+    println!("Five cached pairs ready offline in {:?}", started.elapsed());
+    {
+        let mut e = app.inner.lock();
+        e.finish(true);
+        e.take_next();
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[1], "url"));
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert!(Arc::ptr_eq(&warm(&e, 1).unwrap(), &prepared[1]));
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        e.position = 0.;
+        e.command(&json!({"cmd":"back"}));
+        let next = e.lookahead();
+        e.prepare_pairs(&next);
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[0], "url"));
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        assert_eq!(e.active_transition(true)["status"], "prepared");
+        // Production pause keeps completed jobs and drops pending ones.
+        e.paused = true;
+        e.endings.pause();
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        e.paused = false;
+        e.prepare_pairs(&next);
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+        assert!(Arc::ptr_eq(&warm(&e, 4).unwrap(), &prepared[4]));
+    }
+    cache.invalidate(&url_key(string(&rows[2], "url")));
+    {
+        let e = app.inner.lock();
+        assert!(warm(&e, 1).is_none());
+        assert!(warm(&e, 2).is_none());
+        assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
+    }
 }

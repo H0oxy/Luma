@@ -7,7 +7,7 @@ pub(super) enum Mode {
     Queue,
     History,
     Playlist,
-    Previous,
+    Previous(usize),
     Restart,
 }
 
@@ -23,6 +23,13 @@ impl Engine {
             .as_ref()
             .map(|s| s.token)
             .or_else(|| self.immediate().map(|e| e.id))
+    }
+
+    pub fn navigation_target(&self) -> Option<u64> {
+        self.selection
+            .as_ref()
+            .map(|s| s.item.id)
+            .or_else(|| self.current.as_ref().map(|e| e.id))
     }
 
     pub(super) fn arm(&mut self, mode: Mode, item: Entry) {
@@ -44,9 +51,68 @@ impl Engine {
         self.wake();
     }
 
+    // History owns no redemption. Reuse the resolved audio but never the
+    // payment, playback clock or entry ID of an earlier play.
+    fn replay(&mut self, item: Entry) -> Entry {
+        let playlist = match item.origin {
+            Origin::Playlist(pid) => Some(pid),
+            Origin::Replay(pid) => pid,
+            _ => None,
+        };
+        let mut replay = self.entry(Origin::Replay(playlist), item.meta, item.user);
+        replay.ready = item.ready;
+        replay.alternative = item.alternative;
+        replay.search = item.search;
+        replay
+    }
+
+    pub(super) fn queue_replay(&mut self, item: Entry) {
+        let replay = self.replay(item);
+        self.orders.insert(self.personal_start(), replay);
+    }
+
+    pub(super) fn select_previous(&mut self, depth: usize) {
+        let Some(index) = self.previous.len().checked_sub(depth) else {
+            return;
+        };
+        let item = self.replay(self.previous[index].clone());
+        if self.playback.live() || self.selection.is_some() {
+            self.arm(Mode::Previous(depth), item);
+        } else {
+            self.commit_previous(depth, item, false);
+        }
+    }
+
+    fn commit_previous(&mut self, depth: usize, item: Entry, ended: bool) {
+        let mut crossed = self.previous.split_off(self.previous.len() - depth);
+        crossed.pop_front(); // The selected song becomes current.
+        if ended {
+            self.finish_current(true);
+            if let Some(last) = self.previous.pop_back() {
+                self.queue_replay(last);
+            }
+        } else {
+            self.requeue(0., true);
+        }
+        for song in crossed.into_iter().rev() {
+            self.queue_replay(song);
+        }
+        self.paused = false;
+        self.select_entry(item, 0.);
+    }
+
     // A click moves a private cursor. The playlist position, queue ownership
     // and redemption decisions change only when the chosen audio can start.
     pub(super) fn skip_live(&mut self) -> bool {
+        if let Some(Mode::Previous(depth)) = self.selection.as_ref().map(|s| s.mode) {
+            if depth == 1 {
+                self.selection = None;
+                self.wake();
+            } else {
+                self.select_previous(depth - 1);
+            }
+            return true;
+        }
         let cursor = self
             .selection
             .as_ref()
@@ -123,6 +189,9 @@ impl Engine {
     }
 
     pub(super) fn valid_choice(&self, choice: &Selection) -> bool {
+        if let Mode::Previous(depth) = choice.mode {
+            return depth > 0 && depth <= self.previous.len();
+        }
         match &choice.item.origin {
             // A history selection is prepared directly, without enqueuing a copy.
             Origin::Manual if choice.mode == Mode::History => true,
@@ -130,7 +199,11 @@ impl Engine {
                 self.lib.find(pid, choice.item.url()).is_some()
                     && (choice.mode != Mode::Next || *pid == self.lib.active)
             }
-            Origin::Order(_) | Origin::Donation(_) | Origin::Manual | Origin::Test
+            Origin::Order(_)
+            | Origin::Donation(_)
+            | Origin::Manual
+            | Origin::Test
+            | Origin::Replay(_)
                 if choice.mode != Mode::Restart =>
             {
                 self.orders.iter().any(|e| e.id == choice.item.id)
@@ -163,12 +236,25 @@ impl Engine {
         let mut item = choice.item;
         match choice.mode {
             Mode::Next => {
+                // Rapid Next may cross several replay entries. Commit them
+                // only now. Never consume a waiting viewer or manual request.
+                let crossed = self
+                    .orders
+                    .iter()
+                    .take_while(|entry| {
+                        entry.id != item.id && matches!(entry.origin, Origin::Replay(_))
+                    })
+                    .count();
                 if matches!(item.origin, Origin::Playlist(_)) {
                     self.clear_resume(&item);
                 } else {
                     item = self.remove_queued(item.id).unwrap();
                 }
                 self.finish_current(ended);
+                for _ in 0..crossed {
+                    let replay = self.orders.pop_front().unwrap();
+                    self.remember_previous(replay);
+                }
                 let at = item.resume_at;
                 self.select_entry(item, at);
             }
@@ -190,15 +276,7 @@ impl Engine {
                 }
                 self.play_playlist_entry(item);
             }
-            Mode::Previous => {
-                self.previous.pop_back();
-                if ended {
-                    self.finish_current(true);
-                } else {
-                    self.requeue(0.);
-                }
-                self.select_entry(item, 0.);
-            }
+            Mode::Previous(depth) => self.commit_previous(depth, item, ended),
             Mode::Restart => self.interrupt(0.),
         }
     }

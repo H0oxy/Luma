@@ -36,6 +36,126 @@ fn blocks(kind: Pattern, count: usize, level: i16) -> Vec<u8> {
 }
 
 #[test]
+fn an_earlier_prominent_lead_guards_the_discarded_prefix() {
+    let head = [
+        blocks(Pattern::Wide, 200, 2000),
+        blocks(Pattern::Variable, 130, 5000),
+    ]
+    .concat();
+    let edge = Edge::new(&head, true, 0).unwrap();
+    assert!((150..=200).contains(&protected_prefix(&edge).0));
+    let wide = blocks(Pattern::Wide, 400, 2500);
+    assert_eq!(
+        protected_prefix(&Edge::new(&wide, true, 0).unwrap()).0,
+        usize::MAX
+    );
+    let steady = blocks(Pattern::Steady, 400, 2500);
+    assert_eq!(
+        protected_prefix(&Edge::new(&steady, true, 0).unwrap()).0,
+        usize::MAX
+    );
+}
+
+#[test]
+fn two_full_seconds_need_their_own_prominence_and_energy() {
+    let levels = vec![1000.; 600];
+    let mut profile = Foreground(
+        (0..600)
+            .map(|_| Band {
+                mid: 800.,
+                side: 0.,
+            })
+            .collect(),
+    );
+    // Each second must carry the line, even with no bass.
+    assert!(profile.sustained(&levels, 0, 200, 200));
+    assert!(!profile.sustained(&levels, 1, 200, 200));
+    for part in &mut profile.0[100..200] {
+        part.mid = 500.;
+    }
+    assert!(!profile.sustained(&levels, 0, 200, 200));
+    // A wide backing fails independently of its mid-channel level.
+    for part in &mut profile.0[100..200] {
+        part.mid = 800.;
+        part.side = 600.;
+    }
+    assert!(!profile.sustained(&levels, 0, 200, 200));
+    for part in &mut profile.0[100..154] {
+        part.side = 0.;
+    }
+    assert!(!profile.sustained(&levels, 0, 200, 200));
+    for part in &mut profile.0[154..165] {
+        part.side = 0.;
+    }
+    assert!(profile.sustained(&levels, 0, 200, 200));
+    profile.0[164].side = 600.;
+    assert!(!profile.sustained(&levels, 0, 200, 200));
+}
+
+#[test]
+fn the_last_two_seconds_can_fall_between_analysis_windows() {
+    let levels = vec![1000.; 600];
+    let profile = Foreground(
+        (0..600)
+            .map(|i| Band {
+                mid: 800.,
+                side: if i < 49 { 800. } else { 0. },
+            })
+            .collect(),
+    );
+    assert!(!profile.sustained(&levels, 0, 200, 300));
+    assert!(profile.sustained(&levels, 0, 249, 300));
+}
+
+#[test]
+fn a_new_cue_only_protects_the_additional_cut_on_the_recording_clock() {
+    let head = [
+        vec![0; 24 * HOP * FRAME],
+        blocks(Pattern::Variable, 600, 5000),
+        blocks(Pattern::Variable, 400, 6000),
+        blocks(Pattern::Variable, 400, 20000),
+    ]
+    .concat();
+    let index = super::super::CueIndex::new(&head).unwrap();
+    let mut base = Plan::plain(4 * RATE).unwrap();
+    let mut late = base.clone();
+    late.leading = 524 * HOP;
+    late.info["cue_at"] = 6.24.into();
+    assert!(index.keeps_foreground(base.leading, &late));
+    // The follow-up moves only 50 ms beyond the first candidate, but
+    // together they remove two full seconds of the same foreground.
+    let mut near = late.clone();
+    near.leading -= 5 * HOP;
+    let start = late.leading - 200 * HOP;
+    index.mark_cut(start, &mut near);
+    assert_eq!(near.info["cue_quiet_entry"], true);
+    assert!(index.keeps_foreground(start, &near));
+    index.mark_cut(start, &mut late);
+    assert_eq!(late.info["cue_quiet_entry"], true);
+    assert!(!index.keeps_foreground(start, &late));
+    assert!(!index.keeps_foreground(base.leading, &late));
+    // Each individual 1.5 s choice fits. Both choices together lose a phrase.
+    let mut first = late.clone();
+    first.leading = 374 * HOP;
+    let original = 224 * HOP;
+    assert!(index.keeps_foreground(original, &first));
+    assert!(index.keeps_foreground(first.leading, &late));
+    assert!(!index.keeps_foreground(original, &late));
+    base.leading = 324 * HOP;
+    assert!(!index.keeps_foreground(base.leading, &late));
+    base.leading += 1;
+    assert!(index.keeps_foreground(base.leading, &late));
+    base.leading = 0;
+    // Moving the reference by one second admits a loud fourth second.
+    late.info["cue_at"] = 7.24.into();
+    assert!(index.keeps_foreground(base.leading, &late));
+    late.info["cue_at"] = 10.24.into();
+    assert!(index.keeps_foreground(base.leading, &late));
+    late.info["cue_at"] = 30.0.into();
+    assert!(!index.keeps_foreground(base.leading, &late));
+}
+
+#[test]
 fn intermittent_noise_hits_and_unbroken_tones_are_not_a_voice() {
     let find = |bytes: &[u8]| entrance(&Edge::new(bytes, true, 5 * RATE).unwrap(), 500);
     let wide = blocks(Pattern::Wide, 240, 2400);

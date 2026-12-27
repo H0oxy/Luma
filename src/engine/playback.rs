@@ -6,7 +6,7 @@ mod crossfade;
 pub(super) use auto::AutoMix;
 pub(crate) use auto::AutoSource;
 mod endings;
-pub(super) use crossfade::PendingMix;
+pub(super) use crossfade::{FrozenMix, PendingMix};
 pub(super) use endings::Endings;
 
 pub(super) struct Start {
@@ -81,7 +81,7 @@ async fn prepare(
     let original_key = item.audio_key();
     let cached = cache.file(&original_key);
     let track = if let Some(c) = &cached {
-        let _ = item.ready.set(Ok(c.track.clone()));
+        item.remember_stream(&c.track, &settings);
         c.track.clone()
     } else {
         let mode = if requested > 0. || item.heard > 0. {
@@ -96,7 +96,7 @@ async fn prepare(
             result = music::URGENT.scope(item.trace(), item.resolve(&settings, mode, login)) =>
                 result.map_err(Failure::Stream)?,
             copy = cache.wait_for_file(&original_key) => {
-                let _ = item.ready.set(Ok(copy.track.clone()));
+                item.remember_stream(&copy.track, &settings);
                 copy.track
             }
         }
@@ -113,11 +113,15 @@ async fn prepare(
             .unwrap_or(item.duration());
         if let Some(copy) = &cached
             && known > 0.
-            && crate::media::check_duration(copy.seconds, known).is_err()
+            && let Err(error) = crate::media::check_duration(copy.seconds, known)
         {
             // A download can finish after a later metadata probe exposed
             // the true duration. Never seek into a known partial recording.
             cache.invalidate(&key);
+            if track.proxy != string(&settings, "music_proxy") {
+                // Retry with fresh URLs rather than opening the old route remotely.
+                return Err(Failure::Stream(error));
+            }
             cached = None;
         }
         let local = cached.is_some();
@@ -224,7 +228,7 @@ pub(super) async fn prepare_head(
         if number > 0 && !verified_file(&item, &proxy) {
             item.ready = Ready::default();
         }
-        let result = if let Some(pending) = pending_mix
+        let mut result = if let Some(pending) = pending_mix
             && let Ok(start) = pending.await
         {
             Ok(start)
@@ -237,6 +241,49 @@ pub(super) async fn prepare_head(
             )
             .await
         };
+        // The current track keeps playing while the ready decoder supplies
+        // a small prefix. Never delay a priority/manual change for analysis.
+        let (smart, trim, mark, fade) = {
+            let e = inner.lock();
+            let smart = e.s["crossfade_seconds"].as_u64().unwrap_or_default() > 0;
+            let fade = match &e.selection {
+                Some(choice) => choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false,
+                None => smart || e.switch_fade_ms() > 0,
+            };
+            (
+                smart,
+                e.s["crossfade_gapless"] != false,
+                e.mix_intro(&item),
+                fade,
+            )
+        };
+        let mut trim_bytes = 0;
+        if let Ok(start) = &mut result
+            && fade
+        {
+            let may_trim = trim
+                && start.seek == 0.
+                && item.heard == 0.
+                && start.key == item.key()
+                && !crossfade::protect_request_intro(&item, start.expected);
+            if smart || may_trim {
+                let _ = tokio::time::timeout(
+                    Duration::from_millis(100),
+                    start.pcm.head(
+                        if may_trim { mark.max(2.) } else { 1. },
+                        if may_trim { mark } else { 0. },
+                    ),
+                )
+                .await;
+            }
+            if may_trim {
+                let hints = crate::audio::crossfade::CueHints {
+                    intro: mark,
+                    ..Default::default()
+                };
+                trim_bytes = hints.fallback_bytes(start.pcm.buffered_head(), smart);
+            }
+        }
         let mut e = inner.lock();
         if proxy != string(&e.s, "music_proxy") {
             return None;
@@ -254,22 +301,72 @@ pub(super) async fn prepare_head(
             Ok(start)
         });
         let reason = match result {
-            Ok(start) => {
+            Ok(mut start) => {
+                let smart_now = e.s["crossfade_seconds"].as_u64().unwrap_or_default() > 0;
+                let may_commit_trim = e.s["crossfade_gapless"] != false
+                    && smart_now == smart
+                    && match &e.selection {
+                        Some(choice) => {
+                            choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false
+                        }
+                        None => smart_now || e.switch_fade_ms() > 0,
+                    };
+                if trim_bytes > 0 && may_commit_trim {
+                    if let Some(tap) = &mut start.capture {
+                        tap.feed(&start.pcm.buffered_head()[..trim_bytes]);
+                    }
+                    start.seek += start.pcm.discard_intro(trim_bytes);
+                }
                 if let Some(choice) = e.selection.take() {
                     if !e.valid_choice(&choice) {
                         e.wake();
                         return None;
                     }
+                    let manual = choice.mode != Mode::Restart && e.s["switch_fade_manual"] != false;
+                    let ms = e.manual_fade_ms();
+                    let remaining = (start.expected - start.seek).max(0.);
+                    let fade = if manual {
+                        e.playback.switch_fade(
+                            ms,
+                            remaining,
+                            start.live_gain.as_ref(),
+                            crate::audio::crossfade::Switch::Manual {
+                                allow_stream: e.request_overlap_safe(),
+                            },
+                            smart_now.then(|| start.pcm.buffered_head()),
+                        )
+                    } else {
+                        None
+                    };
+                    let attack = manual && fade.is_none();
                     e.activate(choice, false);
+                    e.playback.start_priority(fade);
+                    if attack {
+                        e.playback.soften_start(ms, remaining);
+                    }
                 } else {
-                    let fade = e.playback.priority_fade(
-                        e.switch_fade_ms(),
-                        start.expected - start.seek,
-                        start.live_gain.as_ref(),
-                    );
+                    let duration = start.expected - start.seek;
+                    let fade = if smart_now {
+                        // Smart immediate transitions have their own bounded blend,
+                        // independent of the simple automatic fallback slider.
+                        e.playback.switch_fade(
+                            5000,
+                            duration,
+                            start.live_gain.as_ref(),
+                            crate::audio::crossfade::Switch::Priority,
+                            Some(start.pcm.buffered_head()),
+                        )
+                    } else {
+                        e.playback.priority_fade(
+                            e.switch_fade_ms(),
+                            duration,
+                            start.live_gain.as_ref(),
+                        )
+                    };
                     e.play_now(id);
                     e.playback.start_priority(fade);
                 }
+                e.mark_entry_mix(start.seek, trim_bytes > 0 && may_commit_trim);
                 e.current.as_mut().unwrap().ready = item.ready;
                 e.prepared = Some(start);
                 return None;
@@ -384,7 +481,7 @@ async fn attempt(
                 "YouTube is unavailable. Found this track on SoundCloud",
             ));
         }
-        let same_route = track.proxy == e.proxy;
+        let same_route = track.proxy == string(&e.s, "music_proxy");
         let current = e.current.as_mut().unwrap();
         if alternate {
             current.alternative = Some(string(&track.meta, "url").to_owned());
@@ -410,6 +507,9 @@ async fn attempt(
             e.playback.normalize_live(gain);
         }
         e.position = seek;
+        if natural && requested == 0. && seek > 0. {
+            e.mark_entry_mix(seek, true);
+        }
         e.session += 1;
         e.sync_volume();
         if item.is_request() && !string(&e.s, "device_stream").is_empty() {
@@ -425,6 +525,9 @@ async fn attempt(
         probed: Default::default(),
     };
     let confirmed = Notify::new();
+    // A remote decoder can resume from cache mid-track. Only a decoder
+    // opened locally from the start has a verified full PCM identity.
+    let outgoing_file = pcm.cache_file().cloned();
     let play = async {
         inner.lock().reserve_mix();
         let mut out = pcm
@@ -503,7 +606,17 @@ async fn attempt(
             mix.then(|| e.s.clone())
         };
         if let Some(mix) = mix_settings {
-            if crossfade::drain(inner, generation, &mix, out, &playback, length - seek).await? {
+            if crossfade::drain(
+                inner,
+                generation,
+                &mix,
+                out,
+                &playback,
+                length - seek,
+                (outgoing_file.as_ref(), gain),
+            )
+            .await?
+            {
                 if expected <= 0.
                     && let Some(copy) = cache.file(&key)
                     && crate::media::check_duration(copy.seconds, length).is_err()
@@ -523,7 +636,7 @@ async fn attempt(
     // YouTube open may already have started the same job in prepare().
     let first = async {
         playback.first_output().await;
-        {
+        let same_route = {
             let mut e = inner.lock();
             if e.generation != generation {
                 return;
@@ -536,8 +649,16 @@ async fn attempt(
                 ));
             }
             e.wake();
-        }
+            track.proxy == string(&e.s, "music_proxy")
+        };
         timing(item.trace(), "first_output");
+        if !same_route {
+            // An evicted local copy must never restart a download via its former route.
+            if local && settings["normalize"] == true {
+                cache.ensure_cached_gain(&key).await;
+            }
+            return;
+        }
         cache.fetch(
             key.clone(),
             track.clone(),

@@ -1,7 +1,8 @@
 // The viewer and dock preview mount one design each. Gallery samples are created on first use.
 // All template strings are static. Titles and requester names enter via textContent.
 const WidgetThemes = (() => {
-  const names = ["panorama", "poster", "orbit", "ticket", "cassette", "xp"];
+  const names = ["panorama", "orbit", "ticket", "cassette", "xp"];
+  const styleIds = [1, 3, 4, 5, 6];
   // The title bar stays mounted when the XP notification replaces the track.
   const xpHead = `<div class="xpHead" aria-hidden="true">
     <svg viewBox="0 0 20 20" class="xpDisc" shape-rendering="crispEdges">
@@ -39,16 +40,6 @@ const WidgetThemes = (() => {
   </div>`;
   const expanded = [
     '<div class="w panorama">'+panorama+'<div class="notice"></div></div>',
-    `<div class="w poster">
-    <img class="stack far" data-upcoming="1" hidden alt=""><img class="stack near" data-upcoming="0" hidden alt="">
-    <div class="vcover">
-      <img class="artwork" data-cover alt="">
-      <div class="shade"></div>
-      <div class="sticker" data-counter>0:00</div>
-      <div class="caption"><div class="title"></div><div class="artist"></div><div class="eq" data-bars="41"></div></div>
-    </div>
-    <div class="notice"></div>
-   </div>`,
     `<div class="w orbit">
     <div class="sphere">
      <div class="aura"></div><div class="radial" data-bars="54"></div>
@@ -90,8 +81,6 @@ const WidgetThemes = (() => {
   const bolts='<i class="screw"></i>'.repeat(4)
   const faces = [
    movie+panorama,
-   '<div class="photoPile"><img data-upcoming="1" hidden alt=""><img data-upcoming="0" hidden alt=""></div>'+
-   '<div class="photoFace">'+movie+'<div class="photoBottom">'+cover+titles+time+'<div class="eq" data-bars="47"></div></div></div>',
    '<div class="halo"><div class="aura"></div><div class="radial" data-bars="54"></div>'+
    '<div class="planetMovie">'+cover+movie+'</div>'+ring+'<div class="planet"></div>'+time+'</div>'+titles,
    '<div class="passScreen">'+movie+'</div>'+ticket,
@@ -106,7 +95,6 @@ const WidgetThemes = (() => {
   function meter(el) {
     if (el.dataset.bars === "ribbon") return {ribbon:el.querySelectorAll("path")};
     const n = Number(el.dataset.bars), radial = n === 54;
-    const poster = n > 6 && !radial;
     const bars = Array.from({length:n}, (_, i) => {
       const bar = document.createElement("i");
       if (radial) {
@@ -118,18 +106,7 @@ const WidgetThemes = (() => {
       el.append(bar);
       return bar;
     });
-    // Give each peak a different frequency and soft shoulders. The lobes
-    // stay in place, while their heights and highlights come from live audio.
-    const lobes = poster && bars.map((_,i) => {
-      const x = i/(n-1);
-      const envelope = .36 + .64*Math.sin(Math.PI*x);
-      const u = x*10;
-      return {
-        band:[5,1,3,0,2,4,3,1,5,0,4][Math.round(u)],
-        weight:envelope*(.27+.73*Math.cos(Math.PI*u)**2)
-      };
-    });
-    return {bars, radial, lobes};
+    return {bars, radial};
   }
 
   // Interpolate the six values already smoothed by the audio analyzer.
@@ -149,15 +126,7 @@ const WidgetThemes = (() => {
       group.ribbon[2].setAttribute("d",trace);
       return;
     }
-    const {bars, radial, lobes} = group;
-    if (lobes) {
-      bars.forEach((bar,i) => {
-        const {band,weight} = lobes[i];
-        const value = levels[band]*weight;
-        bar.style.height = (8+91*value).toFixed(1)+"%";
-      });
-      return;
-    }
+    const {bars, radial} = group;
     bars.forEach((bar, i) => {
       const x = radial ? Math.abs(2*i/bars.length - 1) : i/(bars.length-1);
       const p = x * (levels.length-1), a = Math.floor(p);
@@ -188,17 +157,16 @@ const WidgetThemes = (() => {
 
     function resize() {
       if (!root || frame.hidden || !host.clientWidth) return;
-      const poster = k === 1;
       const margin = video ? 20 : 10;
-      const scale = Math.min(1, (host.clientWidth-margin)/(root.offsetWidth+(poster?40:0)),
-        (host.clientHeight-margin)/(root.offsetHeight+(poster?39:k===2?28:0)));
+      const scale = Math.min(1, (host.clientWidth-margin)/root.offsetWidth,
+        (host.clientHeight-margin)/(root.offsetHeight+(k===1?28:0)));
       frame.style.transform = "scale("+Math.max(.05,scale)+")";
-      frame.style.setProperty("--side", (10+(poster ? 20*scale : 0))+"px");
-      frame.style.marginTop = poster ? "calc("+Math.round(14*scale)+"px * var(--raise,1))" : "";
     }
-    new ResizeObserver(resize).observe(host);
+    let design = null;
+    const fit = () => design ? design.resize() : resize();
+    new ResizeObserver(fit).observe(host);
     link.onload = () => {
-      resize();
+      fit();
       frame.style.visibility = "";
     };
 
@@ -214,10 +182,9 @@ const WidgetThemes = (() => {
         document.getElementById("clipbox").append(video);
       }
       k = key;
-      frame.classList.toggle("orbital", k === 2);
+      frame.classList.toggle("orbital", k === 1);
       lights(0,0);
       lastTime = lastDuration = 0;
-      pendingCards = [];
       current = root = orderId = artwork = null;
       full = card = notice = parent = fullMeter = cardMeter = null;
       mode = "hidden";
@@ -227,11 +194,11 @@ const WidgetThemes = (() => {
       frame.replaceChildren();
       host.hidden = k < 0;
       if (k >= 0) {
-        frame.innerHTML = expanded[k] + '<div class="w player" data-theme="'+(k+1)+'">'+faces[k]+'</div>';
+        frame.innerHTML = expanded[k] + '<div class="w player" data-theme="'+styleIds[k]+'">'+faces[k]+'</div>';
         full = frame.firstElementChild;
         card = frame.lastElementChild;
         if (k===0) card.classList.add("panorama");
-        if (k===5) card.classList.add("xp");
+        if (k===4) card.classList.add("xp");
         full.hidden = card.hidden = true;
         notice = full.querySelector(".notice");
         parent = notice.parentNode;
@@ -248,40 +215,6 @@ const WidgetThemes = (() => {
       // Moving the existing muted element may suspend playback in Chromium.
       if (video?.getAttribute("src")) video.play().catch(()=>{});
       return k >= 0;
-    }
-
-    // The two slots describe playback order, independent of fetch completion.
-    // Keep an already decoded card until its replacement can actually be drawn.
-    let pendingCards = [];
-    function posterCards(cards) {
-      if (k !== 1 || !cards) return;
-      for (let i=0;i<2;i++) {
-        const src = cards[i]?.thumbnail || "";
-        const request = !!cards[i]?.request;
-        const old = pendingCards[i];
-        if (old?.src === src && old.request === request) continue;
-        const slot = pendingCards[i] = {src,request};
-        const apply = url => {
-          if (pendingCards[i] !== slot) return;
-          const images = frame.querySelectorAll('[data-upcoming="'+i+'"]');
-          for (const img of images) {
-            if (!i && request && url && !img.hidden && img.getAttribute("src")!==url &&
-                img.complete && img.naturalWidth && img.offsetWidth && fx) WidgetMotion.swap(img);
-            img.hidden = !url;
-            if (url) img.src = url;
-            else img.removeAttribute("src");
-          }
-        };
-        if (!src) { apply(""); continue; }
-        const entry = Artwork.get(src);
-        const ready = () => apply(entry.image?.naturalWidth ? entry.url : "");
-        if (entry.image?.naturalWidth) ready();
-        else entry.done.then(() => {
-          if (pendingCards[i] !== slot) return;
-          if (!entry.image || entry.image.complete) ready();
-          else entry.image.decode().then(ready,()=>apply(""));
-        });
-      }
     }
 
     function art(src, eid) {
@@ -321,12 +254,8 @@ const WidgetThemes = (() => {
       for (const el of root.querySelectorAll("[data-counter]")) {
         el.textContent = Math.floor(seconds/60)+":"+String(Math.floor(seconds%60)).padStart(2,"0");
       }
-      if (k===4) {
+      if (k===3) {
         full.querySelectorAll(".reel").forEach((el,i) => el.style.setProperty("--radius",Math.sqrt(.255+.735*(i?f:1-f))));
-      }
-      if (k===1) {
-        const {bars}=root===card ? cardMeter : fullMeter;
-        bars.forEach((bar,i) => bar.classList.toggle("faded",i+1>Math.round(f*bars.length)));
       }
       if (fx && playing && performance.now() >= scrollAt) {
         scrollAt = performance.now() + WidgetMotion.marquee(root) + Math.max(15000,(duration || 0)*100);
@@ -347,7 +276,7 @@ const WidgetThemes = (() => {
 
     function rotate(now) {
       nextFrame = 0;
-      if (!fx || !playing || frame.hidden || mode==="notice" || k!==4) return;
+      if (!fx || !playing || frame.hidden || mode==="notice" || k!==3) return;
       const dt = Math.min(.08,(now-previous)/1000);
       previous = now;
       const f = lastDuration>0 ? Math.min(1,lastTime/lastDuration) : 0;
@@ -369,16 +298,14 @@ const WidgetThemes = (() => {
       while (notice.childElementCount > 1) notice.firstElementChild.remove();
       const state = data.status === "received" ? "checking" : data.status;
       const translateOnly = languageChanged && same && old?.dataset.state === state;
-      const reuse = same && old && (k!==1 || translateOnly);
+      const reuse = same && old;
       const box = reuse ? old : document.createElement("div");
       box.className = "toastCard";
       if (box !== old) {
         box.innerHTML = '<img alt=""><span><small></small><strong></strong></span><svg viewBox="0 0 24 24"><path/></svg>';
-        if (k===1) box.querySelector("span").append(document.createElement("em"));
         notice.append(box);
       }
-      box.querySelector("small").textContent = k===1 ? data.heading : data.label;
-      if (k===1) box.querySelector("em").textContent = data.credit;
+      box.querySelector("small").textContent = data.label;
       box.querySelector("strong").textContent = data.title;
       if (translateOnly) return;
       const denied = data.status === "rejected", waiting = data.status === "received";
@@ -390,14 +317,14 @@ const WidgetThemes = (() => {
       if (fx && reuse) WidgetMotion.result(box,k,denied);
       else if (fx) WidgetMotion.order(box,k,old);
       else if (!reuse) old?.remove();
-      if (fx && k!==1 && data.status==="accepted") WidgetMotion.arrival(root,k,box);
+      if (fx && data.status==="accepted") WidgetMotion.arrival(root,k,box);
     }
 
     function leaveNotice() {
       if (fx && mode==="notice" && notice?.lastElementChild) WidgetMotion.leave(notice.lastElementChild,k);
     }
 
-    function render(state, n, running, data, animate, cards) {
+    function render(state, n, running, data, animate) {
       if (k < 0) return;
       const changed = fx !== (animate && !calm.matches);
       fx = animate && !calm.matches;
@@ -428,7 +355,7 @@ const WidgetThemes = (() => {
       if (reshape) {
         WidgetMotion.clear(frame);
         frame.hidden = false;
-        const keepFace = k===0 || k===1 || k===5;
+        const keepFace = k===0 || k===4;
         const overlay = keepFace && state==="notice";
         const showFull = state==="expanded" || (state==="notice" && mode==="expanded")
           || (overlay && mode==="hidden");
@@ -450,27 +377,22 @@ const WidgetThemes = (() => {
         resize();
         if (fx && !overlay && !(keepFace && returning)) WidgetMotion.shape(root,k);
       }
-      if (k===5) root.classList.toggle("paused",!playing);
+      if (k===4) root.classList.toggle("paused",!playing);
       if (state==="notice") {
         lights(0,0);
         if (languageChanged && current) updateText(current);
         if (data) order(data, languageChanged);
-        if (n?.eid === current?.eid) posterCards(cards);
         return;
       }
 
       const newTrack = n && current && n.eid !== current.eid;
       if (n && (!current || newTrack || languageChanged || n.title !== current.title || n.artist !== current.artist ||
           n.kind !== current.kind || n.user !== current.user || n.playlist !== current.playlist)) {
-        const top = k===1 && root.querySelector('[data-upcoming="0"]');
-        const swap = top && !top.hidden && top.naturalWidth && n.kind==="order" && n.thumbnail &&
-          Artwork.get(n.thumbnail).image?.naturalWidth;
-        if (fx && newTrack && (!reshape || returning)) WidgetMotion.before(root,k,1,swap);
+        if (fx && newTrack && (!reshape || returning)) WidgetMotion.before(root,k);
         updateText(n);
-        if (fx && newTrack) WidgetMotion.track(root,k,1,swap);
+        if (fx && newTrack) WidgetMotion.track(root,k);
         current = n;
       }
-      posterCards(cards);
       if (fx && playing !== wasPlaying && !newTrack) WidgetMotion.transport(root,k,playing);
       if (reshape || newTrack || playing !== wasPlaying || changed) {
         if (newTrack || !lastDuration) progress(n?.elapsed || 0,n?.duration || 0);
@@ -479,7 +401,34 @@ const WidgetThemes = (() => {
         if (!nextFrame) rotate(performance.now());
       }
     }
-    return {select,render,art,progress,sound,lights,tint,leaveNotice, leaveTime:()=>k===1 ? 290 : 205};
+    // Both families use the same host, positioning observer and muted video.
+    // Switch the shadow stylesheet only when crossing between families.
+    function choose(name, glassActive = true) {
+      if (design && design.name === name) {
+        design.material(glassActive);
+        return true;
+      }
+      const next = Object.hasOwn(WidgetDesigns.variants,name);
+      if (!!design !== next) {
+        frame.style.visibility = "hidden";
+        link.href = next ? "/widget-designs.css" : "/widget-themes.css";
+      }
+      if (design) {
+        design.destroy();
+        design = null;
+        host.hidden = frame.hidden = true;
+      }
+      if (!next) return select(name);
+      select("island");
+      host.hidden = false;
+      design = WidgetDesigns.mountDesign(host,frame,video,name);
+      design.material(glassActive);
+      return true;
+    }
+    const classic = {render,art,progress,sound,lights,tint,leaveNotice,leaveTime:()=>205};
+    const api = {select:choose, get finalOnly(){return !!design;}, capture:()=>design?.capture()};
+    for (const key of Object.keys(classic)) api[key] = (...args) => (design || classic)[key](...args);
+    return api;
   }
   return {mount};
 })();

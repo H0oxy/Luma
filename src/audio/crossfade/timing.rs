@@ -102,10 +102,13 @@ fn unmatched_or_stalled_transition_keeps_the_planned_entrance() {
     for (matched, late, shaped) in [
         (false, 441, false),
         (false, 441, true),
+        (false, RATE / 25 + 1, false),
         (true, RATE / 25 + 1, false),
     ] {
         let mut plan = Plan::plain(RATE).unwrap();
         plan.info["matched"] = matched.into();
+        plan.info["outgoing"] = serde_json::json!([0.3, 0.4]);
+        plan.info["incoming"] = serde_json::json!([0.5, 0.6]);
         if shaped {
             plan.info["contour_db"] = 1.5.into();
         }
@@ -119,6 +122,9 @@ fn unmatched_or_stalled_transition_keeps_the_planned_entrance() {
         assert_eq!(new.pcm[0], 123);
         assert_eq!(plan.offset(), 0.);
         assert_eq!(plan.info["matched"], false);
+        let original_window = late <= RATE / 25;
+        assert_eq!(plan.info["outgoing"].is_array(), original_window);
+        assert_eq!(plan.info["incoming"].is_array(), original_window);
     }
 }
 
@@ -137,5 +143,64 @@ fn incomplete_overlap_leaves_the_playing_buffer_intact() {
         assert_eq!(old.pcm.len(), (tail + plan.trailing) * FRAME);
         assert_eq!(plan.leading, 45);
         assert!(new.pcm.is_empty() && new.fade.is_none());
+    }
+}
+
+#[test]
+fn late_musical_entry_does_not_consume_the_incoming_intro() {
+    let mut plan = Plan::plain(2 * RATE).unwrap();
+    plan.leading = 8 * RATE;
+    plan.info["cue_at"] = 8.0.into();
+    let mut old = Buffers::default();
+    let mut new = Buffers::default();
+    old.pcm.resize((2 * RATE - RATE / 25 - 1) * FRAME, 0);
+    let mut head = VecDeque::from(vec![1; 12 * RATE * FRAME]);
+    let before = old.pcm.len();
+    let incoming = head.len();
+    assert!(
+        plan.transfer_checked(&mut old, &mut new, &mut head, false)
+            .is_none()
+    );
+    assert_eq!(old.pcm.len(), before);
+    assert_eq!(head.len(), incoming);
+    assert!(new.pcm.is_empty());
+    assert_eq!(plan.leading, 8 * RATE);
+}
+
+#[test]
+fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
+    let mut plan = Plan::plain(RATE).unwrap();
+    plan.info["dj_strategy"] = "phrase".into();
+    plan.info["dj_beats"] = 4.into();
+    plan.info["dj_sync_error_ms"] = 10.into();
+    plan.info["dj_improvement"] = 1.2.into();
+    plan.info["style"] = "phrase".into();
+    plan.info["curve"] = "long".into();
+    plan.info["outgoing"] = serde_json::json!([0.3, 0.4]);
+    plan.info["incoming"] = serde_json::json!([0.5, 0.6]);
+    plan.info["waveform"] = serde_json::json!([[0.3, 0.4], [0.5, 0.6]]);
+    plan.info["matched"] = true.into();
+    let mut old = Buffers::default();
+    old.pcm.resize((RATE - RATE / 25 - 1) * FRAME, 0);
+    let mut new = Buffers::default();
+    let mut head = vec![0; RATE * FRAME];
+    head[0] = 123;
+    plan.transfer(&mut old, &mut new, head.into()).unwrap();
+    assert_eq!(new.pcm[0], 123);
+    assert_eq!(plan.info["matched"], false);
+    assert_eq!(plan.info["style"], "plain");
+    assert_eq!(plan.info["curve"], "auto");
+    assert_eq!(plan.info["simple"], true);
+    assert!(plan.info["envelope"].is_array());
+    for key in [
+        "dj_strategy",
+        "dj_beats",
+        "dj_sync_error_ms",
+        "dj_improvement",
+        "outgoing",
+        "incoming",
+        "waveform",
+    ] {
+        assert!(plan.info.get(key).is_none());
     }
 }

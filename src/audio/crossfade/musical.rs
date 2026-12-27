@@ -342,7 +342,10 @@ fn stretched_handoff_uses_the_device_clock_and_discards_a_stale_splice() {
         let overlap = (seconds * RATE as f64).round() as usize;
         if late > RATE / 25 {
             assert_eq!(plan.info["matched"], false);
-            assert!(plan.info["style"].is_null() && plan.info["tempo_ratio"].is_null());
+            assert_eq!(plan.info["style"], "plain");
+            assert_eq!(plan.info["simple"], true);
+            assert!(plan.info["tempo_ratio"].is_null());
+            assert!(plan.retimed.is_none());
             assert_eq!(plan.leading, 0);
         } else {
             assert_eq!(plan.leading, late);

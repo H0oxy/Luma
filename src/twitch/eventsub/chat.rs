@@ -152,6 +152,12 @@ impl Limits {
         {
             return None;
         }
+        // Keep ballots and cooldowns for untouched commands; invalidate only
+        // commands with changed voting/action/access semantics.
+        for trigger in std::mem::take(&mut *tw.chat_rule_changes.lock()) {
+            self.ballots.remove(&trigger);
+            self.last.remove(&trigger);
+        }
         let interval = Duration::from_secs(rule["cooldown"].as_u64()?.min(3600));
         let limited = self
             .sent
@@ -212,6 +218,34 @@ impl Limits {
 }
 
 impl Twitch {
+    pub(crate) fn update_chat_rules(&self, before: &Value, after: &Value) {
+        let mut changed = self.chat_rule_changes.lock();
+        for old in before["commands"].as_array().into_iter().flatten() {
+            let name = string(old, "name").to_lowercase();
+            let next = after["commands"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .find(|new| string(new, "name").to_lowercase() == name);
+            if next.is_none_or(|new| {
+                old["on"] != new["on"]
+                    || old["action"] != new["action"]
+                    || Audience::parse(old) != Audience::parse(new)
+                    || (old["action"] == "skip"
+                        && (old["vote_percent"].as_u64().unwrap_or(0)
+                            != new["vote_percent"].as_u64().unwrap_or(0)
+                            || old["vote_min"].as_u64().unwrap_or(2)
+                                != new["vote_min"].as_u64().unwrap_or(2)))
+            }) {
+                changed.insert(name);
+            }
+        }
+        drop(changed);
+        if (before["enabled"] == true) != (after["enabled"] == true) {
+            self.chat_changed.notify_one();
+        }
+    }
+
     pub(in crate::twitch) async fn chat_loop(&self, api: &Api) {
         let mut limits = Limits::default();
         let mut backoff = 2;
@@ -224,7 +258,13 @@ impl Twitch {
             let start = Instant::now();
             let changed = tokio::select! {
                 _=self.chat_changed.notified()=>true,
-                _=self.chat_session(api,&mut limits)=>false,
+                result=self.chat_session(api,&mut limits)=>{
+                    if let Err(e) = result
+                        && (backoff == 2 || start.elapsed() > Duration::from_secs(60)) {
+                        self.notice(format!("Chat EventSub: {e}"));
+                    }
+                    false
+                },
             };
             self.state.lock().chat_online = false;
             if changed {
@@ -247,16 +287,14 @@ impl Twitch {
     }
 
     async fn chat_session(&self, api: &Api, limits: &mut Limits) -> Result<()> {
-        let mut conn = timeout(Duration::from_secs(15), open(WS_URL)).await??;
-        api.request(
-            Method::POST,
-            "/eventsub/subscriptions",
-            &[],
-            json!({
-                "type":"channel.chat.message","version":"1",
-                "condition":{"broadcaster_user_id":api.bid,"user_id":api.bid},
-                "transport":{"method":"websocket","session_id":conn.id}
-            }),
+        let mut conn = subscribe_socket(
+            api,
+            WS_URL,
+            &[(
+                "channel.chat.message",
+                json!({"broadcaster_user_id":api.bid,"user_id":api.bid}),
+            )],
+            SUBSCRIBE_TIMEOUT,
         )
         .await?;
         self.state.lock().chat_online = true;
@@ -297,7 +335,7 @@ impl Twitch {
             let data = tokio::select! {
                 _=&mut send=>return Ok(()),
                 _=&mut handle=>return Ok(()),
-                data=timeout(conn.wait,frame(&mut conn.socket))=>data??,
+                data=timeout(conn.wait,conn.next_frame())=>data??,
             };
             match data["metadata"]["message_type"].as_str() {
                 Some("notification") => {
@@ -310,9 +348,28 @@ impl Twitch {
                         .as_str()
                         .context("missing chat handoff")?;
                     ensure!(url.starts_with("wss://"));
-                    conn = timeout(Duration::from_secs(15), open(url)).await??;
+                    conn = handoff_socket(&mut conn, url, |data| {
+                        if data["metadata"]["message_type"] == "notification"
+                            && let Some(command) = Command::parse(self, &api.bid, &data)
+                        {
+                            let _ = incoming.try_send(command);
+                        } else if data["metadata"]["message_type"] == "revocation"
+                            && data["payload"]["subscription"]["status"] == "authorization_revoked"
+                        {
+                            api.recheck.notify_one();
+                        }
+                    })
+                    .await?;
                 }
-                Some("revocation") => return Ok(()),
+                Some("revocation") => {
+                    if data["payload"]["subscription"]["status"] == "authorization_revoked" {
+                        api.recheck.notify_one();
+                    }
+                    bail!(
+                        "Twitch revoked chat subscription: {}",
+                        data["payload"]["subscription"]["status"]
+                    );
+                }
                 _ => {}
             }
         }
@@ -362,6 +419,19 @@ mod tests {
         let stale = vote(&tw, "user", "old");
         let first = limits.answer(&tw, &api, vote(&tw, "a", "1")).await.unwrap();
         assert!(first.1.ends_with("1 / 3"));
+        {
+            let mut engine = tw.engine.lock();
+            let old = engine.s["interaction"].clone();
+            engine.s["interaction"]["commands"][0]["reply"] = json!("New reply");
+            engine.s["interaction"]["commands"][0]["cooldown"] = json!(30);
+            tw.update_chat_rules(&old, &engine.s["interaction"]);
+        }
+        assert!(tw.chat_rule_changes.lock().is_empty());
+        assert!(
+            timeout(Duration::from_millis(20), tw.chat_changed.notified())
+                .await
+                .is_err()
+        );
         for (uid, id) in [("a", "2"), ("b", "1"), ("b", "3")] {
             assert!(limits.answer(&tw, &api, vote(&tw, uid, id)).await.is_none());
         }
@@ -379,6 +449,30 @@ mod tests {
         limits.answer(&tw, &api, vote(&tw, "a", "5")).await;
         assert_eq!(limits.ballots["!скип"].users.len(), 1);
         assert!(tw.engine.lock().chat_track().is_some());
+        {
+            let mut engine = tw.engine.lock();
+            let old = engine.s["interaction"].clone();
+            engine.s["interaction"]["commands"][0]["vote_percent"] = json!(50);
+            tw.update_chat_rules(&old, &engine.s["interaction"]);
+        }
+        assert!(
+            timeout(Duration::from_millis(20), tw.chat_changed.notified())
+                .await
+                .is_err()
+        );
+        limits.answer(&tw, &api, vote(&tw, "b", "6")).await;
+        let ballot = limits.ballots.values().next().unwrap();
+        assert_eq!(ballot.needed, 5);
+        assert_eq!(ballot.users.len(), 1);
+        {
+            let mut engine = tw.engine.lock();
+            let old = engine.s["interaction"].clone();
+            engine.s["interaction"]["enabled"] = json!(false);
+            tw.update_chat_rules(&old, &engine.s["interaction"]);
+        }
+        timeout(Duration::from_secs(1), tw.chat_changed.notified())
+            .await
+            .unwrap();
     }
 
     #[tokio::test]

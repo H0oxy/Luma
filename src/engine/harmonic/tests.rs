@@ -759,3 +759,66 @@ async fn offline_cache_analyzes_separate_head_and_tail_windows() {
     assert_eq!(profile.intro, Some(20));
     assert_eq!(profile.outro, Some(34));
 }
+
+#[tokio::test]
+async fn limited_job_keeps_tail_and_allows_larger_scope_using_saved_profiles() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let inner = &app.inner;
+    let rows: Vec<_> = (0..60).map(|i| json!({"url":format!("https://example.test/{i}"),"duration":240,"title":format!("Track {i}")})).collect();
+    let pid = {
+        let mut e = inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(&pid, rows.clone());
+        for (i, row) in rows.iter().enumerate() {
+            let profile =
+                Profile::stored(&json!({"mix_bpm":100 + (i % 20), "mix_intro":0., "mix_outro":0.}))
+                    .unwrap();
+            e.profiles
+                .insert(&url_key(string(row, "url")), 240., profile);
+        }
+        let preview = e.harmonic_plan(&pid, "50");
+        assert_eq!(preview["total"], 50);
+        assert_eq!(preview["new_scans"], 0);
+        pid
+    };
+    // A changed estimate is rejected before creating a job.
+    let stale = Engine::harmonic_enable_scope(inner, &pid, "50", Some(49)).await;
+    assert_eq!(stale["plan_changed"], true);
+    assert_eq!(inner.lock().harmonic_status()["state"], "idle");
+    assert_eq!(
+        Engine::harmonic_enable_scope(inner, &pid, "50", Some(50)).await["total"],
+        50
+    );
+    assert_eq!(finished(inner).await["state"], "done");
+    {
+        let mut e = inner.lock();
+        let list = e.lib.get(&pid).unwrap();
+        assert_eq!(&list.tracks[50..], &rows[50..]);
+        assert!(list.completed_mix_rows().is_none());
+        e.harmonic_off(&pid);
+        assert!(
+            e.lib
+                .get(&pid)
+                .unwrap()
+                .tracks
+                .iter()
+                .zip(&rows)
+                .all(|(a, b)| a["url"] == b["url"])
+        );
+    }
+    assert_eq!(
+        Engine::harmonic_enable_scope(inner, &pid, "all", Some(60)).await["total"],
+        60
+    );
+    assert_eq!(finished(inner).await["analyzed"], 60);
+    assert!(
+        inner
+            .lock()
+            .lib
+            .get(&pid)
+            .unwrap()
+            .completed_mix_rows()
+            .is_some()
+    );
+}

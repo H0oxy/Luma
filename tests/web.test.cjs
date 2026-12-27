@@ -76,6 +76,7 @@ async function page(name, data, globals = {}) {
   vm.runInContext(readFileSync(join(__dirname,"../web/music-meter.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/panel-i18n.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/studio.js"),"utf8"),context);
+  if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/downloads.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/mix-preview.js"),"utf8"),context);
   if (name === "panel") vm.runInContext(readFileSync(join(__dirname,"../web/spotify.js"),"utf8"),context);
   vm.runInContext(html.match(/<script>([\s\S]*?)<\/script>/)[1], context);
@@ -169,6 +170,262 @@ test("widget tolerates transient failures, closes the clip and recovers reused I
   state.now.artist = "C";
   await tick();
   assert.equal(get("sub").textContent, "C");
+});
+
+test("playlist Jam uses the clicked recording across reorders without playing it", async () => {
+  const tracks = ["A","B","C"].map(url => ({url,title:url}));
+  const data = {
+    "/api/state": {instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"Other"}},
+    "/api/library": {rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"test",tracks}]},
+    "/api/cmd": {ok:true}
+  };
+  const {get, posts, run} = await page("panel",data);
+  await run("openPlaylist('p')");
+  const list = get("pl-tracks"), selected = list.children[1];
+  selected.children[1].onclick();
+  const start = get("menu-items").lastChild;
+  assert.equal(start.lastChild,"Начать джем");
+  list.append(selected);
+  const pending = start.onclick();
+  await start.onclick();
+  await pending;
+  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:"B"}]);
+  assert.match(get("toasts").lastChild.textContent,/джем.*B/);
+});
+
+async function batchPanel(reply,stored=new Map()) {
+  const calls=[];
+  const state={instance:11,rev:1,queue:[],notices:[],now:{eid:3,title:"Playing"}};
+  const fixture=await page("panel",{},{
+    crypto:{randomUUID:()=>"test-job"},
+    localStorage:{getItem:k=>stored.get(k),setItem:(k,v)=>stored.set(k,v)},
+    async fetch(path,options) {
+      if (path==="/api/state") return {ok:true,json:async()=>state};
+      if (path!=="/api/cmd") throw Error("offline");
+      const body=JSON.parse(options.body);
+      calls.push(body);
+      return {ok:true,json:async()=>reply(body)};
+    }
+  });
+  fixture.run("go('downloads')");
+  const {get}=fixture;
+  const allow=()=>{get("dl-consent").checked=true;get("dl-consent").onchange();};
+  const enter=value=>{get("dl-input").value=value;get("dl-input").oninput();};
+  return {...fixture,calls,allow,enter};
+}
+
+test("batch queue verifies titles sequentially, skips aliases and errors, and restores only unfinished work",async()=>{
+  const stored=new Map();
+  let release,attempt=0;
+  const reply=({cmd,query,ticket})=>{
+    if(cmd==="download_folder")return {ok:true,folder:"grant",path:"D:/Music"};
+    if(cmd==="download_save") return {ok:true,path:ticket+".mp4",height:480};
+    if(query==="Bad" && !attempt++)return {ok:false,error:"No video"};
+    if(query==="Ambiguous")return {ok:true,skipped:true,reason:"Choose a recording"};
+    const result={ok:true,url:query==="Other"?"page2":"page1",title:"Found",artist:"Group",ticket:query};
+    return query==="Group — One, Two-Three"?new Promise(resolve=>{release=()=>resolve(result);}):result;
+  };
+  const {get,run,calls,allow,enter}=await batchPanel(reply,stored);
+  const start=get("dl-start"), list=get("dl-list");
+  enter("  Group — One, Two-Three\r\n ;Bad; bad \n Alias; Ambiguous; Other\n");
+  await start.onclick();
+  assert.ok(start.disabled&&!get("dl-consent").checked);
+  assert.equal(calls.length,0);
+  await get("dl-folder").onclick();
+  assert.equal(get("dl-path").textContent,"D:/Music");
+  get("dl-format").value="mp4";get("dl-format").onchange();
+  assert.ok(!get("dl-quality").classList.contains("hidden"));
+  get("dl-quality").firstChild.value="720";
+  allow();
+  const pending=start.onclick();
+  await start.onclick();
+  assert.equal(calls.length,2);
+  assert.equal(list.children.length,5);
+  assert.equal(list.firstChild.firstChild.firstChild.textContent,"Проверяется");
+  run("go('now')");
+  release();await pending;
+  assert.deepEqual(calls.slice(1).map(c=>c.query||c.ticket),["Group — One, Two-Three","Group — One, Two-Three","Bad","Alias","Ambiguous","Other","Other"]);
+  assert.ok(calls.slice(1).every(c=>c.permitted&&c.quality===720&&c.format==="mp4"));
+  assert.ok(calls.filter(c=>c.ticket).every(c=>c.folder==="grant"&&!c.path));
+  assert.match(list.firstChild.firstChild.lastChild.textContent,/480p/);
+  assert.equal(list.children[1].firstChild.firstChild.textContent,"Ошибка");
+  assert.equal(list.children[2].firstChild.lastChild.textContent,"Повтор ссылки");
+  assert.equal(list.children[3].firstChild.firstChild.textContent,"Пропущено");
+  assert.equal(get("dl-progress").value,5);
+  const next=await batchPanel(reply,stored);
+  assert.equal(next.calls.length,0);
+  assert.equal(next.get("dl-consent").checked,false);
+  assert.equal(next.get("dl-start").disabled,true);
+  assert.equal(next.get("dl-list").firstChild.firstChild.firstChild.textContent,"Готово");
+  next.allow();
+  await next.get("dl-start").onclick();
+  assert.equal(next.calls.length,0);
+  assert.equal(next.get("dl-path").textContent,"Выберите прежнюю папку");
+  await next.get("dl-folder").onclick();
+  await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.slice(1).map(c=>c.query),["Bad","Ambiguous"]);
+  next.enter("New");
+  assert.equal(next.get("dl-consent").checked,false);
+});
+
+test("a failed download cannot permanently block its alias after editing or reloading",async()=>{
+  const stored=new Map();
+  const reply=({cmd,query,ticket})=>cmd==="download_check" ?
+    {ok:true,url:"same-page",ticket:query} :
+    ticket==="One" ? {ok:false,error:"offline"} : {ok:true,path:"alias.mp3"};
+  const first=await batchPanel(reply,stored);
+  first.enter("One;Alias");
+  first.allow();
+  await first.get("dl-start").onclick();
+  assert.deepEqual(first.calls.filter(c=>c.cmd==="download_save").map(c=>c.ticket),["One"]);
+  first.enter("Alias");
+  first.allow();
+  assert.equal(first.get("dl-start").disabled,false);
+  const next=await batchPanel(reply,stored);
+  next.allow();
+  assert.equal(next.get("dl-start").disabled,false);
+  await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.map(c=>c.query||c.ticket),["Alias","Alias"]);
+  assert.equal(next.get("dl-list").firstChild.firstChild.firstChild.textContent,"Готово");
+});
+
+test("releasing an alias retains explicit consent to restart a partial save",async()=>{
+  const p=await batchPanel(({cmd,query,ticket,restart})=>cmd==="download_check" ?
+    {ok:true,url:"same-page",ticket:query} :
+    ticket==="One" && !restart ? {ok:false,restart:true} : {ok:true,path:"song.mp3"});
+  p.enter("One;Alias");
+  p.allow();
+  await p.get("dl-start").onclick();
+  await p.get("dl-start").onclick();
+  const first=p.get("dl-list").firstChild.lastChild;
+  await first.onclick();
+  assert.ok(first.classList.contains("hidden"));
+  p.enter("One");
+  p.allow();
+  assert.ok(p.get("dl-start").disabled);
+  assert.ok(!first.classList.contains("hidden"));
+  await first.onclick();
+  assert.equal(p.calls.at(-1).restart,true);
+});
+
+test("parallel jobs obey the server limit, pause independently and resume their original selections",async()=>{
+  const stored=new Map(),saving=new Map();
+  const fixture=await batchPanel(({cmd,job,query})=>{
+    if(cmd==="download_check")return {ok:true,ticket:query,url:"source/"+query,limit:2};
+    if(cmd==="download_cancel"){saving.get(job)?.({ok:true,cancelled:true});return {ok:true};}
+    return new Promise(resolve=>saving.set(job,resolve));
+  },stored);
+  fixture.enter("One;Two;Three");fixture.allow();
+  const pending=fixture.get("dl-start").onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(saving.size,2);
+  assert.ok(!fixture.calls.some(c=>c.query==="Three"));
+  await fixture.get("dl-pause").onclick();
+  await pending;
+  assert.equal(fixture.calls.filter(c=>c.cmd==="download_cancel").length,2);
+  assert.ok(fixture.get("dl-list").children.every(r=>r.firstChild.firstChild.textContent==="На паузе"));
+  const next=await batchPanel(({cmd,query})=>cmd==="download_check"?
+    {ok:true,url:"source/"+query,ticket:query,limit:2}:{ok:true,path:"done.mp3"},stored);
+  assert.equal(next.calls.length,0);
+  next.allow();await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.filter(c=>c.query).map(c=>c.selected),["source/One","source/Two",undefined]);
+  assert.equal(next.get("dl-progress").value,3);
+});
+
+test("uncertain sources and restarts require a click, HTTP 429 pauses later rows",async()=>{
+  const {calls,get,enter,allow}=await batchPanel(({query,selected,restart,cmd})=>{
+    if(query==="Wait")return {ok:false,rateLimited:true,limit:1,error:"429"};
+    if(cmd==="download_save")return restart?{ok:true,path:"done.mp3"}:{ok:false,restart:true,error:"Range unavailable"};
+    if(selected)return {ok:true,ticket:"checked",url:selected};
+    return {ok:true,skipped:true,choices:[{title:"Version A",url:"a"},{title:"Version B",url:"b"}]};
+  });
+  enter("Pick;Wait;Later");allow();
+  await get("dl-start").onclick();
+  assert.deepEqual(calls.map(c=>c.query),["Pick","Wait"]);
+  const row=get("dl-list").firstChild;
+  await row.firstChild.children[3].children[1].onclick();
+  assert.equal(calls.at(-2).selected,"b");
+  assert.equal(calls.at(-1).restart,false);
+  assert.equal(row.lastChild.textContent,"Начать заново");
+  await row.lastChild.onclick();
+  assert.equal(calls.at(-1).restart,true);
+  assert.equal(row.firstChild.firstChild.textContent,"Готово");
+});
+
+test("temporary lookup failures back off, cancellation stops retries and permanent errors let the next song start",async()=>{
+  let count=0;
+  const {calls,get,allow,enter,timers}=await batchPanel(({cmd,query})=>{
+    if(cmd==="download_save")return {ok:true,path:"one.mp3"};
+    if(cmd==="download_cancel")return {ok:true,cancelled:true};
+    if(query==="Missing")return {ok:false,error:"Gone"};
+    if(query==="One" && count++>0)return {ok:true,ticket:"verified",url:"recording"};
+    return {ok:false,retryable:true,error:"network"};
+  });
+  const flush=()=>new Promise(resolve=>setImmediate(resolve));
+  enter("One; Missing; Slow; Cancel; Later");allow();
+  const pending=get("dl-start").onclick();
+  await flush();timers.get(2000)();await flush();
+  assert.deepEqual(calls.map(c=>c.query||c.cmd),["One","One","download_save","Missing","Slow"]);
+  timers.get(2000)();await flush();timers.get(4000)();await flush();
+  assert.equal(calls.filter(c=>c.query==="Slow").length,3);
+  assert.equal(calls.at(-1).query,"Cancel");
+  await get("dl-cancel").onclick();await pending;
+  assert.equal(calls.at(-1).cmd,"download_cancel");
+  assert.equal(calls.filter(c=>c.query==="Cancel").length,1);
+  assert.ok(calls.every(c=>!("quality" in c)&&c.query!=="Later"));
+  await get("dl-list").children[1].lastChild.onclick();
+  assert.equal(calls.at(-1).query,"Missing");
+  assert.equal(calls.filter(c=>c.cmd==="download_save").length,1);
+});
+
+test("downloads require permission, bind to the visible entry and cancel only their own job", async () => {
+  const state = {instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"One"}};
+  const data = {"/api/state":state};
+  const {get, posts, tick} = await page("panel",data,{crypto:{randomUUID:()=>"job-1"}});
+  const download = get("b-download"), items = get("menu-items");
+  function choose() {
+    download.onclick();
+    const [title,,label,audio,video] = items.children;
+    assert.equal(title.textContent,state.now.title);
+    assert.ok(audio.disabled && video.disabled);
+    label.firstChild.checked = true;
+    label.firstChild.onchange();
+    assert.ok(!audio.disabled && !video.disabled);
+    return {audio,video};
+  }
+  const stale = choose();
+  state.now = {eid:4,title:"Two"}; await tick();
+  await stale.audio.onclick();
+  assert.equal(posts.length,0);
+  assert.match(get("toasts").lastChild.textContent,/сменился/);
+  let finish;
+  data["/api/cmd"] = new Promise(resolve => {finish=resolve;});
+  const {video} = choose();
+  video.onclick();
+  assert.equal(items.children[1].value,"max");
+  items.children[1].value="720";
+  const pending = items.lastChild.onclick();
+  await items.lastChild.onclick();
+  assert.deepEqual(posts,[{cmd:"download",instance:7,eid:4,job:"job-1",format:"mp4",quality:720,permitted:true}]);
+  state.now = null; await tick();
+  assert.ok(!download.disabled);
+  data["/api/cmd"] = {ok:true,cancelled:true};
+  await download.onclick();
+  assert.deepEqual(posts[1],{cmd:"download_cancel",instance:7,job:"job-1"});
+  finish({ok:true,cancelled:true}); await pending;
+  assert.match(get("toasts").lastChild.textContent,/отменена/);
+  assert.ok(download.disabled);
+  state.now = {eid:6,title:"Three"}; await tick();
+  data["/api/cmd"] = {ok:false,error:"No video"};
+  choose().video.onclick();
+  await items.lastChild.onclick();
+  assert.equal(posts.at(-1).quality,"max");
+  assert.equal(get("toasts").lastChild.textContent,"No video");
+  data["/api/cmd"] = {ok:true,path:"Downloads/test.mp3"};
+  await choose().audio.onclick();
+  assert.equal(posts.at(-1).format,"mp3");
+  assert.ok(!("quality" in posts.at(-1)));
+  assert.match(get("toasts").lastChild.textContent,/Downloads\/test.mp3/);
 });
 
 test("reorder and play use the same track even before the list refreshes", async () => {
@@ -614,6 +871,27 @@ test("widget themes follow live state, accepted metadata and the existing audio 
   assert.equal(get("island").dataset.state,"compact");
 });
 
+test("designs with final receipts skip checking and still show the matching decision", async () => {
+  const state = {instance:1,widget:"cover",widget_theme:"deck",
+    now:{eid:1,title:"Now",playing:true,elapsed:0,duration:90}};
+  const frames = [];
+  const WidgetThemes = {mount:()=>({
+    finalOnly:true,select:()=>true,render:(view,n,playing,data)=>frames.push([view,data]),
+    sound(){},progress(){},art(){},tint(){},leaveNotice(){}
+  })};
+  const {run} = await page("widget",{"/api/state":state},{WidgetThemes});
+  run('receive({seq:1,id:2,user:"alex",status:"received",title:"raw"})');
+  assert.equal(run("cursor"),1);
+  assert.equal(frames.at(-1)[0],"expanded");
+  assert.equal(run("shownNotice"),null);
+  run('receive({seq:2,id:2,user:"alex",status:"rejected",title:"raw"})');
+  assert.equal(frames.at(-1)[1].status,"rejected");
+  run('receive({seq:3,id:3,user:"alex",status:"received"});receive({seq:4,id:3,status:"accepted",title:"Next"})');
+  assert.equal(run("notices.length"),1);
+  assert.equal(run("notices[0].title"),"Next");
+  assert.ok(!JSON.stringify(frames).includes("raw"));
+});
+
 test("settings save independent OBS effects and numeric prefetch depth, and reconnects are visible", async () => {
   const state = {instance: 3, rev:0, queue:[], notices:[],
     now:{eid:7, title:"A", artist:"Singer", duration:100, elapsed:0, reconnecting:true}};
@@ -1020,6 +1298,25 @@ test("late imports respect navigation and a new playlist selects its explicit ID
   assert.equal(run("viewPl"),"new");
 });
 
+test("rapid back and next share the last acknowledged destination across both players",async()=>{
+  const state={instance:3,rev:0,queue:[],notices:[],now:{eid:9,title:"D",duration:100,elapsed:0}};
+  const reply={ok:true,navigation_eid:10};
+  const {get,posts,run,tick}=await page("panel",{"/api/state":state,"/api/cmd":reply});
+  const first=get("b-back").onclick(), second=get("mini-back").onclick();
+  assert.equal(posts.length,1);
+  await Promise.all([first,second]);
+  assert.deepEqual(posts,[{cmd:"back",instance:3,eid:9},{cmd:"back",instance:3,eid:9,after_eid:10}]);
+  await get("mini-next").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"skip",instance:3,eid:9,after_eid:10});
+  state.instance=4;
+  await tick();
+  await get("b-back").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"back",instance:4,eid:9});
+  const row=run('newTrackRow({kind:"replay",title:"D",eid:10,user:"Viewer"},null,4)');
+  assert.equal(row.children[2].lastChild.textContent,"Повтор");
+  assert.doesNotMatch(row.lastChild.firstChild.title,/возврат/);
+});
+
 test("seek gestures never retarget the next song and ban uses the displayed identity", async () => {
   const state = {instance: 3, rev:0, notices:[], queue:[], now:{eid:7, title:"A", duration:100, elapsed:0}};
   const {get,posts,tick} = await page("panel",{"/api/state":state,"/api/cmd":{ok:true}});
@@ -1073,7 +1370,8 @@ test("the bottom player shares the timeline and monitor with Now and follows the
   await get("mini-like").onclick();
   await get("mini-play").onclick();
   await get("mini-next").onclick();
-  assert.deepEqual(posts.slice(-4),["open_track","like","pause","skip"].map(cmd=>({cmd,instance:7,eid:42})));
+  assert.deepEqual(posts.slice(-4),["open_track","like","pause","skip"].map(cmd=>
+    ({cmd,instance:7,eid:42,...(cmd==="like"?{library_rev:0}:{})})));
   bar.onpointerdown({button:0,clientX:81});
   run("go('now');frame()");
   bar.onpointerup();
@@ -1287,6 +1585,38 @@ test("stream history exports the selected OBS session without sending track URLs
   assert.ok(!op.tracks);
 });
 
+test("incomplete interaction settings keep valid commands and discard invalid hidden limits",async()=>{
+  const command={name:"!next",on:true,access:"followers",follow_days:5,action:"skip",cooldown:5,reply:"",vote_percent:25,vote_min:3};
+  const {run,get,posts}=await page("panel",{"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/twitch":{login:"demo",chat_access:true,role_scopes:[]},
+    "/api/cmd":{ok:true,instance:22,lists:[],config:{enabled:true,commands:[null,command]}}});
+  run('openSheet("social")');
+  await new Promise(resolve=>setImmediate(resolve));
+  const host=get("extra-tools"),rules=host.children[6];
+  assert.equal(rules.children.length,1);
+  const opts=rules.firstChild.children[4];
+  const select=(el,value)=>{el.value=value;el.onchange();};
+  const clear=el=>{el.value="";el.oninput();};
+  clear(opts.firstChild.lastChild.lastChild);
+  select(opts.firstChild.firstChild.lastChild,"mods");
+  clear(opts.children[3].lastChild);
+  select(opts.children[1].lastChild,"direct");
+  await host.lastChild.lastChild.onclick();
+  const {roulette,commands}=posts.at(-1).config;
+  assert.equal(roulette.points,false);
+  assert.equal(commands[0].name,"!next");
+  assert.equal(commands[0].access,"mods");
+  assert.equal(commands[0].vote_percent,0);
+  assert.ok(!("follow_days" in commands[0]) && !("vote_min" in commands[0]));
+  select(opts.children[1].lastChild,"vote");
+  clear(opts.children[2].lastChild);
+  select(rules.firstChild.children[3].lastChild,"track");
+  await host.lastChild.lastChild.onclick();
+  const updated=posts.at(-1).config.commands[0];
+  assert.equal(updated.action,"track");
+  assert.ok(!("vote_percent" in updated) && !("vote_min" in updated));
+});
+
 test("chat vote threshold, follower ages and point access save independently",async()=>{
   const {run,get,posts}=await page("panel",{"/api/state":{instance:22,rev:3,queue:[],notices:[]},
     "/api/twitch":{login:"demo",chat_access:true,role_scopes:[]},
@@ -1320,6 +1650,11 @@ test("chat vote threshold, follower ages and point access save independently",as
   assert.equal(commands[4].vote_min,4);
   assert.match(chat.children[1].textContent,/войдите в Twitch заново/);
 });
+
+function mixReportText(node){
+  if(node.classList.contains("mix-report-label")) return "";
+  return node.children.length?node.children.map(mixReportText).filter(Boolean).join(" \u00b7 "):(node.textContent||"");
+}
 
 async function transitionPanel(preview,lang="ru"){
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],lang,transition_rev:preview?.rev??0},
@@ -1426,8 +1761,8 @@ test("the last transition keeps its recorded curves and a shared amplitude scale
   assert.equal(host.children.length,7);
   assert.equal(host.firstChild.firstChild.firstChild.checked,false);
   assert.deepEqual(graph(),recorded);
-  assert.doesNotMatch(host.children[6].textContent,/жёлтая|пунктир|темп/i);
-  assert.match(host.children[6].textContent,/ранний вход на затухании · конец −0,8\sс · начало −1,3\sс/);
+  assert.doesNotMatch(mixReportText(host.children[6]),/Бас|Сила фильтра|темп/i);
+  assert.match(mixReportText(host.children[6]),/ранний вход на затухании · конец −0,8\sс · начало −1,3\sс/);
 });
 
 test("the transition graph keeps all six recorded channels when Smart crossfade changes",async()=>{
@@ -1439,14 +1774,14 @@ test("the transition graph keeps all six recorded channels when Smart crossfade 
     const y=448*(i<3?.264:.736);
     assert.deepEqual(recorded[i].path,envelope.map(row=>y+448*(.18-.36*row[column])));
   }
-  const legend=host.children[6].textContent;
-  assert.match(legend,/жёлтая — бас, пунктир — сила фильтра/);
+  const legend=mixReportText(host.children[6]);
+  assert.match(legend,/Бас.*Сила фильтра/);
   assert.match(legend,/перекрытие с ВЧ-фильтрами/);
   assert.match(legend,/темп на выходе -6,7\s*%/);
   const smart=host.children[2].firstChild.firstChild;
   smart.checked=true;smart.onchange();
   assert.deepEqual(graph(),recorded);
-  assert.equal(host.children[6].textContent,legend);
+  assert.equal(mixReportText(host.children[6]),legend);
 });
 
 test("a boosted entrance shares the gain scale but leaves filters at full height",async()=>{
@@ -1456,7 +1791,7 @@ test("a boosted entrance shares the gain scale but leaves filters at full height
   assert.ok(Math.abs(lines[1].path[0]-448*.264)<1e-6);
   assert.ok(Math.abs(lines[4].path[2]-448*(.736-.18))<1e-6);
   assert.ok(Math.abs(lines[5].path[0]-448*(.736-.18))<1e-6);
-  assert.match(host.lastChild.textContent,/НЧ-фильтром на входе и ВЧ-фильтром на выходе.*вход \+6\sдБ · возврат за 8\sс/);
+  assert.match(mixReportText(host.lastChild),/НЧ-фильтром на входе и ВЧ-фильтром на выходе.*вход \+6\sдБ · возврат за 8\sс/);
 });
 
 test("the vocal handoff reports the actual overlap and both cuts",async()=>{
@@ -1464,53 +1799,97 @@ test("the vocal handoff reports the actual overlap and both cuts",async()=>{
     envelope:[[1,0,1,0,0,1],[.6,.9,.4,.7,.2,0],[0,1,0,1,1,0]]};
   const {host,graph}=await transitionPanel(preview);
   assert.equal(graph().length,6);
-  assert.match(host.lastChild.textContent,/3,8\sс · затухание до вокала · конец −5\sс · начало −9\sс/);
-  assert.doesNotMatch(host.lastChild.textContent,/ритм совпал|возврат/);
+  assert.match(mixReportText(host.lastChild),/3,8\sс · затухание до вокала · конец −5\sс · начало −9\sс/);
+  assert.doesNotMatch(mixReportText(host.lastChild),/ритм совпал|возврат/);
   const en=await transitionPanel(preview,"en");
-  assert.match(en.host.lastChild.textContent,/fade before the vocal/);
+  assert.match(mixReportText(en.host.lastChild),/fade before the vocal/);
 });
 
 test("the latest mix explains processing and distinguishes the soft release from a hard stop",async()=>{
   const report={style:"lead",seconds:4.56,tail_seconds:.76,vocal_after:3.8,volume_mode:"lead",eq_mode:"lead",
     filter_mode:"low_in_high_out",bass:true,envelope:[[1,0,1,0,0,1],[0,1,0,1,1,0]]};
   const {host}=await transitionPanel(report);
-  assert.match(host.lastChild.textContent,/тихий хвост после входа вокала 0,8\sс.*смена баса до вокала.*НЧ-фильтр на входе, ВЧ на выходе/);
-  assert.doesNotMatch(host.lastChild.textContent,/затухание до вокала|луп|эхо/);
+  assert.match(mixReportText(host.lastChild),/тихий хвост после входа вокала 0,8\sс.*смена баса до вокала.*НЧ-фильтр на входе, ВЧ на выходе/);
+  assert.doesNotMatch(mixReportText(host.lastChild),/затухание до вокала|луп|эхо/);
   const fx={...report,style:"smooth",volume_mode:"build",eq_mode:"three_band",filter_mode:null,tail_seconds:null,effect:"echo_three_quarter_fade"};
   const english=await transitionPanel({...fx,contour_db:2.37},"en");
-  assert.match(english.host.lastChild.textContent,/build and quick exit · three-band fade · echo ¾ with fade/);
-  assert.match(english.host.lastChild.textContent,/combined gain adjustment up to 2\.4\sdB/);
+  assert.match(mixReportText(english.host.lastChild),/build and quick exit · three-band fade · echo ¾ with fade/);
+  assert.match(mixReportText(english.host.lastChild),/combined gain adjustment up to 2\.4\sdB/);
   const carry=await transitionPanel({...fx,volume_mode:"carry",eq_mode:"late",effect:null});
-  assert.match(carry.host.lastChild.textContent,/первый трек поддерживает тихое вступление · смена баса ближе к концу/);
+  assert.match(mixReportText(carry.host.lastChild),/первый трек поддерживает тихое вступление · смена баса ближе к концу/);
   const drums={...fx,style:"drums",volume_mode:"drums",eq_mode:"late",filter_mode:"high_both",effect:null};
-  assert.match((await transitionPanel(drums)).host.lastChild.textContent,/плавная смена по ударам барабана · смена баса ближе к концу/);
-  assert.match((await transitionPanel(drums,"en")).host.lastChild.textContent,/drum-aligned crossfade/);
+  assert.match(mixReportText((await transitionPanel(drums)).host.lastChild),/плавная смена по ударам барабана · смена баса ближе к концу/);
+  assert.match(mixReportText((await transitionPanel(drums,"en")).host.lastChild),/drum-aligned crossfade/);
   const phrase={...drums,style:"phrase",volume_mode:"phrase"};
   const balanced={...fx,balance_db:3.74};
   const faded={...phrase,rhythmic_exit:true,outro:10.27};
-  assert.match((await transitionPanel(faded)).host.lastChild.textContent,/выход по ритму до затухания, конец −10,3\sс/);
-  assert.match((await transitionPanel(faded,"en")).host.lastChild.textContent,/beat exit before fade, outro −10\.3\ss/);
-  assert.match((await transitionPanel(balanced)).host.lastChild.textContent,/раздельная коррекция до 3,7\sдБ/);
-  assert.match((await transitionPanel(balanced,"en")).host.lastChild.textContent,/individual gain adjustment up to 3\.7\sdB/);
-  assert.match((await transitionPanel(phrase)).host.lastChild.textContent,/длинное сведение по ритму/);
+  assert.match(mixReportText((await transitionPanel(faded)).host.lastChild),/выход по ритму до затухания, конец −10,3\sс/);
+  assert.match(mixReportText((await transitionPanel(faded,"en")).host.lastChild),/beat exit before fade, outro −10\.3\ss/);
+  assert.match(mixReportText((await transitionPanel(balanced)).host.lastChild),/раздельная коррекция до 3,7\sдБ/);
+  assert.match(mixReportText((await transitionPanel(balanced,"en")).host.lastChild),/individual gain adjustment up to 3\.7\sdB/);
+  assert.match(mixReportText((await transitionPanel(phrase)).host.lastChild),/длинное сведение по ритму/);
   const entry={...fx,intro:10.07,musical_entry:true};
-  assert.match((await transitionPanel(entry)).host.lastChild.textContent,/вход по ритму с 10,1\sс/);
-  assert.match((await transitionPanel(entry,"en")).host.lastChild.textContent,/rhythmic entry at 10\.1\ss/);
+  assert.match(mixReportText((await transitionPanel(entry)).host.lastChild),/вход по ритму с 10,1\sс/);
+  assert.match(mixReportText((await transitionPanel(entry,"en")).host.lastChild),/rhythmic entry at 10\.1\ss/);
   const loop=await transitionPanel({...fx,effect:null,loop_beats:4,filter_mode:"high_in_low_out"});
-  assert.match(loop.host.lastChild.textContent,/трёхполосное затухание · ВЧ-фильтр на входе, НЧ на выходе · луп на 4 доли/);
+  assert.match(mixReportText(loop.host.lastChild),/трёхполосное затухание · ВЧ-фильтр на входе, НЧ на выходе · луп на 4 доли/);
   const unknown=await transitionPanel({...fx,effect:"delay_fake",volume_mode:"constructor",loop_beats:5,contour_db:"oops"});
-  assert.doesNotMatch(unknown.host.lastChild.textContent,/функция|function|delay_fake|луп|undefined|коррекция/);
+  assert.doesNotMatch(mixReportText(unknown.host.lastChild),/функция|function|delay_fake|луп|undefined|коррекция/);
+});
+
+test("musical cue distinguishes pickup offset from the actual drop",async()=>{
+  const report={seconds:4,bass:true,matched:true,intro:18,entry_section:"drop",cue_at:20,
+    musical_entry:true,envelope:[[1,0,1,0,0,0],[.7,.7,.5,.5,0,0],[0,1,0,1,0,0]]};
+  const {host}=await transitionPanel(report,"en");
+  assert.match(mixReportText(host.lastChild),/Musical cue/);
+  assert.match(mixReportText(host.lastChild),/Start 0:18\.0.*Drop \/ bass entrance.*0:20\.0/);
+  const stale=await transitionPanel({...report,cue_at:25},"en");
+  assert.doesNotMatch(mixReportText(stale.host.lastChild),/Musical cue|Drop \/ bass entrance/);
+});
+
+test("the spectral graph shows separate mid and high curves",async()=>{
+  const report={seconds:4,bass:true,matched:true,volume_mode:"spectral",eq_mode:"three_band",foreground_release:true,
+    envelope:[[1,0,1,0,0,0,1,0,1,0],[1,1,0,1,0,0,.7,.7,.5,.5],[0,1,0,1,0,0,0,1,0,1]]};
+  const {host}=await transitionPanel(report,"en");
+  assert.match(mixReportText(host.lastChild),/Mids.*Highs/);
+  assert.match(mixReportText(host.lastChild),/spectral blend/);
+  assert.match(mixReportText(host.lastChild),/Soft foreground release/);
+  const cutoff=await transitionPanel({...report,filter_curve:"cutoff"},"en");
+  assert.match(mixReportText(cutoff.host.lastChild),/Cutoff sweep/);
+});
+
+test("mix report groups actual colored curves, status and metrics",async()=>{
+  const report={seconds:6.8,bass:true,matched:true,bass_focus:true,spectral_mix:"bass",volume_mode:"smooth",
+    eq_mode:"middle",filter_mode:"low_both",tempo_ratio:1.037,outro:4.1,
+    envelope:[[1,0,1,0,0,1,1,0,1,0],[0,1,0,1,1,0,0,1,0,1]]};
+  const {host}=await transitionPanel(report);
+  const card=host.lastChild, legend=card.children[0], status=card.children[1];
+  assert.ok(card.classList.contains("mix-report"));
+  assert.deepEqual(legend.children.map(item=>item.lastChild.textContent),["\u0413\u0440\u043e\u043c\u043a\u043e\u0441\u0442\u044c","\u0411\u0430\u0441","\u0421\u0435\u0440\u0435\u0434\u0438\u043d\u0430","\u0412\u0435\u0440\u0445\u0438","\u0421\u0438\u043b\u0430 \u0444\u0438\u043b\u044c\u0442\u0440\u0430"]);
+  for(const [index,color] of ["volume","bass","mids","highs","filter"].entries()){
+    assert.ok(legend.children[index].firstChild.classList.contains(color));
+    assert.equal(legend.children[index].firstChild.getAttribute("aria-hidden"),"true");
+  }
+  assert.equal(status.firstChild.textContent,"\u041f\u043e\u0441\u043b\u0435\u0434\u043d\u0438\u0439 \u043f\u0435\u0440\u0435\u0445\u043e\u0434");
+  assert.match(status.lastChild.textContent,/6,8\s\u0441/);
+  assert.deepEqual(card.children.slice(2).map(group=>group.firstChild.textContent),["\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435","\u041e\u0441\u043e\u0431\u0435\u043d\u043d\u043e\u0441\u0442\u0438","\u041a\u043e\u0440\u0440\u0435\u043a\u0446\u0438\u044f","\u0413\u0440\u0430\u043d\u0438\u0446\u044b"]);
+  assert.match(mixReportText(card),/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430.*\u0440\u0438\u0442\u043c \u0441\u043e\u0432\u043f\u0430\u043b.*\u0442\u0435\u043c\u043f \u043d\u0430 \u0432\u044b\u0445\u043e\u0434\u0435 \+3,7\s*%.*\u043a\u043e\u043d\u0435\u0446 \u22124,1\s\u0441/);
+  const cutoff=await transitionPanel({...report,filter_curve:"cutoff"},"en");
+  assert.ok(cutoff.host.lastChild.firstChild.children.some(item=>item.lastChild.textContent==="Cutoff position"));
+  const minimal=await transitionPanel({seconds:3,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]},"en");
+  assert.deepEqual(minimal.host.lastChild.firstChild.children.map(item=>item.lastChild.textContent),["Volume"]);
+  assert.equal(minimal.host.lastChild.children.length,2);
 });
 
 test("a one-sided filter only draws on its track, with translated style and tempo",async()=>{
   const envelope=[[1,0,1,0,0,0],[0,1,0,1,.9,0]];
   const {host,graph}=await transitionPanel({style:"build",bass:false,seconds:4,tempo_ratio:1.04,envelope},"en");
   assert.deepEqual(graph().map(l=>l.dashed),[false,true,false]);
-  assert.match(host.children[6].textContent,/filter strength.*build and low-pass exit.*outgoing tempo \+4%/);
-  assert.doesNotMatch(host.children[6].textContent,/bass/);
+  assert.match(mixReportText(host.children[6]),/Filter strength.*build and low-pass exit.*outgoing tempo \+4%/);
+  assert.doesNotMatch(mixReportText(host.children[6]),/bass/);
   const low=await transitionPanel({style:"lowpass",bass:true,seconds:4,tempo_ratio:1,envelope});
-  assert.match(low.host.children[6].textContent,/перекрытие с НЧ-фильтрами/);
-  assert.doesNotMatch(low.host.children[6].textContent,/темп/);
+  assert.match(mixReportText(low.host.children[6]),/перекрытие с НЧ-фильтрами/);
+  assert.doesNotMatch(mixReportText(low.host.children[6]),/темп/);
 });
 
 test("smart mode has one switch and never fabricates a graph before the first mix",async()=>{
@@ -1519,9 +1898,12 @@ test("smart mode has one switch and never fabricates a graph before the first mi
   smart.checked=true;smart.onchange();
   assert.equal(graph().length,0);
   assert.match(host.lastChild.textContent,/После первого сведения/);
-  assert.match(host.children[2].lastChild.textContent,/сама выбирает/);
-  assert.equal(host.children[2].children.length,2);
-  assert.equal(host.children[2].lastChild.children.length,0);
+  const [toggleRow,description,upcoming]=host.children[2].children;
+  assert.equal(toggleRow.firstChild.checked,true);
+  assert.match(description.textContent,/Luma выбирает длительность/);
+  assert.equal(description.children.length,0);
+  assert.equal(upcoming.textContent,"Показать текущую схему");
+  assert.equal(typeof upcoming.onclick,"function");
   const toggle=host.children[2].firstChild.firstChild;
   toggle.checked=false;toggle.onchange();
   assert.equal(get("fade-badge").textContent,"5 с");
@@ -1721,7 +2103,7 @@ test("The on-air overlap stays visible on B only for its actual playback occurre
   const now={...tracks[1],playlist_id:"p",kind:"playlist",eid:2,elapsed:6};
   const report={eid_in:2,rev:3,playlist_out:"p",url_out:"a",title_out:"Updated title",seconds:5,intro:5.5,
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
-  const data={"/api/state":{instance:4,rev:1,now,transition_rev:3,queue:[],notices:[]},
+  const data={"/api/state":{instance:4,rev:1,now,transition_rev:3,active_transition:{status:"mixing"},queue:[],notices:[]},
     "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
     "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,preview:report}};
   const {get,run}=await page("panel",data);
@@ -1729,11 +2111,23 @@ test("The on-air overlap stays visible on B only for its actual playback occurre
   await new Promise(resolve=>setImmediate(resolve));
   const list=get("pl-tracks");
   assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  run("S.paused=true;S.active_transition.status='mixing_paused';MixPreview.state(S)");
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  // A seek discards the overlap without changing the song ID or the historical report.
+  run("S.now.elapsed=6.1;S.active_transition.status='paused';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.children[1].pairButton["aria-pressed"],"true");
+  run("S.paused=false;S.active_transition.status='mixing';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
   run("MixPreview.clock(10.49)");
   assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
   run("MixPreview.clock(10.5)");
   assert.equal(list.children[1].pairButton["aria-pressed"],"true");
-  run("S.now.eid=3;MixPreview.state(S)");
+  run("S.now.elapsed=6;S.active_transition.status='prepared';MixPreview.state(S)");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.children[1].pairButton["aria-pressed"],"true");
+  run("S.now.eid=3;S.active_transition.status='mixing';MixPreview.state(S)");
   await new Promise(resolve=>setImmediate(resolve));
   assert.equal(list.children[1].pairButton["aria-pressed"],"true");
   run("lib.lists[0].smart_mix=false;renderLists()");
@@ -2067,15 +2461,15 @@ test("autosave serializes changed fields, flushes typing and keeps failed edits"
   theme.value="orbit";
   const first = theme.onchange();
   theme.value="panorama"; theme.onchange();
-  theme.value="poster"; theme.onchange();
+  theme.value="deck"; theme.onchange();
   likes.value="25"; likes.oninput();
   likes.value="120"; likes.oninput();
   assert.equal(posts.length,1);
   data["/api/settings"]={ok:true};
   done({ok:true});
   await first;
-  assert.equal(theme.value,"poster");
-  assert.deepEqual(posts,[{instance:5,widget_theme:"orbit"},{instance:5,widget_theme:"poster"}]);
+  assert.equal(theme.value,"deck");
+  assert.deepEqual(posts,[{instance:5,widget_theme:"orbit"},{instance:5,widget_theme:"deck"}]);
   await timers.get(500)();
   await likes.onchange();
   assert.deepEqual(posts.slice(2),[{instance:5,music_min_likes:120}]);
@@ -2107,18 +2501,27 @@ test("autosave serializes changed fields, flushes typing and keeps failed edits"
   assert.equal(posts.length,6);
 });
 
-test("client IDs are masked and existing rewards autosave without creating a new reward", async () => {
+test("client IDs are masked, explicitly saved and existing rewards autosave without creating a new reward", async () => {
   const state = {instance:5, rev:0, queue:[], notices:[]};
+  const twitch = {client_id:"old-id", login:"streamer", busy:false, rewards:[]};
   const {get,run,posts,timers} = await page("panel",{
-    "/api/state":state,"/api/settings":{ok:true},"/api/cmd":{ok:true}
+    "/api/state":state,"/api/twitch":twitch,"/api/settings":{ok:true},"/api/cmd":{ok:true}
   });
+  await run("loadTwitch()");
   const cid = get("tw-client-id");
   get("tw-reveal").onclick();
   assert.equal(cid.type,"text");
   cid.onblur();
   assert.equal(cid.type,"password");
   cid.value="test-id";
+  cid.oninput();
   await cid.onchange();
+  await run("flushEdits()");
+  await get("tw-login").onclick();
+  assert.equal(posts.length,0);
+  assert.ok(!get("tw-id-change").classList.contains("hidden"));
+  assert.equal(get("tw-login").disabled,true);
+  await get("tw-id-apply").onclick();
   assert.deepEqual(posts[0],{instance:5,client_id:"test-id"});
   assert.equal(get("tw-client-id").value,"test-id");
   get("tw-title").oninput();
@@ -2572,11 +2975,11 @@ test("canvas setup saves only the changed preference and clears a pasted OBS pas
   secret.oninput({inputType:"insertFromPaste"});
   await run("drainEdits()");
   assert.equal(secret.value,"");
-  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"test-key"});
+  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"test-key",expected_obs_port:4456});
   run("obsStatus('ready')");
   assert.equal(get("obs-setup").open,false);
   await get("obs-forget").onclick();
-  assert.deepEqual(posts.at(-1),{instance:7,obs_password:""});
+  assert.deepEqual(posts.at(-1),{instance:7,obs_password:"",expected_obs_port:4456});
 });
 
 test("stop list and Twitch sheets leave the dock and settings scroll position in place", async () => {
@@ -2986,7 +3389,62 @@ test("widget applies canvas anchor to the visible area and resets when OBS disco
   }
 });
 
-test("the dock gallery previews all nine designs without saving on hover or changing mode", async () => {
+test("the dock gallery cycles only the hovered or focused tile after a dwell", async () => {
+  const state={instance:17,rev:0,queue:[],notices:[],widget:"off",now:{eid:1,title:"Track",clip:true}};
+  const motion={matches:false};
+  const layouts=[];
+  const WidgetThemes={mount:host=>({
+    select(){}, art(){}, progress(){}, sound(){},
+    render(layout){ if (host.id!=="theme-preview") layouts.push(layout); }
+  })};
+  const {get,run,timers,posts}=await page("panel",{"/api/state":state},{WidgetThemes,matchMedia:()=>motion});
+  get("s-widget-theme").options=[{value:"island",textContent:"Островок"},{value:"deck",textContent:"Колода"}];
+  get("designs").onclick();
+  const [island,deck]=get("widget-gallery").children;
+  const sample=island.firstChild.firstChild.firstChild;
+  const hover=tile=>tile.onpointermove({pointerType:"mouse",clientX:5,clientY:5});
+  const fire=ms=>{
+    const callback=timers.get(ms);
+    timers.delete(ms);
+    callback();
+  };
+  assert.equal(sample.dataset.layout,"compact");
+  assert.equal(layouts.at(-1),"compact");
+  hover(deck);
+  const dwell=timers.get(650);
+  hover(deck);
+  assert.equal(timers.get(650),dwell);
+  assert.equal(layouts.at(-1),"compact");
+  fire(650);
+  assert.equal(layouts.at(-1),"expanded");
+  run("refreshGallery()");
+  assert.equal(layouts.at(-1),"expanded");
+  fire(2200);
+  assert.equal(layouts.at(-1),"clip");
+  assert.equal(sample.dataset.layout,"compact");
+  fire(2200);
+  assert.equal(layouts.at(-1),"compact");
+  fire(2200);
+  hover(island);
+  assert.equal(layouts.at(-1),"compact");
+  assert.ok(!timers.has(2200));
+  island.onpointerleave();
+  assert.ok(!timers.has(650));
+  run("S.now.clip=false");
+  island.matches=selector=>selector===":focus-visible";
+  island.onfocus();
+  fire(650);
+  assert.equal(sample.dataset.layout,"expanded");
+  fire(2200);
+  assert.equal(sample.dataset.layout,"compact");
+  island.onblur();
+  motion.matches=true;
+  hover(deck);
+  assert.ok(!timers.has(650) && !timers.has(2200));
+  assert.deepEqual(posts,[]);
+});
+
+test("the dock gallery previews every design without saving on hover or changing mode", async () => {
   const state = {instance:17,rev:0,queue:[],notices:[],widget:"off",widget_theme:"island"};
   const data = {"/api/state":state,"/api/settings":{ok:true}};
   const mounted = [];
@@ -3003,7 +3461,7 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.equal(gallery.parentElement,get("studio-pages"));
   assert.equal(run("galleryButton"),get("designs"));
   assert.equal(get("designs")["aria-expanded"],"true");
-  assert.equal(gallery.children.length,9);
+  assert.equal(gallery.children.length,17);
   const family = ["island","mist","glass"];
   assert.deepEqual(select.options.slice(0,3).map(option=>option.value),family);
   assert.deepEqual(gallery.children.slice(0,3).map(tile=>tile.dataset.design),family);
@@ -3019,15 +3477,31 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.match(get("menu-items").children[1].textContent,/закрыть OBS/);
   assert.deepEqual(posts,[]);
   get("menu").close();
-  assert.deepEqual(mounted,["panorama","poster","orbit","ticket","cassette","xp"]);
+  assert.deepEqual(mounted,["panorama","orbit","ticket","cassette","xp",
+    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass"]);
+  const pulseGlass=gallery.children.find(tile=>tile.dataset.design==="pulse_glass");
+  assert.ok(pulseGlass.classList.contains("locked"));
+  assert.equal(pulseGlass["aria-label"],"Пульс · Стекло");
   const orbit=gallery.children.find(tile=>tile.dataset.design==="orbit");
   assert.equal(orbit["aria-label"],"Орбита");
   assert.equal(gallery.firstChild["aria-pressed"],"true");
-  orbit.onpointermove({pointerType:"mouse",clientX:0,clientY:10});
-  assert.ok(parseFloat(orbit.style["--rx"])<0 && parseFloat(orbit.style["--ry"])<0);
-  orbit.onpointermove({pointerType:"mouse",clientX:99,clientY:1});
-  assert.ok(parseFloat(orbit.style["--rx"])>0 && parseFloat(orbit.style["--ry"])>0);
+  gallery.getBoundingClientRect=()=>({left:16,top:60,width:358,height:900});
+  orbit.getBoundingClientRect=orbit.firstChild.getBoundingClientRect=()=>({left:16,top:300,width:175,height:120});
+  orbit.onpointermove({pointerType:"mouse",clientX:16,clientY:420});
+  assert.equal(orbit.style["--lift"],"1.45");
+  assert.ok(parseFloat(orbit.style["--dx"])>0);
+  assert.equal(orbit.style["--rx"],"-8.5deg");
+  assert.equal(orbit.style["--ry"],"-11deg");
+  orbit.onpointermove({pointerType:"mouse",clientX:191,clientY:300});
+  assert.equal(orbit.style["--rx"],"8.5deg");
+  assert.equal(orbit.style["--ry"],"11deg");
   orbit.onpointerleave();
+  assert.equal(orbit.style["--rx"],"0deg");
+  assert.equal(orbit.style["--ry"],"0deg");
+  xp.getBoundingClientRect=()=>({left:199,top:60,width:175,height:120});
+  xp.onpointermove({pointerType:"mouse",clientX:310,clientY:125});
+  assert.ok(parseFloat(xp.style["--dx"])<0 && parseFloat(xp.style["--dy"])>0);
+  xp.onpointerleave();
   orbit.onpointermove({pointerType:"touch",clientX:50,clientY:3});
   assert.ok(!orbit.classList.contains("inspecting"));
   get("designs").onclick();
@@ -3045,8 +3519,10 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   assert.equal(orbit["aria-pressed"],"true");
   await orbit.onclick();
   assert.equal(posts.length,1);
-  assert.equal(mounted.length,6);
-  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"]]) {
+  assert.equal(mounted.length,14);
+  const deck=gallery.children.find(tile=>tile.dataset.design==="deck");
+  const pulseMist=gallery.children.find(tile=>tile.dataset.design==="pulse_mist");
+  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"]]) {
     get("designs").onclick();
     await tile.onclick();
     assert.deepEqual(posts.at(-1),{instance:17,widget_theme:theme});
@@ -3058,6 +3534,10 @@ test("the dock gallery previews all nine designs without saving on hover or chan
   get("designs").onclick();
   await glass.onclick();
   assert.deepEqual(posts.at(-1),{instance:17,widget_theme:"glass"});
+  get("designs").onclick();
+  assert.ok(!pulseGlass.classList.contains("locked"));
+  await pulseGlass.onclick();
+  assert.deepEqual(posts.at(-1),{instance:17,widget_theme:"pulse_glass"});
   get("designs").onclick();
   data["/api/state"]={...state,instance:18};
   await tick();
@@ -3297,8 +3777,8 @@ test("island keeps requesters separate from long artist names in playback and no
   assert.deepEqual(credit("sub"),["заказал",user]);
 });
 
-test("poster receives both cover slots even on queue-only updates during a notice",async()=>{
-  const state={instance:1,widget_theme:"poster",widget:"cover",poster_cards:[
+test("deck receives both cover slots even on queue-only updates during a notice",async()=>{
+  const state={instance:1,widget_theme:"deck",widget:"cover",poster_cards:[
     {thumbnail:"one.jpg",request:false},{thumbnail:"two.jpg",request:false}],
     now:{eid:11,session:11,playing:true,title:"Current",duration:20,elapsed:1}};
   const frames=[];
@@ -3343,7 +3823,7 @@ test("island retains the cover through loading and only animates a new song once
 test("stop list shows track titles, looks up missing names only on open and keeps the deletion key",async()=>{
   const entry="https://youtu.be/jirQpN2wr9A?si=123", known="https://soundcloud.com/artist/track";
   const data={"/api/state":{instance:5,rev:1,queue:[],notices:[]},
-    "/api/library":{instance:5,rev:1,lists:[],blacklist:["слово*",known,entry],blacklist_titles:{[known]:"Known"}},
+    "/api/library":{instance:5,rev:1,lists:[],blacklist:["AC/DC","слово*",known,entry],blacklist_titles:{[known]:"Known"}},
     "/api/cmd":{ok:true,title:"<Зомби апокалипсис>"}};
   const {get,posts,run}=await page("panel",data);
   const rows=get("bl-list"), label=i=>rows.children[i].children[1].firstChild;
@@ -3356,6 +3836,7 @@ test("stop list shows track titles, looks up missing names only on open and keep
   assert.equal(label(0).title,entry);
   assert.equal(label(1).textContent,"Known");
   assert.equal(label(2).textContent,"слово*");
+  assert.equal(label(3).textContent,"AC/DC");
   run("renderBlacklist()");
   assert.equal(posts.length,1);
   await rows.firstChild.lastChild.firstChild.onclick();
@@ -3488,7 +3969,7 @@ test("island variants distinguish pause from seeking and show an in-place reject
 test("Orbit, Ticket and Cassette animate only visible elements during compact orders", () => {
   const source = readFileSync(join(__dirname,"../web/widget-motion.js"),"utf8");
   const motion = vm.runInNewContext(source + "\nWidgetMotion");
-  for (const theme of [2,3,4]) {
+  for (const theme of [1,2,3]) {
     for (const compact of [false,true]) {
       const active = [];
       const part = selector => ({animate(){active.push(selector);}});
@@ -3498,10 +3979,387 @@ test("Orbit, Ticket and Cassette animate only visible elements during compact or
       const accents = active.filter(s=>!s.startsWith("card "));
       if (compact) {
         assert.deepEqual(accents,[]);
-        assert.equal(new Set(active).size,theme===4 ? 3 : 2);
+        assert.equal(new Set(active).size,theme===3 ? 3 : 2);
       } else {
-        assert.deepEqual(accents,[[".radial",".stub",".reel i"][theme-2]]);
+        assert.deepEqual(accents,[[".radial",".stub",".reel i"][theme-1]]);
       }
     }
   }
+});
+
+test("large playlist estimates the chosen scope before starting",async()=>{
+  const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:240}));
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",tracks}]},
+    "/api/harmonic":{state:"idle"},
+    "/api/cmd":{ok:true,total:100,cached:40,new_scans:60,eta_low:120,eta_high:720}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const controls=get("mix-order").firstChild;
+  const fields=controls.lastChild.firstChild.lastChild;
+  const mode=fields.firstChild,scope=fields.lastChild;
+  assert.equal(mode.value,"tracks");
+  assert.equal(scope.value,"100");
+  assert.equal(posts.at(-1).cmd,"harmonic_plan");
+  assert.match(controls.lastChild.lastChild.textContent,/100 \/ 500/);
+  data["/api/cmd"]={ok:true,total:73,cached:40,new_scans:33,eta_low:66,eta_high:396};
+  scope.value="73";scope.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"73");
+  assert.match(controls.lastChild.lastChild.textContent,/73 \/ 500/);
+  scope.value="";scope.oninput();assert.equal(controls.firstChild.disabled,true);
+  scope.onchange();
+  assert.equal(controls.firstChild.disabled,true);
+  data["/api/cmd"]={ok:false,error:"Fewer than two tracks fit this limit."};
+  mode.value="hours";mode.onchange();await wait();
+  assert.equal(controls.firstChild.disabled,true);
+  assert.match(controls.lastChild.lastChild.textContent,/Fewer than two/);
+  data["/api/cmd"]={ok:true,total:112,cached:40,new_scans:72,eta_low:144,eta_high:864};
+  scope.value="7,5";scope.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"7.5h");
+  assert.match(controls.lastChild.lastChild.textContent,/112 \/ 500/);
+  assert.equal(controls.firstChild.disabled,false);
+  data["/api/cmd"]={ok:true,total:500,cached:40,new_scans:460,eta_low:920,eta_high:5520};
+  mode.value="all";mode.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"all");
+  assert.ok(scope.classList.contains("hidden"));
+  assert.match(controls.lastChild.lastChild.textContent,/500 \/ 500/);
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:500,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"all",expected_total:500});
+});
+
+
+test("player shows actual transition zones and clears stale markers",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:100,elapsed:1,playing:true,
+    transition:{entry:[0,1.5,0],exit:[91.7,100,2.1],blending:true}}};
+  const {get,tick}=await page("panel",{"/api/state":state});
+  assert.equal(parseFloat(get("np-entry-zone").style.width),1.5);
+  assert.ok(Math.abs(parseFloat(get("np-exit-zone").style.left)-91.7)<1e-8);
+  assert.match(get("np-entry-label").textContent,/1,5/);
+  assert.match(get("np-exit-label").textContent,/6,2/);
+  assert.match(get("np-exit-label").textContent,/\u22122,1/);
+  assert.ok(Math.abs(parseFloat(get("np-exit-zone").style.getPropertyValue("--cut"))-2.1/8.3*100)<1e-8);
+  assert.ok(!get("np-transition").classList.contains("hidden"));
+  state.now={eid:2,duration:100,elapsed:0,playing:true};
+  await tick();
+  assert.ok(get("np-entry-zone").classList.contains("hidden"));
+  assert.ok(get("np-exit-zone").classList.contains("hidden"));
+  assert.ok(get("np-transition").classList.contains("hidden"));
+});
+
+test("manual transition slider is separate from the automatic duration",async()=>{
+  const {host,get}=await transitionPanel(null);
+  const automatic=host.firstChild.lastChild.lastChild;
+  const manual=host.children[1].children[1].lastChild;
+  assert.equal(Number(automatic.value),5000);
+  assert.equal(Number(manual.value),1500);
+  assert.equal(Number(manual.max),3000);
+  manual.value=2300;manual.oninput();
+  assert.equal(Number(automatic.value),5000);
+  assert.equal(get("fade-badge").textContent,"5 \u0441");
+  const checkbox=host.children[1].firstChild.firstChild;
+  checkbox.checked=false;checkbox.onchange();
+  assert.equal(host.children[1].children.length,2);
+});
+
+test("transition forecast stays visible and upgrades without preview requests",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:180,elapsed:1,playing:true,
+    transition:{entry:[0,4.5,1],exit:[168,180,0],exit_state:"estimate",blending:false}}};
+  const {get,tick,posts}=await page("panel",{"/api/state":state});
+  const exit=get("np-exit-zone"),entry=get("np-entry-zone"),label=get("np-exit-label");
+  assert.ok(exit.classList.contains("estimate"));
+  assert.match(label.textContent,/\u0434\u043e 12,0/);
+  const oldWidth=entry.style.width;
+  for(const time of [70,20]){
+    state.now.elapsed=time;
+    await tick();
+    assert.ok(!exit.classList.contains("hidden"));
+    assert.equal(entry.style.width,oldWidth);
+  }
+  state.now.transition.exit=[169,180,3];
+  state.now.transition.exit_state="prepared";
+  await tick();
+  assert.ok(!exit.classList.contains("estimate"));
+  assert.ok(!exit.classList.contains("hidden"));
+  assert.match(label.textContent,/8,0.*\u22123,0/);
+  state.now.transition.exit_state="live";
+  await tick();
+  assert.equal(entry.style.width,oldWidth);
+  assert.ok(!posts.some(p=>["mix_preview","transition_preview","play_transition"].includes(p.cmd)));
+});
+
+test("volume card enables the real crossfade setting and discards disabled plans",async()=>{
+  const pair={key:"same",title_out:"A",title_in:"B",status:"pending",ready:false};
+  const state={instance:22,rev:3,queue:[],notices:[],crossfade_seconds:0,active_transition:pair};
+  const data={"/api/state":state,"/api/settings":{ok:false,error:"Save failed"}};
+  const {get,posts,tick}=await page("panel",data);
+  const graph=get("active-transition-panel");
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await get("mix-graph-toggle").onclick();
+  assert.equal(graph.firstChild.firstChild.textContent,"A");
+  assert.equal(graph.lastChild.firstChild.textContent,"B");
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  assert.doesNotMatch(mixReportText(graph),/Ожидаем/);
+  const enable=graph.children[1].firstChild.lastChild;
+  assert.equal(enable.role,"switch");
+  enable.checked=true;
+  await enable.onchange();
+  assert.ok(!enable.checked && !enable.getAttribute("aria-disabled"));
+  assert.equal(get("toasts").lastChild.textContent,"Save failed");
+  const body={instance:22,crossfade_seconds:5};
+  assert.deepEqual(posts,[body]);
+  data["/api/settings"]={ok:true};
+  enable.checked=true;
+  await enable.onchange();
+  assert.deepEqual(posts,[body,body]);
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  state.crossfade_seconds=5;
+  await tick();
+  assert.match(mixReportText(graph),/Ожидаем расчёт/);
+  assert.equal(get("fade-badge").textContent,"Авто");
+
+  const preview={title_out:"A",title_in:"B",seconds:3,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+  state.active_transition={...pair,key:"ready",ready:true,status:"prepared",plan_revision:"plan"};
+  const result={ok:true,transition:{...state.active_transition,preview}};
+  data["/api/cmd"]=result;
+  await tick();await wait();
+  assert.equal(graph.children[1].classList.contains("active-mix-chart"),true);
+  state.crossfade_seconds=0;
+  await tick();
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  assert.equal(posts.length,3);
+  let release;
+  data["/api/cmd"]=new Promise(resolve=>release=resolve);
+  state.crossfade_seconds=8;
+  await tick();await wait();
+  assert.equal(posts.length,4);
+  state.crossfade_seconds=0;
+  await tick();
+  release(result);await wait();
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+});
+
+test("volume card switches to the actual next crossfade and ignores stale reports",async()=>{
+  const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:180,title:"A"},
+    active_transition:{key:"A-B-wait",status:"pending",title_out:"A",title_in:"B",ready:false}};
+  const data={"/api/state":state};
+  const {get,tick,posts,run}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  const graph=get("active-transition-panel"),button=get("mix-graph-toggle");
+  assert.ok(!get("mixpanel").classList.contains("hidden"));
+  await button.onclick();
+  assert.ok(get("mixpanel").classList.contains("hidden"));
+  assert.ok(!graph.classList.contains("hidden"));
+  assert.equal(graph.firstChild.firstChild.textContent,"A");
+  assert.equal(graph.lastChild.firstChild.textContent,"B");
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+  state.active_transition={...state.active_transition,key:"A-B-files",reason:"files"};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/Ожидаем загрузку аудио/);
+  state.active_transition={...state.active_transition,key:"A-B-gain",reason:"gain"};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/Измеряем громкость треков/);
+  state.active_transition={...state.active_transition,key:"A-B-unavailable",status:"awaiting_live",reason:""};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/расчёт при переходе/);
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+  const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",bass_focus:true,
+    envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+  state.active_transition={...state.active_transition,key:"A-B-ready",status:"prepared",ready:true,plan_revision:"pair:1"};
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview}};
+  await tick();await wait();
+  assert.equal(graph.children[0].firstChild.textContent,"A");
+  assert.equal(graph.children[2].firstChild.textContent,"B");
+  assert.match(mixReportText(graph.lastChild),/\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430/);
+  assert.match(mixReportText(graph.lastChild),/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430/);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u0440\u0435\u0434\u0432\u0430\u0440\u0438\u0442\u0435\u043b\u044c\u043d\u044b\u0439/);
+  const requests=posts.filter(p=>p.cmd==="active_transition").length;
+  state.active_transition={...state.active_transition,key:"A-B-live",status:"live"};
+  data["/api/cmd"]={ok:false,error:"unexpected graph request"};
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u043e\u0434\u0442\u0432\u0435\u0440\u0436\u0434/);
+  state.active_transition={...state.active_transition,key:"A-B-paused",status:"paused"};
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  assert.match(mixReportText(graph.lastChild),/\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435/);
+  state.active_transition={...state.active_transition,key:"A-B-seek",status:"prepared"};
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  assert.equal(graph.children[2].firstChild.textContent,"B");
+  state.now.elapsed=10;await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  state.now={eid:2,duration:180,title:"B",elapsed:2,playing:true};
+  state.active_transition={...state.active_transition,key:"A-B-mixing",status:"mixing",cursor:{elapsed:1,span:4,advance:0}};
+  await tick();await wait();
+  assert.equal(graph.children[0].firstChild.textContent,"A");
+  assert.equal(graph.children[2].firstChild.textContent,"B");
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  let line=graph.children[1].children[1];
+  assert.equal(line.style.transform,"translate3d(19.5000%,0,0)");
+  run("Studio.clock(2.5,true)");
+  assert.equal(line.style.transform,"translate3d(29.2500%,0,0)");
+  // Individual animation frames change only the cursor, never fetch or
+  // redraw the static plot.
+  const canvas=graph.children[1].firstChild;
+  for(let i=1;i<=30;i++)run("Studio.clock("+(2.5+i/60)+",true)");
+  assert.equal(line.style.transform,"translate3d(39.0000%,0,0)");
+  assert.equal(graph.children[1].firstChild,canvas);
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,requests);
+  state.now.elapsed=3;state.now.playing=false;state.paused=true;
+  state.active_transition={...state.active_transition,key:"A-B-mixing-paused",status:"mixing_paused",cursor:{elapsed:2,span:4,advance:0}};
+  await tick();await wait();
+  line=graph.children[1].children[1];
+  run("Studio.clock(15,false)");
+  assert.equal(line.style.transform,"translate3d(39.0000%,0,0)");
+  state.paused=false;
+  state.now={eid:2,duration:180,title:"B"};
+  state.active_transition={key:"B-C-wait",status:"pending",title_out:"B",title_in:"C",ready:false};
+  await tick();await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"B");
+  assert.equal(graph.lastChild.firstChild.textContent,"C");
+  let release;
+  state.active_transition={...state.active_transition,key:"B-C-ready",status:"prepared",ready:true};
+  const old=state.active_transition;
+  data["/api/cmd"]=new Promise(resolve=>release=resolve);
+  await tick();await wait();
+  state.now={eid:3,duration:180,title:"C"};
+  state.active_transition={key:"C-D-ready",status:"prepared",title_out:"C",title_in:"D",ready:true};
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview:{...preview,title_out:"C",title_in:"D"}}};
+  await tick();await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"C");
+  release({ok:true,transition:{...old,preview:{...preview,title_out:"B",title_in:"C"}}});
+  await wait();
+  assert.equal(graph.firstChild.firstChild.textContent,"C");
+  assert.equal(graph.children[2].firstChild.textContent,"D");
+  state.active_transition={...state.active_transition,key:"C-D-retry",ready:true};
+  data["/api/cmd"]={ok:false,error:"temporary error"};
+  await tick();await wait();
+  assert.equal(typeof graph.lastChild.onclick,"function");
+  const failedRequests=posts.filter(p=>p.cmd==="active_transition").length;
+  await tick();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,failedRequests);
+  data["/api/cmd"]={ok:true,transition:{...state.active_transition,preview:{...preview,title_out:"C",title_in:"D"}}};
+  await graph.lastChild.onclick();
+  assert.equal(graph.children[2].firstChild.textContent,"D");
+  assert.ok(!posts.some(p=>["mix_preview","play_transition","transition_preview"].includes(p.cmd)));
+  await button.onclick();
+  assert.ok(graph.classList.contains("hidden"));
+  assert.ok(!get("mixpanel").classList.contains("hidden"));
+});
+
+test("the fade settings shortcut opens the current graph on the player",async()=>{
+  const {host,get,run,tick,posts,data}=await transitionPanel();
+  const state={...data["/api/state"],active_transition:{key:"blocked",status:"no_overlap",
+    reason:"repeat",title_out:"A",title_in:"A",ready:false}};
+  data["/api/state"]=state;
+  await tick();
+  const shortcut=host.children[2].lastChild;
+  assert.equal(typeof shortcut.onclick,"function");
+  await shortcut.onclick();
+  assert.equal(run("tab"),"now");
+  assert.equal(run("sheet.open"),false);
+  assert.ok(get("mixpanel").classList.contains("hidden"));
+  assert.ok(!get("active-transition-panel").classList.contains("hidden"));
+  assert.equal(get("active-transition-panel").firstChild.firstChild.textContent,"A");
+  assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
+});
+
+test("small playlists can opt into a custom scope and retry failed estimates",async()=>{
+  const tracks=Array.from({length:12},(_,i)=>({url:String(i),duration:180}));
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Small",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":{ok:false,error:"offline"}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const root=get("mix-order"),controls=root.firstChild;
+  assert.equal(controls.children.length,1);
+  assert.equal(posts.length,0);
+  await root.lastChild.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).scope,"all");
+  assert.equal(controls.firstChild.disabled,true);
+  data["/api/cmd"]={ok:true,total:12,new_scans:0,eta_low:0,eta_high:0};
+  await controls.lastChild.lastChild.lastChild.onclick();await wait();
+  assert.equal(controls.firstChild.disabled,false);
+  const fields=controls.lastChild.firstChild.lastChild;
+  data["/api/cmd"]={ok:true,total:12,new_scans:0,eta_low:0,eta_high:0};
+  fields.firstChild.value="tracks";fields.firstChild.onchange();await wait();
+  data["/api/cmd"]={ok:true,total:5,new_scans:0,eta_low:0,eta_high:0};
+  fields.lastChild.value="5";fields.lastChild.onchange();await wait();
+  assert.equal(posts.at(-1).scope,"5");
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:1,total:5,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"5",expected_total:5});
+});
+
+test("Twitch rejects fractional reward fields and uses the displayed player and session for every write", async () => {
+  const ref = {instance:7,session_id:9};
+  const snapshot = {...ref,login:"A",client_id:"client",rewards:[]};
+  const data = {"/api/state":{instance:7,rev:1,queue:[],notices:[]},
+    "/api/twitch":snapshot,"/api/cmd":{ok:true}};
+  const {get,run,posts} = await page("panel",data);
+  await run("loadTwitch()");
+  get("tw-title").value = "Song";
+  for (const [cost,cd] of [["500.5","1"],["500","1.5"],["500","604801"],["0","1"],["","1"],["500",""]]) {
+    get("tw-cost").value = cost;
+    get("tw-cd").value = cd;
+    await get("tw-save").onclick();
+    assert.equal(posts.length,0);
+    assert.match(get("toasts").lastChild.textContent,/Проверьте название/);
+  }
+  get("tw-cost").value = "500";
+  get("tw-cd").value = "60";
+  await get("tw-save").onclick();
+  assert.deepEqual(posts[0],{cmd:"tw_create",...ref,title:"Song",cost:500,cooldown:60,prompt:""});
+  data["/api/twitch"] = {...snapshot,instance:8,session_id:10,login:"B"};
+  await run("loadTwitch()");
+  assert.equal(run("tw.login"),"A");
+  await get("tw-logout").onclick();
+  assert.deepEqual(posts[1],{cmd:"tw_logout",...ref});
+});
+
+test("Twitch switches, removed rewards and failed edits leave the editor reusable", async () => {
+  const reward = {id:"r",title:"Old",cost:500,cooldown:60,prompt:"private draft"};
+  const data = {"/api/state":{instance:7,rev:1,queue:[],notices:[]},
+    "/api/twitch":{instance:7,session_id:9,login:"A",rewards:[reward]},
+    "/api/cmd":{ok:false,error:"Награда не найдена"}};
+  const {get,run,posts,timers} = await page("panel",data);
+  get("tw-form").scrollIntoView = () => {};
+  const edit = () => {
+    run("editReward(tw.rewards[0])");
+    get("tw-title").value = "Changed";
+    get("tw-title").oninput();
+  };
+  await run("loadTwitch()");
+  edit();
+  assert.ok(timers.has(700));
+  data["/api/twitch"] = {...data["/api/twitch"],session_id:10,login:"B",rewards:[{...reward,id:"b"}]};
+  await run("loadTwitch()");
+  await run("flushEdits()");
+  assert.equal(posts.length,0);
+  assert.equal(timers.has(700),false);
+  assert.equal(run("editRid"),null);
+  assert.equal(get("tw-save").classList.contains("hidden"),false);
+  assert.equal(get("tw-prompt").value,"");
+  edit();
+  await timers.get(700)();
+  assert.equal(posts[0].rid,"b");
+  assert.equal(posts[0].session_id,10);
+  assert.equal(posts[0].instance,7);
+  assert.equal(get("tw-cancel").textContent,"Отменить");
+  const retry = get("reward-status-retry").onclick;
+  await get("tw-cancel").onclick();
+  assert.equal(get("tw-title")["aria-invalid"],undefined);
+  assert.equal(run('edits.has("reward")'),false);
+  await retry();
+  assert.equal(posts.length,1);
+  edit();
+  data["/api/twitch"] = {...data["/api/twitch"],rewards:[]};
+  await run("loadTwitch()");
+  assert.equal(run("editRid"),null);
+  assert.equal(run('edits.has("reward")'),false);
+  assert.equal(get("tw-save").classList.contains("hidden"),false);
+  assert.equal(posts.length,1);
 });

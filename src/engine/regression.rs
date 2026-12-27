@@ -284,6 +284,7 @@ async fn nested_interruptions_resume_each_song_unless_its_position_was_cancelled
                     item,
                     task: tokio::spawn(async {}),
                     promoted: tokio::sync::watch::channel(false).0,
+                    cached_once: false,
                 });
                 e.command(&json!({"cmd":"pl_play","id":pid,"url":track(1)["url"]}));
                 assert_eq!(e.current.as_ref().unwrap().meta, track(1));
@@ -728,6 +729,34 @@ fn interrupted_order_keeps_position_and_seek_to_end_is_not_a_full_play() {
 }
 
 #[tokio::test]
+async fn replaying_part_of_a_short_request_cannot_pay_for_skipped_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut replies) = App::new(dir.path());
+    for (n, segments, paid) in [
+        (1, [(0., 3), (0., 3), (5., 1)], false),
+        (2, [(0., 3), (2., 2), (4., 2)], true),
+        (3, [(3., 3), (0., 3), (5., 1)], true),
+    ] {
+        {
+            let mut e = app.inner.lock();
+            enqueue(&mut e, n);
+            e.take_next();
+            e.current.as_mut().unwrap().meta["duration"] = json!(6.);
+        }
+        for (start, seconds) in segments {
+            let playback = {
+                let mut e = app.inner.lock();
+                e.command(&json!({"cmd":"seek","t":start}));
+                e.meter()
+            };
+            playback.test_mirror(seconds, 1).await;
+        }
+        app.inner.lock().finish(true);
+        assert_eq!(replies.try_recv().unwrap(), (n.to_string(), paid));
+    }
+}
+
+#[tokio::test]
 async fn completed_orders_count_only_audio_sent_to_the_stream() {
     let dir = tempfile::tempdir().unwrap();
     let (app, mut replies) = App::new(dir.path());
@@ -763,6 +792,25 @@ async fn completed_orders_count_only_audio_sent_to_the_stream() {
     after.test_mirror(1, 1).await;
     app.inner.lock().finish(true);
     assert_eq!(replies.try_recv().unwrap(), ("3".into(), false));
+    // The lagging mirror sent a suffix of the first four seconds, not the
+    // first second. Replaying everything after 1s cannot restore that gap.
+    let before = {
+        let mut e = app.inner.lock();
+        enqueue(&mut e, 4);
+        e.take_next();
+        e.current.as_mut().unwrap().meta["duration"] = json!(6.);
+        e.meter()
+    };
+    before.test_mirror(4, 100).await;
+    assert_eq!(before.heard(), 1.);
+    let after = {
+        let mut e = app.inner.lock();
+        e.command(&json!({"cmd":"seek","t":1.}));
+        e.meter()
+    };
+    after.test_mirror(5, 1).await;
+    app.inner.lock().finish(true);
+    assert_eq!(replies.try_recv().unwrap(), ("4".into(), false));
     assert!(replies.try_recv().is_err());
 }
 
@@ -847,10 +895,22 @@ fn switching_proxy_invalidates_signed_streams() {
         Origin::Order("o".into()),
         "https://example.com/song".into(),
     );
+    let mut cached = entry.track().unwrap().clone();
     e.orders.push_back(entry);
     e.s["music_proxy"] = json!("http://127.0.0.1:8001");
     e.refresh_route();
     assert!(e.orders[0].track().is_none());
+    let track = Arc::get_mut(&mut cached).unwrap();
+    track.video = Some(track.audio.clone());
+    e.take_next();
+    let current = e.current.as_ref().unwrap();
+    current.remember_stream(&cached, &e.s);
+    assert!(current.track().is_none());
+    // Even a late completion on the former route cannot publish its video.
+    assert!(current.ready.set(Ok(cached)).is_ok());
+    assert_eq!(e.now(false).unwrap()["clip"], false);
+    e.s["music_proxy"] = json!("");
+    assert_eq!(e.now(false).unwrap()["clip"], true);
 }
 
 #[tokio::test]
@@ -899,7 +959,7 @@ async fn tighter_limits_refund_a_queued_priority_order_before_interrupting_the_p
         e.lib.add(&pid, vec![track(1)]);
         e.take_next();
         let url = "http://127.0.0.1:9/song.wav";
-        let song = local(&mut e, Origin::Replay, url.into());
+        let song = local(&mut e, Origin::Replay(None), url.into());
         e.received("one", "viewer", url);
         e.commit_order(
             "one".into(),

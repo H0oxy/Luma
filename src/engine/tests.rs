@@ -14,7 +14,7 @@ fn enqueue(e: &mut Engine, n: u8) -> u64 {
 }
 
 #[test]
-fn poster_preserves_slots_priority_and_privacy_without_advancing() {
+fn deck_preserves_slots_priority_and_privacy_without_advancing() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());
     let mut e = app.inner.lock();
@@ -25,10 +25,12 @@ fn poster_preserves_slots_priority_and_privacy_without_advancing() {
     e.lib.add(&pid, vec![track(1), song, track(3)]);
     e.take_next();
     assert!(e.widget_snapshot().get("poster_cards").is_none());
-    e.s["widget_theme"] = json!("poster");
     let empty = json!({"thumbnail":"","request":false});
     let next = json!({"thumbnail":"https://example.com/song.jpg","request":false});
-    assert_eq!(e.widget_snapshot()["poster_cards"], json!([next, empty]));
+    for theme in ["jelly", "deck"] {
+        e.s["widget_theme"] = json!(theme);
+        assert_eq!(e.widget_snapshot()["poster_cards"], json!([next, empty]));
+    }
     enqueue(&mut e, 4);
     e.orders[0].origin = Origin::Manual;
     e.orders[0].meta["thumbnail"] = json!("file:///private");
@@ -105,6 +107,7 @@ async fn second_click_releases_the_previous_priority_slot_without_consuming_the_
             item,
             task: tokio::spawn(std::future::pending()),
             promoted: tokio::sync::watch::channel(false).0,
+            cached_once: false,
         });
     }
     assert!(e.skip_live());
@@ -139,6 +142,7 @@ async fn priority_request_promotes_its_lookup_and_cancels_the_rest() {
                 item,
                 task: tokio::spawn(std::future::pending()),
                 promoted,
+                cached_once: false,
             });
             rx
         };
@@ -393,6 +397,89 @@ fn interrupted_playlist_resumes_and_controls_invalidate_decoder() {
     e.command(&json!({"cmd":"back"}));
     assert_eq!(e.snapshot()["now"]["kind"], "replay");
     assert_eq!(e.snapshot()["now"]["title"], "Song 1");
+}
+
+#[test]
+fn previous_after_intro_trim_restarts_personal_successor_but_keeps_paid_credit() {
+    for kind in ["playlist", "manual", "paid"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        e.s["orders_first"] = json!(false);
+        let pid = e.lib.active.clone();
+        if kind == "playlist" {
+            e.lib.add(&pid, vec![track(1), track(2)]);
+        }
+        let old_origin = if kind == "playlist" {
+            Origin::Playlist(pid.clone())
+        } else {
+            Origin::Manual
+        };
+        let current_origin = match kind {
+            "playlist" => Origin::Playlist(pid.clone()),
+            "paid" => Origin::Order("paid".into()),
+            _ => Origin::Manual,
+        };
+        let old = e.entry(old_origin, track(1), String::new());
+        let mut current = e.entry(current_origin, track(2), String::new());
+        current.heard = 1.5;
+        current.gain = Some(0.);
+        current.live_gain = Some(crate::audio::LiveGain::default());
+        let id = current.id;
+        e.previous.push_back(old);
+        // Intro trimming starts the source at 6s, but the listener has
+        // only just entered this recording. Previous is not Restart.
+        e.select_entry(current, 6.);
+        e.entry_mix = Some((0., 10., 6.));
+        e.paused = false;
+        e.command(&json!({"cmd":"back"}));
+        assert_eq!(e.current.as_ref().unwrap().url(), string(&track(1), "url"));
+        assert_eq!(e.current.as_ref().unwrap().heard, 0.);
+        assert_eq!(e.position, 0.);
+        let replay = &e.current.as_ref().unwrap().origin;
+        assert!(
+            matches!(replay, Origin::Replay(p) if p.as_ref() == (kind == "playlist").then_some(&pid))
+        );
+        let next = e.lookahead().into_iter().next().unwrap();
+        assert_eq!(next.id, id);
+        if kind == "paid" {
+            assert_eq!(next.resume_at, 6.);
+            assert_eq!(next.heard, 1.5);
+            assert!(next.live_gain.is_some());
+        } else {
+            assert_eq!(next.resume_at, 0.);
+            assert_eq!(next.heard, 0.);
+            assert!(next.gain.is_none());
+            assert!(next.live_gain.is_none());
+        }
+    }
+}
+
+#[tokio::test]
+async fn previous_restarts_after_listening_inside_a_previously_trimmed_intro() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let playback = {
+        let mut e = app.inner.lock();
+        let old = e.entry(Origin::Manual, track(1), String::new());
+        e.previous.push_back(old);
+        let song = e.entry(Origin::Manual, track(2), String::new());
+        e.select_entry(song, 6.);
+        e.mark_entry_mix(6., true);
+        e.paused = false;
+        e.command(&json!({"cmd":"seek","t":0.}));
+        e.meter()
+    };
+    playback.test_mirror(5, 1).await;
+    let mut e = app.inner.lock();
+    e.command(&json!({"cmd":"pause"}));
+    assert_eq!(e.elapsed(), 5.);
+    assert_eq!(e.entry_mix.unwrap().2, 6.);
+    e.command(&json!({"cmd":"back"}));
+    assert_eq!(e.current.as_ref().unwrap().url(), string(&track(2), "url"));
+    assert_eq!(e.position, 0.);
+    e.command(&json!({"cmd":"back"}));
+    assert_eq!(e.current.as_ref().unwrap().url(), string(&track(1), "url"));
 }
 
 #[test]
@@ -937,7 +1024,40 @@ async fn check_recovery(duration: f64) {
 
 #[path = "latency.rs"]
 mod latency;
+#[path = "navigation.rs"]
+mod navigation;
 #[path = "regression.rs"]
 mod regression;
 #[path = "switching.rs"]
 mod switching;
+
+#[tokio::test]
+async fn evicted_prefetch_is_reopened_but_a_never_ready_lookup_is_not_retried_on_each_wake() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    e.lib.add(&pid, vec![track(1), track(2), track(3)]);
+    e.take_next();
+    e.paused = false;
+    e.s["prefetch_count"] = json!(3);
+    let next = e.lookahead();
+    for (i, item) in next.iter().take(2).cloned().enumerate() {
+        e.upcoming.push(Preload {
+            item,
+            task: tokio::spawn(async {}),
+            promoted: tokio::sync::watch::channel(false).0,
+            cached_once: i == 0,
+        });
+    }
+    let old = e.upcoming.iter().map(|j| j.task.id()).collect::<Vec<_>>();
+    e.prefetch_next();
+    assert_ne!(e.upcoming[0].task.id(), old[0]);
+    assert_eq!(e.upcoming[1].task.id(), old[1]);
+    let refreshed = e.upcoming[0].task.id();
+    e.prefetch_next();
+    assert_eq!(e.upcoming[0].task.id(), refreshed);
+    for job in e.upcoming.drain(..) {
+        job.task.abort();
+    }
+}

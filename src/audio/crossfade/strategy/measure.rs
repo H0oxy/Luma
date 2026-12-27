@@ -26,6 +26,10 @@ impl Energy {
         self.high / self.power().max(1.)
     }
 
+    pub fn centre_fraction(&self) -> f32 {
+        (self.centre / self.mid.max(1.)).clamp(0., 1.)
+    }
+
     pub fn foreground(&self) -> bool {
         self.centre > 0.79 * self.mid && self.mid > 0.25 * self.power() && self.mid > 120. * 120.
     }
@@ -62,7 +66,7 @@ impl Energy {
 
 #[derive(Default)]
 pub(super) struct Bands {
-    low: [f32; 2],
+    pub(super) low: [f32; 2],
     top: [f32; 2],
 }
 

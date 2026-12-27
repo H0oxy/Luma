@@ -4,7 +4,7 @@ use super::{Engine, Json, Server, Value, error, json, response, restarted, text}
 use crate::{
     audio::{
         LiveGain,
-        crossfade::{CueHints, Plan, Reference, render_preview},
+        crossfade::{CueHints, PairInputs, Plan, Reference, render_preview_with_cues},
         pcm_bytes, pcm_time,
     },
     engine::AutoSource,
@@ -23,6 +23,9 @@ mod tests;
 struct Pair {
     rows: [Value; 2],
     settings: Value,
+    // A background measurement can change the plan without editing either row.
+    intro: f64,
+    outro: f64,
 }
 
 impl Pair {
@@ -39,17 +42,81 @@ impl Pair {
         }
         let mut settings = Server::route(e);
         settings["normalize"] = e.s["normalize"].clone();
+        settings["crossfade_gapless"] = e.s["crossfade_gapless"].clone();
         settings["blacklist"] = e.s["blacklist"].clone();
         Some(Self {
             rows: [from.clone(), to.clone()],
             settings,
+            intro: e.playlist_edge_hint(to, true),
+            outro: e.playlist_edge_hint(from, false),
         })
+    }
+
+    fn hints(&self) -> CueHints {
+        let [a, b] = &self.rows;
+        CueHints {
+            preserve_edges: self.settings["crossfade_gapless"] == false,
+            deep_entry: true,
+            reference: Reference::pair(a, b),
+            intro: self.intro,
+            outro: self.outro,
+            ..Default::default()
+        }
     }
 }
 
 struct Ready {
     sources: [AutoSource; 2],
     plan: Plan,
+    interval_revision: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+enum Reuse {
+    OtherPair,
+    Expired,
+    Display,
+    Play,
+}
+
+fn reuse(
+    cached: &Pair,
+    requested: &Pair,
+    saved: Option<u64>,
+    current: Option<u64>,
+    play: bool,
+) -> Reuse {
+    if cached != requested {
+        Reuse::OtherPair
+    } else if saved != current {
+        Reuse::Expired
+    } else if play {
+        Reuse::Play
+    } else {
+        Reuse::Display
+    }
+}
+
+impl Ready {
+    // Pausing may clear the lookahead. Check the actual decoder inputs,
+    // without requiring the same speculative job to survive the click.
+    fn inputs_current(&self, pair: &Pair, cache: &Cache, inputs: &PairInputs) -> bool {
+        (0..2).all(|i| {
+            let source = &self.sources[i];
+            let row = &pair.rows[i];
+            let key = store::url_key(text(&row["url"]));
+            source.live_gain.is_none()
+                && inputs.gains[i] == source.source.gain
+                && source.source.local.as_ref().is_some_and(|file| {
+                    inputs.files[i].ptr_eq(&Arc::downgrade(file))
+                        && cache
+                            .file(&key)
+                            .is_some_and(|entry| Arc::ptr_eq(&entry.path, file))
+                })
+                && (pair.settings["normalize"] != true
+                    || cache.gain(&key) == Some(source.source.gain))
+        })
+    }
 }
 
 // Keep at most one graph's pipes hot for a short time. Foreground
@@ -176,6 +243,8 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
     }
     let play = d["cmd"] == "play_transition";
     let previews = &server.previews;
+    let hints = pair.hints();
+    let lookup = |e: &Engine| e.prepared_mix(a, b, hints);
     let (generation, mut newer, prepared) = {
         let mut e = server.app.inner.lock();
         if Pair::select(&e, d).as_ref() != Some(&pair) {
@@ -183,26 +252,47 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         }
         // A click pauses playback, which clears the queue lookahead.
         // Capture the immutable plan before that cancellation.
-        let prepared = e.prepared_mix(
-            a,
-            b,
-            CueHints {
-                reference: Reference::pair(a, b),
-                intro: b["mix_intro"].as_f64().unwrap_or_default(),
-                outro: a["mix_outro"].as_f64().unwrap_or_default(),
-                ..Default::default()
-            },
-        );
+        let prepared = lookup(&e);
         let generation = play.then(|| {
             previews.clicks.send_replace(());
             e.pause_for_auto()
         });
         (generation, previews.clicks.subscribe(), prepared)
     };
+    // Ordinary previews, including pairs outside the lookahead, keep
+    // their existing hot pipes until a verified interval supersedes them.
+    let interval = prepared
+        .as_ref()
+        .filter(|p| p.plan.info["interval_verified"] == true);
+    let interval_revision = interval.map(|p| p.revision);
+    let inputs = interval.and_then(|p| p.inputs.clone());
     let commit = |ready: Ready| {
         let mut e = server.app.inner.lock();
-        if Pair::select(&e, d).as_ref() != Some(&pair) {
+        // A click is already decoding its chosen profile. A background
+        // measurement may supersede a passive graph, but must not leave
+        // the unchanged playlist paused midway through this click.
+        let Some(current) = Pair::select(&e, d) else {
             return stale();
+        };
+        if current.rows != pair.rows
+            || current.settings != pair.settings
+            || ready.interval_revision.is_some()
+                && inputs
+                    .as_ref()
+                    .is_none_or(|stamp| !ready.inputs_current(&pair, &cache, stamp))
+        {
+            return stale();
+        }
+        // A read may have raced a background decision while opening the
+        // decoders. Do not display or cache the superseded result.
+        if !play
+            && (current != pair
+                || lookup(&e)
+                    .filter(|p| p.plan.info["interval_verified"] == true)
+                    .map(|p| p.revision)
+                    != interval_revision)
+        {
+            return Json(json!({"ok":false, "pending":true}));
         }
         let mut data = json!({"preview": ready.plan.info});
         if let Some(token) = generation {
@@ -223,13 +313,19 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
     };
     let hit = {
         let mut last = previews.last.lock();
-        if !play
-            && let Some((key, ready, _)) = last.as_ref()
-            && key == &pair
-        {
-            return response(json!({"preview":ready.plan.info}));
+        if let Some((key, ready, _)) = last.as_ref() {
+            match reuse(key, &pair, ready.interval_revision, interval_revision, play) {
+                Reuse::Display => return response(json!({"preview":ready.plan.info})),
+                Reuse::Play => last.take(),
+                Reuse::Expired => {
+                    last.take();
+                    None
+                }
+                Reuse::OtherPair => None,
+            }
+        } else {
+            None
         }
-        last.take_if(|(key, _, _)| key == &pair)
     };
     if let Some((_, ready, _)) = hit {
         return commit(ready);
@@ -276,13 +372,11 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         .ok()?;
         let mut left = left;
         let hints = CueHints {
-            reference: Reference::pair(a, b),
-            intro: b["mix_intro"].as_f64().unwrap_or_default(),
-            outro: a["mix_outro"].as_f64().unwrap_or_default(),
             incoming_seconds: right
                 .source
                 .expected
                 .max(pcm_time(right.pcm.buffered_head().len()).0),
+            ..hints
         };
         tokio::task::spawn_blocking(move || {
             let _slot = slot;
@@ -294,17 +388,38 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
                     && left.source.local.is_some()
                     && right.source.local.is_some()
             });
-            let plan = warm
+            let reused = warm
                 .and_then(|p| p.for_click(tail, head, left.source.expected, hints.incoming_seconds))
-                .or_else(|| {
-                    render_preview(
-                        tail,
-                        head,
-                        left.source.expected,
-                        hints,
-                        [left.live_gain.as_ref(), right.live_gain.as_ref()],
-                    )
-                })?;
+                .and_then(|p| p.complete_preview(tail, head, left.source.expected));
+            // A failed PCM check may fall back to A. Do not stamp that
+            // independently rendered plan with the interval's revision.
+            let interval_revision = reused.as_ref().and(interval_revision);
+            let plan = reused.or_else(|| {
+                let cues = if hints.deep_entry
+                    && !hints.preserve_edges
+                    && hints.reference.is_none()
+                    && hints.incoming_seconds >= 45.
+                    && left.source.local.is_some()
+                    && left.live_gain.is_none()
+                    && right.live_gain.is_none()
+                {
+                    right
+                        .source
+                        .local
+                        .as_ref()
+                        .and_then(|f| f.cue_index(head, right.source.gain))
+                } else {
+                    None
+                };
+                render_preview_with_cues(
+                    tail,
+                    head,
+                    left.source.expected,
+                    hints,
+                    [left.live_gain.as_ref(), right.live_gain.as_ref()],
+                    cues.as_deref(),
+                )
+            })?;
             let cut = plan.info["join"].as_f64()? - plan.info["before"].as_f64()?;
             let skip = pcm_bytes((cut - left.seek).max(0.));
             if skip >= left.pcm.buffered_head().len() {
@@ -314,6 +429,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
             Some(Ready {
                 sources: [left, right],
                 plan,
+                interval_revision,
             })
         })
         .await

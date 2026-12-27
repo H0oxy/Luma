@@ -51,6 +51,15 @@ pub fn write_compact_json(path: &Path, data: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
+// A receipt may become the only copy of a paid request. Flush its contents
+// before publishing the replacement and before acknowledging the write.
+pub fn write_synced_json(path: &Path, data: &impl Serialize) -> Result<()> {
+    let tmp = prepare_json(path, data, serde_json::ser::CompactFormatter)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(path)?;
+    Ok(())
+}
+
 // Never silently replace an unreadable user library with a fresh empty playlist.
 fn load_config<T: DeserializeOwned + Default>(path: &Path) -> Result<T> {
     let bytes = match fs::read(path) {
@@ -87,6 +96,10 @@ pub fn widget_mode(value: &Value) -> bool {
     )
 }
 
+pub fn uses_glass(value: &Value) -> bool {
+    matches!(value.as_str(), Some("glass" | "pulse_glass"))
+}
+
 pub fn widget_theme(value: &Value) -> bool {
     matches!(
         value.as_str(),
@@ -95,11 +108,19 @@ pub fn widget_theme(value: &Value) -> bool {
                 | "glass"
                 | "mist"
                 | "panorama"
-                | "poster"
                 | "orbit"
                 | "ticket"
                 | "cassette"
                 | "xp"
+                | "deck"
+                | "snapshot"
+                | "turntable"
+                | "garden"
+                | "jelly"
+                | "cat"
+                | "pulse"
+                | "pulse_mist"
+                | "pulse_glass"
         )
     )
 }
@@ -149,9 +170,12 @@ pub fn try_settings(dir: &Path) -> Result<Value> {
     Ok(settings)
 }
 
-pub const MIX_KEYS: [&str; 12] = [
+pub const MIX_KEYS: [&str; 15] = [
     "switch_fade_ms",
+    "switch_fade_manual_ms",
     "crossfade_seconds",
+    "crossfade_gapless",
+    "switch_fade_manual",
     "crossfade_curve",
     "crossfade_bass",
     "crossfade_beat",
@@ -168,9 +192,11 @@ pub fn valid_mix_option(key: &str, value: &Value) -> bool {
     let within = |low, high| value.as_i64().is_some_and(|n| (low..=high).contains(&n));
     match key {
         "switch_fade_ms" => within(100, 5000) || value == 0,
+        "switch_fade_manual_ms" => within(100, 3000),
         "crossfade_seconds" => within(0, i64::from(crate::audio::crossfade::MAX_SECONDS)),
         "crossfade_curve" => matches!(value.as_str(), Some("auto" | "fade" | "rise" | "linear")),
-        "crossfade_bass" | "crossfade_beat" | "ducking" | "ducking_monitor" => value.is_boolean(),
+        "crossfade_bass" | "crossfade_beat" | "crossfade_gapless" | "switch_fade_manual"
+        | "ducking" | "ducking_monitor" => value.is_boolean(),
         "ducking_threshold" => within(-60, -10),
         "ducking_reduction" => within(3, 30),
         "ducking_hold_ms" => within(200, 4000),
@@ -190,7 +216,7 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
         "music_max_minutes": 10, "music_proxy": "",
         "music_sites": MUSIC_SITES, "donation_rules": crate::donations::Rules::default(),
         "device_self": "", "device_stream": "", "volume_self": 0.5, "volume_stream": 0.7,
-        "switch_fade_ms": 5000,
+        "switch_fade_ms": 5000, "switch_fade_manual": true, "crossfade_gapless": true,
         "crossfade_seconds": 5, "crossfade_curve": "auto", "crossfade_bass": true, "crossfade_beat": true,
         "ducking": false, "ducking_device": "",
         "ducking_threshold": -36, "ducking_reduction": 12, "ducking_monitor": false,
@@ -200,6 +226,7 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
         "cover_transition": true, "music_glow": false, "prefetch_count": 5,
         "blacklist": [], "blacklist_titles": {}, "rewards": []
     });
+    s["switch_fade_manual_ms"] = json!(1500);
     // Only a genuinely new installation can start with empty settings.
     // Otherwise shutdown or a delayed slider write would replace the original.
     match fs::read(&path) {
@@ -231,6 +258,10 @@ pub fn read_settings(dir: &Path) -> Result<(Value, bool)> {
                     "prefetch_count" => value.as_u64().is_some_and(|n| (3..=5).contains(&n)),
                     "language" => crate::i18n::valid(&value),
                     "widget_mode" => widget_mode(&value),
+                    "widget_theme" if value == "poster" => {
+                        value = json!("deck");
+                        true
+                    }
                     "widget_theme" if value == "vinyl" => {
                         value = json!("panorama");
                         true
@@ -388,6 +419,39 @@ fn norm(s: &str) -> String {
     s.to_lowercase().replace('ё', "е")
 }
 
+// Match trackUrl in the panel. A slash in a name such as AC/DC is text.
+pub fn blacklist_link(entry: &str) -> bool {
+    static LINK: std::sync::LazyLock<Regex> = std::sync::LazyLock::new(|| {
+        Regex::new(r"(?i)^https?://|^[a-z0-9_-]+(?:\.[a-z0-9_-]+)+(?::[0-9]+)?/\S*$").unwrap()
+    });
+    LINK.is_match(entry.trim())
+}
+
+pub fn blacklist_key(entry: &str) -> Option<String> {
+    blacklist_link(entry).then(|| url_key(entry.trim()))
+}
+
+pub fn add_blacklist_entry(s: &mut Value, entry: &str, title: Option<&str>) -> bool {
+    let Some(list) = s["blacklist"].as_array_mut() else {
+        return false;
+    };
+    if entry.is_empty() {
+        return false;
+    }
+    let key = blacklist_key(entry);
+    let existing = list
+        .iter()
+        .filter_map(Value::as_str)
+        .find(|v| *v == entry || (key.is_some() && blacklist_key(v) == key));
+    let added = existing.is_none();
+    let saved = existing.unwrap_or(entry).to_owned();
+    if added {
+        list.push(json!(entry));
+    }
+    let named = title.is_some() && set_blacklist_title(s, &saved, title);
+    added || named
+}
+
 pub struct Blacklist {
     rules: Value,
     urls: HashSet<String>,
@@ -428,8 +492,8 @@ impl Blacklist {
             .filter_map(Value::as_str)
             .map(str::trim)
         {
-            if item.contains('/') {
-                urls.insert(url_key(item));
+            if let Some(key) = blacklist_key(item) {
+                urls.insert(key);
             } else if !item.trim_matches('*').is_empty() {
                 let pattern = regex::escape(&norm(item)).replace(r"\*", r"\w*");
                 let pattern = format!(r"\b{pattern}\b");
@@ -493,7 +557,7 @@ pub fn set_blacklist_title(s: &mut Value, entry: &str, title: Option<&str>) -> b
     let Some(name) = blacklist_name(entry, title) else {
         return false;
     };
-    if !entry.contains('/')
+    if !blacklist_link(entry)
         || !s["blacklist"]
             .as_array()
             .is_some_and(|list| list.iter().any(|item| item == entry))
@@ -629,7 +693,6 @@ pub struct Library {
     pub rev: u64,
     path: Option<PathBuf>,
     save_error: Option<String>,
-    next_id: u64,
     dirty: bool,
     files: HashMap<String, playlists::Saved>,
     changed: HashSet<String>,
@@ -655,13 +718,6 @@ impl Library {
             }
         };
         lib.rev = 1;
-        lib.next_id = lib
-            .lists
-            .iter()
-            .filter_map(|p| p.id.parse::<u64>().ok())
-            .max()
-            .unwrap_or(0)
-            .wrapping_add(1);
         if lib.lists.is_empty() {
             lib.create(crate::i18n::text("Фон", "Background"), true, "");
         } else if lib.get(&lib.active).is_none() {
@@ -767,10 +823,11 @@ impl Library {
         self.lists.iter_mut().find(|p| p.id == pid)
     }
 
-    fn allocate_id(&mut self) -> String {
+    fn allocate_id(&self) -> String {
+        // Roulette settings can outlive a deleted playlist, even across restarts.
+        // Keep existing IDs and leave the old numeric namespace unused.
         loop {
-            let id = self.next_id.to_string();
-            self.next_id = self.next_id.wrapping_add(1);
+            let id = format!("p{:032x}", rand::random::<u128>());
             if self.get(&id).is_none() {
                 return id;
             }
@@ -778,6 +835,15 @@ impl Library {
     }
 
     pub fn create(&mut self, name: &str, select: bool, source: &str) -> String {
+        let id = self.insert_playlist(name, source);
+        if select {
+            self.active.clone_from(&id);
+        }
+        self.save();
+        id
+    }
+
+    fn insert_playlist(&mut self, name: &str, source: &str) -> String {
         let id = self.allocate_id();
         let name = name.trim();
         self.lists.push(Playlist {
@@ -794,10 +860,6 @@ impl Library {
             mix_version: 0,
             mix_pending: false,
         });
-        if select {
-            self.active.clone_from(&id);
-        }
-        self.save();
         id
     }
 
@@ -892,18 +954,31 @@ impl Library {
         count
     }
 
-    pub fn collection(&mut self, pid: &str, name: &str, source: &str) -> Option<String> {
+    pub fn collection(
+        &mut self,
+        pid: &str,
+        name: &str,
+        source: &str,
+        tracks: Vec<Value>,
+    ) -> Option<(String, usize)> {
         let p = self.get_mut(pid)?;
-        if !p.tracks.is_empty() {
-            return Some(self.create(name, false, source));
+        let keys = track_keys(&tracks);
+        if keys.iter().all(String::is_empty) {
+            return Some((pid.to_owned(), 0));
         }
-        p.source = source.into();
-        if !name.trim().is_empty() {
-            p.name = name.trim().chars().take(60).collect();
-        }
-        self.changed.insert(pid.to_owned());
-        self.save();
-        Some(pid.to_string())
+        // The destination is empty in either branch. Publish its header and
+        // the first batch of tracks together, including on a later save retry.
+        let id = if p.tracks.is_empty() {
+            p.source = source.into();
+            if !name.trim().is_empty() {
+                p.name = name.trim().chars().take(60).collect();
+            }
+            pid.to_owned()
+        } else {
+            self.insert_playlist(name, source)
+        };
+        let added = self.add_with_keys(&id, tracks, &keys);
+        Some((id, added))
     }
 
     pub fn rename(&mut self, pid: &str, name: &str) {
@@ -944,9 +1019,13 @@ impl Library {
     }
 
     pub fn add(&mut self, pid: &str, tracks: Vec<Value>) -> usize {
-        let Some(p) = self.get_mut(pid) else { return 0 };
         let keys = track_keys(&tracks);
-        let mut missing = p.missing_keys(&keys);
+        self.add_with_keys(pid, tracks, &keys)
+    }
+
+    fn add_with_keys(&mut self, pid: &str, tracks: Vec<Value>, keys: &[String]) -> usize {
+        let Some(p) = self.get_mut(pid) else { return 0 };
+        let mut missing = p.missing_keys(keys);
         let added = missing.len();
         if added > 0 {
             // Delay copy-on-write until we know the import changes the list.
@@ -956,7 +1035,7 @@ impl Library {
                 Arc::make_mut(order).extend(saved.len()..saved.len() + added);
             }
             saved.reserve(added);
-            for (track, key) in tracks.into_iter().zip(&keys) {
+            for (track, key) in tracks.into_iter().zip(keys) {
                 if missing.remove(key.as_str()) {
                     saved.push(track);
                 }
@@ -1159,6 +1238,21 @@ mod tests {
     }
 
     #[test]
+    fn blacklist_keeps_artist_slashes_and_recognizes_short_links() {
+        let short = "youtu.be/dQw4w9WgXcQ";
+        let long = "https://youtube.com/watch?v=dQw4w9WgXcQ";
+        let mut s = json!({"blacklist":["AC/DC", short]});
+        assert!(banned(&s, &json!({"artist":"ac/dc"})).is_some());
+        assert!(banned(&s, &json!({"artist":"AC"})).is_none());
+        assert!(banned(&s, &json!({"url":long})).is_some());
+        assert!(!set_blacklist_title(&mut s, "AC/DC", Some("Title")));
+        assert!(add_blacklist_entry(&mut s, long, Some("Title")));
+        assert_eq!(s["blacklist"], json!(["AC/DC", short]));
+        assert_eq!(s["blacklist_titles"][short], "Title");
+        assert!(!add_blacklist_entry(&mut s, long, Some("Title")));
+    }
+
+    #[test]
     fn blacklist_edits_reuse_patterns_and_keep_the_new_match_order() {
         let song = json!({"title":"Весна и ёжик", "url":"https://example.test/song"});
         let old = Blacklist::compile(&json!(["Весна", "ёж*"]), None);
@@ -1352,6 +1446,50 @@ mod tests {
     }
 
     #[test]
+    fn every_player_preference_survives_a_restart() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("player.json");
+        let defaults = settings(dir.path());
+        let mut changed = json!({
+            "port": 80, "language":"en", "client_id":"test-app",
+            "music_min_views":2_000_000_000,"music_min_likes":1,"music_max_minutes":0,
+            "music_proxy":"http://127.0.0.1:1234","music_sites":[],
+            "device_self":"Monitor","device_stream":"Stream","volume_self":0.0,"volume_stream":1.0,
+            "switch_fade_ms":0,"switch_fade_manual":false,
+            "crossfade_gapless":false,"crossfade_seconds":12,"crossfade_curve":"linear",
+            "crossfade_bass":false,"crossfade_beat":false
+        });
+        let more = json!({
+            "ducking":true,"ducking_device":"Test mic","ducking_threshold":-60,
+            "ducking_reduction":30,"ducking_monitor":true,"ducking_hold_ms":4000,"ducking_release_ms":100,
+            "widget_mode":"clip","widget_theme":"deck","widget_expand":0,"normalize":false,
+            "orders_first":false,"obs_bridge":true,"obs_canvas":true,"obs_port":65535,
+            "cover_transition":false,"music_glow":true,"prefetch_count":3,
+            "blacklist":["https://youtu.be/123456789ab"],"blacklist_titles":{"https://youtu.be/123456789ab":"Song"},
+            "rewards":["one","two"]
+        });
+        changed
+            .as_object_mut()
+            .unwrap()
+            .extend(more.as_object().unwrap().clone());
+        changed["switch_fade_manual_ms"] = json!(3000);
+        changed["donation_rules"] = json!({"enabled":true,"priority":false,"donatex_tests":true,
+            "mode":"command","command":"!request","ranges":[{"currency":"EUR","min":"2","max":"5.25"}]});
+        for (key, value) in defaults.as_object().unwrap() {
+            assert!(
+                changed.get(key).is_some(),
+                "Add a round-trip case for {key}"
+            );
+            assert_ne!(changed[key], *value, "{key}");
+        }
+        changed["interaction"] = json!({"enabled":false,"commands":[], "roulette":{
+            "points":false,"donations":false,"trigger":"!pick","avoid":5,"reward":"","playlist":""}});
+        changed["request_bans"] = json!([{"key":"1","name":"viewer","source":"*","until":0}]);
+        write_json(&path, &changed).unwrap();
+        assert_eq!(settings(dir.path()), changed);
+    }
+
+    #[test]
     fn settings_repair_invalid_fields_without_losing_valid_or_unknown_ones() {
         let dir = tempdir().unwrap();
         let defaults = settings(dir.path());
@@ -1437,8 +1575,32 @@ mod tests {
         assert_eq!(upgraded["widget_theme"], "panorama");
         assert_eq!(upgraded["widget_mode"], "mini");
         assert!(!widget_theme(&json!("vinyl")));
-        for name in ["panorama", "mist", "xp"] {
+        write_json(
+            &path,
+            &json!({"widget_theme":"poster","widget_mode":"clip"}),
+        )
+        .unwrap();
+        let upgraded = settings(dir.path());
+        assert_eq!(upgraded["widget_theme"], "deck");
+        assert_eq!(upgraded["widget_mode"], "clip");
+        assert!(!widget_theme(&json!("poster")));
+        for name in [
+            "panorama",
+            "mist",
+            "xp",
+            "deck",
+            "snapshot",
+            "turntable",
+            "garden",
+            "jelly",
+            "cat",
+            "pulse",
+            "pulse_mist",
+            "pulse_glass",
+        ] {
             assert!(widget_theme(&json!(name)));
+            write_json(&path, &json!({"widget_theme":name})).unwrap();
+            assert_eq!(settings(dir.path())["widget_theme"], name);
         }
     }
 
@@ -1578,10 +1740,12 @@ mod tests {
         let own = lib.active.clone();
         let t = json!({"url":"https://x/song","title":"song","artist":"A"});
         lib.add(&own, vec![t.clone()]);
-        let mix = lib.collection(&own, "Микс", "https://x/list").unwrap();
+        let (mix, added) = lib
+            .collection(&own, "Микс", "https://x/list", vec![t.clone()])
+            .unwrap();
+        assert_eq!(added, 1);
         assert_ne!(own, mix);
         assert_eq!(lib.active, own);
-        lib.add(&mix, vec![t.clone()]);
         lib.update_tracks(
             &mix,
             vec![(

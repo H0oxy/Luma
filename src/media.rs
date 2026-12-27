@@ -19,10 +19,10 @@ use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, Command},
     sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
-    time::timeout,
+    time::{sleep, timeout},
 };
 
-fn ffmpeg() -> Command {
+pub(crate) fn ffmpeg() -> Command {
     let mut cmd = music::command("ffmpeg");
     cmd.args(["-nostdin", "-hide_banner", "-loglevel", "error", "-nostats"]);
     cmd
@@ -34,7 +34,7 @@ pub(crate) fn reconnect(cmd: &mut Command) {
     cmd.args(["-reconnect", "1", "-reconnect_delay_max", "1"]);
 }
 
-fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) {
+pub(crate) fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) {
     cmd.args([
         "-protocol_whitelist",
         "http,https,tls,tcp,crypto,hls,httpproxy",
@@ -431,6 +431,10 @@ impl Backup<'_> {
 }
 
 impl Prepared {
+    pub(crate) fn cache_file(&self) -> Option<&Arc<CacheFile>> {
+        self._local.as_ref()
+    }
+
     // Read a bounded prefix without detaching the decoder. At EOF leave
     // the status and diagnostics for the normal playback validation.
     pub(crate) async fn mix_window(&mut self, seconds: u32) -> Option<&[u8]> {
@@ -475,6 +479,11 @@ impl Prepared {
 
     pub(crate) fn take_head(&mut self) -> Vec<u8> {
         std::mem::replace(&mut self.bytes, Vec::with_capacity(16384))
+    }
+
+    pub(crate) fn restore_head(&mut self, head: Vec<u8>) {
+        debug_assert!(self.bytes.is_empty());
+        self.bytes = head;
     }
 
     pub(crate) fn buffered_head(&self) -> &[u8] {
@@ -684,9 +693,27 @@ const FILE_BYTES: usize = 128 * 1024 * 1024;
 pub struct CacheFile {
     path: TempPath,
     bytes: OwnedSemaphorePermit,
+    cue_index: Mutex<Option<(f64, Option<Arc<audio::crossfade::CueIndex>>)>>,
 }
 
 impl CacheFile {
+    // The caller has verified the local extent and fixed decoder gain.
+    // Do not hold a lock while measuring PCM on a blocking worker.
+    pub(crate) fn cue_index(
+        &self,
+        head: &[u8],
+        gain: f64,
+    ) -> Option<Arc<audio::crossfade::CueIndex>> {
+        if let Some((saved, cues)) = self.cue_index.lock().as_ref()
+            && *saved == gain
+        {
+            return cues.clone();
+        }
+        let cues = audio::crossfade::CueIndex::new(head).map(Arc::new);
+        *self.cue_index.lock() = Some((gain, cues.clone()));
+        cues
+    }
+
     pub(crate) fn open(&self) -> std::io::Result<std::fs::File> {
         std::fs::File::open(&self.path)
     }
@@ -784,9 +811,13 @@ impl Standby {
 
 impl Data {
     fn oldest_idle(&self) -> Option<usize> {
+        let idle = |c: &Cached| Arc::strong_count(&c.path) == 1;
+        // Prefer leaving the current lookahead's completed copies in the
+        // cache. Fall back to the ordinary eviction when space is tight.
         self.ready
             .iter()
-            .position(|c| Arc::strong_count(&c.path) == 1)
+            .position(|c| idle(c) && !self.next.iter().any(|n| n.key == c.key))
+            .or_else(|| self.ready.iter().position(idle))
     }
 
     fn store_copy(&mut self, copy: Cached) {
@@ -954,14 +985,39 @@ impl Cache {
 
     // Normalization finishes after file publication. A queued transition
     // must not occupy a decoder slot while waiting for the gain pass.
-    pub(crate) async fn wait_for_gain(&self, key: &str) {
-        loop {
-            let changed = self.downloaded.notified();
+    pub(crate) async fn ensure_cached_gain(self: &Arc<Self>, key: &str) -> bool {
+        for _ in 0..2 {
             if self.gain(key).is_some() {
-                return;
+                return true;
             }
-            changed.await;
+            let Some(copy) = self.file(key) else {
+                return false;
+            };
+            // Reuse the verified copy and coalesce equal gain jobs.
+            // If it was removed from the cache, do not download on behalf
+            // of a speculative planner.
+            self.fetch_inner(key.to_owned(), copy.track.clone(), copy.seconds, true, true);
+            drop(copy);
+            loop {
+                let changed = self.downloaded.notified();
+                let busy = {
+                    let data = self.data.lock();
+                    if data.gains[key].as_f64().is_some() {
+                        return true;
+                    }
+                    data.busy.get(key).is_some_and(|job| !job.is_finished())
+                };
+                if !busy {
+                    break;
+                }
+                // Failed FFmpeg measurement does not publish a gain.
+                tokio::select! {
+                    _ = changed => {},
+                    _ = sleep(Duration::from_millis(250)) => {},
+                }
+            }
         }
+        false
     }
 
     pub fn invalidate(&self, key: &str) {
@@ -1093,12 +1149,26 @@ impl Cache {
     }
 
     pub fn fetch(self: &Arc<Self>, key: String, track: Arc<Track>, expected: f64, normalize: bool) {
+        self.fetch_inner(key, track, expected, normalize, false);
+    }
+
+    fn fetch_inner(
+        self: &Arc<Self>,
+        key: String,
+        track: Arc<Track>,
+        expected: f64,
+        normalize: bool,
+        cached_only: bool,
+    ) {
         let mut d = self.data.lock();
         let cached = d
             .ready
             .iter()
             .find(|item| item.key == key)
             .map(|c| c.path.clone());
+        if cached_only && cached.is_none() {
+            return;
+        }
         let measure = normalize && d.gains[&key].is_null();
         if (cached.is_some() && !measure) || d.busy.get(&key).is_some_and(|job| !job.is_finished())
         {
@@ -1217,6 +1287,7 @@ async fn download_stream(
     let mut entry = CacheFile {
         path,
         bytes: cache.reserve(0)?,
+        cue_index: Default::default(),
     };
     let mut file = tokio::fs::File::from_std(file);
     let mut cmd = ffmpeg();
@@ -1477,6 +1548,7 @@ mod tests {
                         .unwrap()
                         .into_temp_path(),
                     bytes: cache.reserve(1).unwrap(),
+                    cue_index: Default::default(),
                 }),
                 track: track(key.clone(), 2),
                 key,
@@ -1488,6 +1560,20 @@ mod tests {
             insert(id);
         }
         let playing = cache.file("0").unwrap();
+        {
+            // Check the eviction priority without opening a standby
+            // decoder for this deliberately empty test cache file.
+            let mut data = cache.data.lock();
+            data.next = vec![Next {
+                key: "1".into(),
+                position: 0.,
+                gain: None,
+                remote: None,
+                draining: false,
+            }];
+            assert_eq!(data.ready[data.oldest_idle().unwrap()].key, "2");
+            data.next.clear();
+        }
         insert(12);
         assert!(Arc::ptr_eq(&playing.path, &cache.file("0").unwrap().path));
         assert!(cache.file("1").is_none());
@@ -1515,6 +1601,7 @@ mod tests {
             let path = Arc::new(CacheFile {
                 path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
                 bytes: cache.reserve(4).unwrap(),
+                cue_index: Default::default(),
             });
             cache.data.lock().ready.push_back(Cached {
                 key: key.into(),
@@ -1552,6 +1639,7 @@ mod tests {
             path: Arc::new(CacheFile {
                 path: tempfile::NamedTempFile::new().unwrap().into_temp_path(),
                 bytes: cache.reserve(0).unwrap(),
+                cue_index: Default::default(),
             }),
             track: track("song".into(), 0),
             seconds: 67.2,
@@ -1770,6 +1858,7 @@ mod tests {
             path: Arc::new(CacheFile {
                 path: file,
                 bytes: cache.reserve(0).unwrap(),
+                cue_index: Default::default(),
             }),
             track: track("song".into(), 1),
             seconds: 1.,

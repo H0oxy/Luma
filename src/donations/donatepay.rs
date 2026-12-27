@@ -9,6 +9,7 @@ use anyhow::{Context, Result, ensure};
 use reqwest::Client;
 use serde_json::{Value, json};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until};
 
 #[cfg(test)]
@@ -98,6 +99,7 @@ async fn stream(
     key: &str,
     user: u64,
     cursor: &mut Cursor,
+    subscribed: Option<watch::Sender<()>>,
 ) -> Result<()> {
     let host = origin(sink.provider);
     let endpoint = format!("{host}/api/v2/socket/token");
@@ -117,6 +119,7 @@ async fn stream(
     };
     feed.run(
         sink,
+        subscribed,
         |id| subscribe(client, &endpoint, key, id, &channel),
         |data| deliver(data, user, sink, cursor),
     )
@@ -137,6 +140,40 @@ fn deliver(data: &Value, user: u64, sink: &Sink, cursor: &mut Cursor) -> Result<
     Ok(())
 }
 
+// The recovery cursor advances only through successfully committed receipts.
+async fn catch_up(
+    cursor: &mut Cursor,
+    sink: &Sink,
+    mut request: impl FnMut(&Cursor) -> reqwest::RequestBuilder,
+    delay: u64,
+    subscription: Option<&watch::Receiver<()>>,
+) -> bool {
+    loop {
+        let Cursor::DonatePay(before) = *cursor else {
+            unreachable!()
+        };
+        let response = fetch(request(cursor)).await;
+        let full = response
+            .as_ref()
+            .is_ok_and(|v| v["data"].as_array().is_some_and(|rows| rows.len() >= 50));
+        let (status, wait) = match response.and_then(|v| cursor.accept(&v, sink)) {
+            Ok(()) if !full => return true,
+            Ok(()) if matches!(cursor, Cursor::DonatePay(after) if *after == before) => {
+                ("retry", delay)
+            }
+            Ok(()) => ("fallback", delay),
+            Err(e) => e.retry(delay),
+        };
+        *sink.hub.links[sink.provider].status.lock() = status;
+        // A stale full page proves neither progress nor end of history. Keep
+        // listening during the retry, or reopen a dead socket at the old ID.
+        if status == "retry" && subscription.is_some_and(|s| s.has_changed().is_err()) {
+            return false;
+        }
+        sleep(Duration::from_secs(wait)).await;
+    }
+}
+
 pub(super) async fn listen(client: &Client, sink: &Sink, key: &str) -> Result<()> {
     let profile = client
         .get(format!("{}/api/v1/user", origin(sink.provider)))
@@ -154,44 +191,50 @@ pub(super) async fn listen(client: &Client, sink: &Sink, key: &str) -> Result<()
             anyhow::bail!("profile")
         }
     };
-    let mut cursor = Cursor::DonatePay(None);
+    let request = |c: &Cursor| c.request(client, key, sink.provider);
     let mut next = Instant::now() + Duration::from_secs(16);
+    let mut cursor = Cursor::DonatePay(None);
+    let _ = stream(client, sink, key, user, &mut cursor, None).await;
+    if matches!(cursor, Cursor::DonatePay(None)) {
+        // Establish a baseline before accepting live orders on a new socket.
+        *sink.hub.links[sink.provider].status.lock() = "retry";
+        sleep_until(next).await;
+        catch_up(&mut cursor, sink, request, 16, None).await;
+        next = Instant::now() + Duration::from_secs(16);
+    }
     loop {
-        // No API timer while subscribed. When the socket fails, use the same
-        // notification IDs to catch up, respecting the v1 request limit.
-        let _ = stream(client, sink, key, user, &mut cursor).await;
         {
             let mut status = sink.hub.links[sink.provider].status.lock();
             if *status != "fallback" {
                 *status = "retry";
             }
         }
-        sleep_until(next).await;
-        let result = loop {
-            let Cursor::DonatePay(before) = cursor else {
-                unreachable!()
-            };
-            let response = fetch(cursor.request(client, key, sink.provider)).await;
-            let full = response
-                .as_ref()
-                .is_ok_and(|v| v["data"].as_array().is_some_and(|rows| rows.len() >= 50));
-            let result = response.and_then(|v| cursor.accept(&v, sink));
-            if !full
-                || result.is_err()
-                || matches!(cursor,Cursor::DonatePay(after) if after==before)
-            {
-                break result;
-            }
-            sleep(Duration::from_secs(16)).await;
-        };
-        let (status, wait) = match result {
-            Ok(()) => ("fallback", 16),
-            Err(e) => e.retry(16),
-        };
-        *sink.hub.links[sink.provider].status.lock() = status;
-        next = Instant::now() + Duration::from_secs(wait);
-        if matches!(status, "invalid_key" | "limited") {
+        // Overlap one recovery pass with the new subscription. Waiting for
+        // its acknowledgement (or failure) closes the gap between the last
+        // history page and the first publication. No periodic live polling.
+        let (ready, mut subscribed) = watch::channel(());
+        let mut live = Cursor::DonatePay(None);
+        let recover = async {
+            let _ = subscribed.changed().await;
             sleep_until(next).await;
+            let complete = catch_up(&mut cursor, sink, request, 16, Some(&subscribed)).await;
+            next = Instant::now() + Duration::from_secs(16);
+            if complete {
+                *sink.hub.links[sink.provider].status.lock() = if subscribed.has_changed().is_ok() {
+                    "online"
+                } else {
+                    "fallback"
+                };
+            }
+            complete
+        };
+        let (_, complete) = tokio::join!(
+            stream(client, sink, key, user, &mut live, Some(ready)),
+            recover
+        );
+        // Never let a newer live ID jump over an uncommitted history page.
+        if complete && let (Cursor::DonatePay(after), Cursor::DonatePay(id)) = (&mut cursor, live) {
+            *after = (*after).max(id);
         }
     }
 }

@@ -7,7 +7,7 @@ use cpal::{
 use parking_lot::Mutex;
 use std::{
     collections::VecDeque,
-    sync::{Arc, Weak},
+    sync::{Arc, OnceLock, Weak},
     time::{Duration, Instant},
 };
 use tokio::{sync::Notify, time};
@@ -99,12 +99,16 @@ struct Buffers {
     pcm: VecDeque<u8>,
     limit: usize,
     fade: Option<crossfade::Fade>,
+    planned_exit: Option<(f64, f64, f64)>,
+    planned_graph: Option<crossfade::TransitionGraph>,
+    planned_pair: Option<(Arc<crossfade::PreparedPair>, crossfade::CueHints)>,
     edges: crossfade::Edges,
     mirror: Option<VecDeque<[i16; 2]>>,
     bridge: Option<crate::bridge::Sender>,
     reconnect_bridge: bool,
     bridge_offset: u64,
     tail: VecDeque<[i16; 2]>,
+    padded: bool,
     frames: u64,
     broadcast_stream: bool,
     audible_frames: u64,
@@ -132,12 +136,16 @@ impl Default for Buffers {
             pcm: VecDeque::with_capacity(CAPACITY),
             limit: CAPACITY,
             fade: None,
+            planned_exit: None,
+            planned_graph: None,
+            planned_pair: None,
             edges: Default::default(),
             mirror: None,
             bridge: None,
             reconnect_bridge: false,
             bridge_offset: 0,
             tail: VecDeque::with_capacity(WINDOW),
+            padded: false,
             frames: 0,
             broadcast_stream: false,
             audible_frames: 0,
@@ -164,6 +172,9 @@ impl Buffers {
     // в очереди до следующей порции, тишина не сдвигает позицию трека.
     fn render(&mut self, out: &mut [i16]) -> usize {
         let n = (self.pcm.len() / FRAME).min(out.len() / 2);
+        if !out.is_empty() {
+            self.padded = n * 2 < out.len();
+        }
         out[n * 2..].fill(0);
         if n == 0 {
             return 0;
@@ -247,6 +258,8 @@ pub struct Playback {
     buffers: Arc<Mutex<Buffers>>,
     consumed: Arc<Notify>,
     first: Arc<Notify>,
+    // Shared only by one engine's playback generations, not its PCM.
+    planner: Arc<OnceLock<Arc<tokio::sync::Semaphore>>>,
     idle: Option<Arc<Mutex<Weak<Devices>>>>,
 }
 
@@ -259,6 +272,7 @@ impl Playback {
     pub fn successor(&self) -> Self {
         let next = Self {
             idle: Some(self.idle.clone().unwrap_or_default()),
+            planner: self.planner.clone(),
             ..Self::new()
         };
         next.buffers.lock().duck = self.ducker();
@@ -376,7 +390,7 @@ impl Playback {
             b.render(out)
         };
         let mut ack = false;
-        if let Some(bridge) = &b.bridge {
+        if let Some(bridge) = &mut b.bridge {
             if let Some(heard) = bridge.flush() {
                 ack = heard > 0 && b.stream_frames == 0;
                 b.stream_frames = heard;

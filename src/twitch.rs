@@ -61,11 +61,15 @@ pub struct Twitch {
     send_answers: Arc<Notify>,
     rescan: Arc<Notify>,
     pub(crate) chat_changed: Arc<Notify>,
+    chat_rule_changes: Arc<Mutex<HashSet<String>>>,
 }
 
 #[derive(Default)]
 struct State {
+    session_id: u32,
     api: Option<Arc<Api>>,
+    // The grant may already have rotated while startup is still validating it.
+    starting_api: Option<Api>,
     session: Option<JoinHandle<()>>,
     busy: bool,
     client_issue: Option<ClientIssue>,
@@ -81,6 +85,15 @@ struct State {
     fulfilled_before_add: VecDeque<String>,
     pending: HashMap<String, Pending>,
     restoring: HashSet<String>,
+}
+
+impl State {
+    fn reset(&mut self) {
+        *self = Self {
+            session_id: self.session_id.wrapping_add(1),
+            ..Self::default()
+        };
+    }
 }
 
 fn reward_body(d: &Value) -> Result<Value> {
@@ -107,9 +120,22 @@ fn reward_body(d: &Value) -> Result<Value> {
         .chars()
         .take(200)
         .collect();
-    let cooldown = d["cooldown"].as_i64().unwrap_or(0).clamp(0, 604800);
+    let invalid = crate::i18n::text(
+        "Проверьте название, цену и перезарядку",
+        "Check the title, cost and cooldown",
+    );
+    let cost = d
+        .get("cost")
+        .map_or(Some(1), Value::as_u64)
+        .filter(|&n| n > 0)
+        .context(invalid)?;
+    let cooldown = d
+        .get("cooldown")
+        .map_or(Some(0), Value::as_u64)
+        .filter(|&n| n <= 604800)
+        .context(invalid)?;
     let mut body = json!({
-        "title": title, "prompt": prompt, "cost": d["cost"].as_i64().unwrap_or(1).max(1),
+        "title": title, "prompt": prompt, "cost": cost,
         "is_user_input_required": d["no_input"] != true, "is_global_cooldown_enabled": cooldown > 0
     });
     if cooldown > 0 {
@@ -140,6 +166,7 @@ impl Twitch {
             send_answers: Default::default(),
             rescan: Default::default(),
             chat_changed: Default::default(),
+            chat_rule_changes: Default::default(),
         }
     }
 
@@ -165,10 +192,12 @@ impl Twitch {
     }
 
     pub fn state(&self) -> Value {
+        let instance = self.engine.lock().instance;
         let client_id = self.client_id();
         let s = self.state.lock();
         let login = s.api.as_ref().map_or("", |api| api.login.as_str());
         json!({
+            "instance":instance, "session_id":s.session_id,
             "login":login, "online":s.online, "busy":s.busy, "code":s.code, "client_id":client_id,
             "client_issue":s.client_issue.map(|issue| issue.to_string()),
             "secret_required":matches!(s.client_issue, Some(ClientIssue::MissingSecret | ClientIssue::InvalidSecret)),
@@ -202,6 +231,7 @@ impl Twitch {
         if cid.is_empty() || state.busy || state.api.is_some() {
             return;
         }
+        state.session_id = state.session_id.wrapping_add(1);
         state.busy = true;
         state.client_issue = None;
         let this = self.clone();
@@ -216,8 +246,9 @@ impl Twitch {
                     .err()
                     .and_then(|e| e.downcast_ref::<ClientIssue>())
                     .copied();
-                if let Ok(api) = &result {
-                    s.api = api.clone();
+                if let Ok(Some(api)) = &result {
+                    s.api = Some(api.clone());
+                    s.starting_api = None;
                 }
             }
             match result {
@@ -235,15 +266,17 @@ impl Twitch {
                     let _rotation = this.rotation.lock().await;
                     this.state.lock().session.take();
                     this.engine.lock().cancel_orders();
-                    *this.state.lock() = State {
-                        client_issue: issue,
-                        ..State::default()
-                    };
+                    {
+                        let mut state = this.state.lock();
+                        state.reset();
+                        state.client_issue = issue;
+                        state.starting_api = issue.map(|_| (*api).clone());
+                    }
                     if let Some(problem) = issue {
                         this.notice(problem);
                         return;
                     }
-                    if let Err(e) = credentials::clear(&this.path()) {
+                    if let Err(e) = credentials::clear_grant(&this.path()) {
                         this.notice(e);
                     }
                     this.notice(crate::i18n::text(
@@ -261,24 +294,39 @@ impl Twitch {
         // Windows may still be bringing the credential store online at logon.
         // A read error is not an empty store and must not start a new grant.
         let mut delay = 1;
-        let mut api = loop {
-            match Api::new(cid.clone(), self.path()) {
-                Ok(api) => break api,
-                Err(e) if !interactive && e.is::<std::io::Error>() && delay <= 8 => {
-                    sleep(Duration::from_secs(delay)).await;
-                    delay *= 2;
+        let starting = self.state.lock().starting_api.clone();
+        let mut api = if let Some(api) = starting {
+            api
+        } else {
+            let mut api = loop {
+                match Api::new(cid.clone(), self.path()) {
+                    Ok(api) => break api,
+                    Err(e) if !interactive && e.is::<std::io::Error>() => {
+                        if delay == 1 {
+                            self.notice(&e);
+                        }
+                        sleep(Duration::from_secs(delay)).await;
+                        delay = (delay * 2).min(60);
+                    }
+                    Err(e) => return Err(e),
                 }
-                Err(e) => return Err(e),
-            }
+            };
+            api.rotation = self.rotation.clone();
+            self.state.lock().starting_api = Some(api.clone());
+            api
         };
-        api.rotation = self.rotation.clone();
         {
             let engine = self.engine.lock();
             let config = &engine.s["interaction"];
             api.request_chat = config["enabled"] == true;
             api.role_scopes = access::scopes(config);
         }
-        if !self.login(&mut api, interactive).await? {
+        let pending = api.clone();
+        let logged_in = tokio::select! {
+            result = self.login(&mut api, interactive) => result?,
+            _ = self.persist_login(&pending) => unreachable!(),
+        };
+        if !logged_in {
             return Ok(None);
         }
         self.state.lock().code = Value::Null;
@@ -319,8 +367,8 @@ impl Twitch {
 
     async fn persist_login(&self, api: &Api) {
         loop {
-            api.retry_save.notified().await;
             if !api.save_pending().await {
+                api.retry_save.notified().await;
                 continue;
             }
             self.notice(crate::i18n::text(
@@ -346,7 +394,10 @@ impl Twitch {
         let mut delay = api.validation_delay();
         let mut retrying = false;
         loop {
-            sleep(delay).await;
+            tokio::select! {
+                _ = sleep(delay) => {},
+                _ = api.recheck.notified() => {},
+            }
             match api.revalidate().await {
                 Ok(true) => {
                     delay = api.validation_delay();
@@ -517,14 +568,28 @@ impl Twitch {
                 }
             }
         }
+        if cmd == "tw_create" {
+            // EventSub may have delivered the first purchase before the POST
+            // returned the new ID. Recover it even if saving the ID fails.
+            self.rescan.notify_one();
+        }
         if cmd == "tw_create" || cmd == "tw_delete" {
             self.save_ids(ids)?;
         }
         Ok(())
     }
 
-    pub async fn command(&self, d: &Value) -> Result<Value> {
+    pub async fn panel_command(&self, d: &Value) -> Result<Value> {
         let _guard = self.commands.lock().await;
+        // A logout or Client ID change can finish while another dock is waiting.
+        ensure!(
+            d["session_id"] == self.state.lock().session_id,
+            crate::i18n::text("Обновите вкладку Twitch", "Refresh the Twitch tab")
+        );
+        self.command(d).await
+    }
+
+    async fn command(&self, d: &Value) -> Result<Value> {
         match d["cmd"].as_str().unwrap_or("") {
             "tw_login" => {
                 if let Some(secret) = d["client_secret"].as_str() {
@@ -542,7 +607,15 @@ impl Twitch {
                     );
                     credentials::set_secret(&self.path(), &id, secret.trim())?;
                 } else if let Some(cid) = d["client_id"].as_str() {
-                    self.change_id(cid).await?;
+                    // Only the explicit settings save can replace the app ID.
+                    // A stale OBS/browser panel must not log out a newer session.
+                    ensure!(
+                        crate::store::normalize_client_id(cid) == self.client_id(),
+                        crate::i18n::text(
+                            "Обновите вкладку Twitch и сохраните Client ID в настройках",
+                            "Refresh the Twitch tab and save the Client ID in settings"
+                        )
+                    );
                 }
                 ensure!(
                     !self.client_id().is_empty(),
@@ -572,14 +645,16 @@ impl Twitch {
     async fn change_id(&self, cid: &str) -> Result<()> {
         let cid = crate::store::normalize_client_id(cid);
         if cid != self.client_id() {
-            self.logout().await?;
-            let mut e = self.engine.lock();
-            let old = e.s["client_id"].take();
-            e.s["client_id"] = json!(cid);
-            if let Err(error) = e.try_save_settings() {
-                e.s["client_id"] = old;
-                return Err(error);
+            {
+                let mut e = self.engine.lock();
+                let old = e.s["client_id"].take();
+                e.s["client_id"] = json!(cid);
+                if let Err(error) = e.try_save_settings() {
+                    e.s["client_id"] = old;
+                    return Err(error);
+                }
             }
+            self.logout().await?;
         }
         Ok(())
     }
@@ -603,7 +678,7 @@ impl Twitch {
             engine.cancel_orders();
             engine.pending_answers().into_iter().collect()
         };
-        let api = {
+        let (api, starting) = {
             let mut state = self.state.lock();
             state.online = false;
             for (id, pending) in &mut state.pending {
@@ -612,26 +687,27 @@ impl Twitch {
                     .answer
                     .get_or_insert_with(|| decisions.get(id).copied().unwrap_or(false));
             }
-            state.api.clone()
+            (state.api.clone(), state.starting_api.take())
         };
-        if let Some(api) = api {
-            if timeout(Duration::from_secs(10), self.drain_answers(&api))
+        if let Some(api) = &api
+            && timeout(Duration::from_secs(10), self.drain_answers(api))
                 .await
                 .is_err()
-            {
-                self.notice(crate::i18n::text(
-                    "Заказы без подтверждения будут проверены при следующем входе в канал",
-                    "Unconfirmed requests will be checked the next time you sign in to this channel",
-                ));
-            }
-            if let Err(e) = api.flush().await {
-                self.notice(crate::tr!(
-                    "Не удалось сохранить вход в Twitch: {e}",
-                    "Could not save your Twitch sign-in: {e}"
-                ));
-            }
+        {
+            self.notice(crate::i18n::text(
+                "Заказы без подтверждения будут проверены при следующем входе в канал",
+                "Unconfirmed requests will be checked the next time you sign in to this channel",
+            ));
         }
-        *self.state.lock() = State::default();
+        if let Some(api) = api.as_deref().or(starting.as_ref())
+            && let Err(e) = api.flush().await
+        {
+            self.notice(crate::tr!(
+                "Не удалось сохранить вход в Twitch: {e}",
+                "Could not save your Twitch sign-in: {e}"
+            ));
+        }
+        self.state.lock().reset();
     }
 
     async fn logout(&self) -> Result<()> {

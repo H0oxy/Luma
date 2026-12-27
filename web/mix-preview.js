@@ -116,7 +116,8 @@ const MixPreview = (() => {
   function state(s){
     if(!list || !s || viewPl!==list.id || tab!=="lists" || !detail)return;
     const n=s.now;
-    const key=JSON.stringify([s.instance,s.active,n?.eid,n?.url,s.transition_rev,s.upcoming?.[0]?.url,
+    const mixing=["mixing","mixing_paused"].includes(s.active_transition?.status);
+    const key=JSON.stringify([s.instance,s.active,n?.eid,n?.url,s.transition_rev,mixing,s.upcoming?.[0]?.url,
       !!s.queue?.length,!!s.personal_queue?.length,s.crossfade_seconds,s.paused]);
     if(key===lastKey)return;
     if(!lastKey || s.crossfade_seconds!==selected?.secondsSetting)summary();
@@ -124,7 +125,7 @@ const MixPreview = (() => {
     following=n?.kind==="playlist" && n.playlist_id===list.id ?
       list.tracks.findIndex(t=>t.url===n.url):-1;
     if(pinned)return;
-    if(live?.eid_in!==n?.eid)live=null;
+    if(!mixing || live?.eid_in!==n?.eid || live?.rev!==s.transition_rev)live=null;
     if(live)return;
     if(selected?.eid && selected.eid===n?.eid && selected.i===following){
       selected.button.classList.toggle("listening",!s.paused);
@@ -134,7 +135,7 @@ const MixPreview = (() => {
     // The engine advances to B at the first mixed sample. Keep showing
     // A → B until the actual overlap ends, even when the panel just opened.
     liveRequest?.abort();
-    if(following<0 || !s.transition_rev || n.elapsed>40)return show(Math.max(0,following));
+    if(following<0 || !mixing || !s.transition_rev)return show(Math.max(0,following));
     const i=following===0?list.tracks.length-1:following-1;
     if(selected?.i!==i)show(following);
     const check=liveRequest=new AbortController();
