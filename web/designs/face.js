@@ -36,6 +36,7 @@ function widgetFace(theme, mode, picture, song = {}, request = {}) {
   const small = picture(0, "small");
   const clock = '<time class="elapsed"></time>';
   const duration = '<time class="duration"></time>';
+  const remaining = '<time class="remaining"></time>';
   const progress = '<div class="progress"><b></b></div>';
   const timeline = `<div class="timeline">${clock}${progress}${duration}</div>`;
   const footers = {
@@ -44,6 +45,9 @@ function widgetFace(theme, mode, picture, song = {}, request = {}) {
     print: title + heart + timeline,
     garden: flower + title + timeline,
     pulse: title + clock + wave + progress,
+    neo: title + bars(6) + `<div class="timeline">${clock}${progress}${remaining}</div>`,
+    relic: title + remaining,
+    zine: title + bars(6) + remaining,
     jelly: title + (mode==="mini" ? clock : timeline),
     cat: title + (mode==="mini" ? bars(6) :
       `<div class="fishline">${clock}<div class="string"><i>${fish}</i></div>${duration}</div>`)
@@ -55,7 +59,7 @@ function widgetFace(theme, mode, picture, song = {}, request = {}) {
       `<div class="pearl">${picture(1,"next-cover")}</div>`,
     cat: tail + tabby
   };
-  return `${top[theme] || ""}
+  return `${top[theme] || nocturneDecor(theme)}
     <div class="card">
       <div class="screen"></div>
       <div class="lower">

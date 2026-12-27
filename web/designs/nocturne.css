@@ -1,0 +1,170 @@
+/* The original drawings use a common unit. The live frame scales the entire
+   composition, including the ornaments outside the media rectangle. */
+.frame:has(.neo) { padding:36px 48px 8px }
+.frame:has(.neo.mini) { padding:34px 42px 18px }
+.frame:has(.relic) { padding:41px 59px 0 }
+.frame:has(.relic.clip) { padding-top:56px }
+.frame:has(.relic.mini) { padding:16px 3px 12px 20px }
+.frame:has(.zine) { padding:52px 59px 24px }
+.frame:has(.zine.mini) { padding:48px 47px 26px }
+.frame:has(.zine.clip) { padding:62px 44px 21px }
+.widget:is(.neo,.relic,.zine) {
+  --edge:var(--pad); --radius:0px; --secondary:var(--ink); --highlight:var(--accent);
+  --noise:radial-gradient(#18162218 .55em, transparent .9em) 0 0/3em 3em;
+  font-size:1.15px; width:var(--cover); filter:drop-shadow(0 13em 11em #0005);
+}
+.widget:is(.neo,.relic,.zine).mini { width:var(--short) }
+.widget:is(.neo,.relic,.zine).clip { width:var(--wide) }
+:is(.neo,.relic,.zine) .card { box-shadow:none; isolation:isolate }
+:is(.neo,.relic,.zine) .screen { isolation:isolate }
+:is(.neo,.relic,.zine) .details { padding:0; gap:0 }
+:is(.neo,.relic,.zine) .info { gap:3em }
+:is(.neo,.relic,.zine) time { font:12em/1.1 Consolas,monospace }
+:is(.neo,.relic,.zine) time:empty { display:none }
+:is(.neo,.relic,.zine).mini .card { display:flex; align-items:center; gap:15em }
+:is(.neo,.relic,.zine).mini .screen { display:block; aspect-ratio:1; width:61em; flex:none }
+:is(.neo,.relic,.zine).mini .cover { object-fit:cover }
+:is(.neo,.relic,.zine).mini .lower { flex:1; min-width:0 }
+:is(.neo,.zine) .bars { position:absolute; margin:0; height:29em }
+:is(.neo,.zine) .bars i { max-height:100% }
+:is(.neo,.zine) .sprite { position:absolute; display:block; aspect-ratio:1; background:url("/widget-ornaments.png") 0 0/200% 100% no-repeat }
+:is(.neo,.zine) .change { overflow:hidden }
+:is(.neo,.zine) .change > :is(img,canvas),.relic .face :is(img,canvas) {
+  position:absolute; inset:0; width:100%; height:100%; display:block; object-fit:cover;
+}
+.widget.clip :is(.change,.face) > :is(img,canvas) { object-fit:contain; background:#080910 }
+:is(.neo,.relic,.zine) .request { padding:0 6em; gap:7em }
+:is(.neo,.relic,.zine) .request .small { width:38em; height:38em; border-radius:4em }
+:is(.neo,.relic,.zine) .request .info strong { font-size:17em }
+.widget:is(.neo,.relic,.zine) .request .info > span { font-size:13em; color:inherit }
+:is(.neo,.relic,.zine) .seal { width:31em; height:31em }
+:is(.neo,.relic,.zine) .seal svg { width:20em; height:20em }
+
+/* Thorns */
+.neo { --cover:286em; --wide:352em; --short:348em; --accent:#fa244c; --pad:9em; --ink:#f7f6fb; --black:#100f14; --cut:polygon(0 21em,21em 0, calc(100% - 34em) 0,100% 34em,100% calc(100% - 13em),calc(100% - 13em) 100%,30em 100%,0 calc(100% - 30em)) }
+.neo .card { background:linear-gradient(128deg,#555962,#e7ecf8 9%,#45444c 21%,#a8a9b5 59%,#e0e3e7 65%,#323039 79%,#cacad6 89%,#33323b); clip-path:var(--cut) }
+.neo .card:before { content:""; position:absolute; inset:2em; clip-path:inherit; background:repeating-linear-gradient(130deg,#ffffff06 0 1em,transparent 1em 4em),linear-gradient(135deg,#313038,var(--black) 42%,#18181f 80%,#34363e) }
+.neo .screen { clip-path:polygon(0 16em,16em 0,calc(100% - 28em) 0,100% 28em,100% 100%,0 100%) }
+.neo.clip .screen { clip-path:none }
+.neo.clip .card { padding-top:18em; --cut:polygon(0 15em,18em 0,90% 0,100% 18em,100% calc(100% - 18em),93% 100%,6% 100%,0 calc(100% - 18em)) }
+.neo .lower { height:97em }
+.neo .details { padding:0 18em 23em 13em }
+.neo .request { padding-right:60em }
+.neo .details .info { margin:0 56em 0 11em; font-family:Bahnschrift,Arial,sans-serif }
+.neo .details .info > strong { font-style:italic; letter-spacing:-.04em; text-transform:uppercase; font-weight:800; font-size:25em }
+.neo .details .info > span { font:13em Consolas,monospace; text-transform:uppercase; letter-spacing:.1em; color:#e3dee5 }
+.neo .progress { border-radius:0; height:4em; transform:skewX(-29deg); mask-image:repeating-linear-gradient(90deg,black 0 6em,transparent 6em 8em) }
+.neo .timeline { inset:auto 59em 13em 13em; gap:10em }
+.neo .bars { left:-5em; right:auto; transform:skew(-12deg); top:22em; gap:2em }
+.neo .bars i { width:2em }
+.neo .crest { position:absolute; right:-40em; bottom:-5em; width:116em; height:116em; z-index:4; filter:drop-shadow(0 4em 3em #040412aa) }
+.crest .sprite { width:100%; inset:0 }
+.crest .halfA { clip-path:inset(0 50% 0 0); transform-origin:center }
+.crest .halfB { clip-path:inset(0 0 0 49.9%); transform-origin:center }
+.neo .hook { position:absolute; width:118em; height:254em; top:-30em; left:-42em; z-index:2; pointer-events:none; filter:drop-shadow(1em 3em 2em #0007) }
+.neo .hook.r { left:auto; top:auto; right:-40em; bottom:15em; transform:rotate(180deg); z-index:-1 }
+.neo .flare { position:absolute; top:20%; left:72%; width:24em; height:24em; background:white; clip-path:polygon(50% 0,58% 39%,100% 50%,58% 60%,50% 100%,42% 60%,0 50%,42% 39%); animation:thornGlow 2.8s ease-in-out infinite }
+@keyframes thornGlow { 0%,100% { opacity:.25; scale:.65 }36% { opacity:1; scale:1.18 }61% { opacity:.55; scale:.92 } }
+.neo.mini .card { padding:10em 12em 10em 17em; gap:13em }
+.neo.mini .screen { clip-path:polygon(0 8em,8em 0,100% 0,100% 90%,90% 100%,0 100%) }
+.neo.mini .lower { height:62em }
+.neo.mini .details { padding:0 12em }
+.neo.mini .hook { width:86em; height:142em; top:-35em; left:-37em }
+.neo.mini .hook.r { left:auto; right:-37em }
+.neo.mini .crest { right:-22em; bottom:-13em; width:106em; height:106em }
+.neo.mini .details .info > strong { font-size:22em }
+.neo.mini .bars { top:15em }
+.neo.clip .hook { width:96em; left:-39em; z-index:-1 }
+.neo.clip .hook.r { left:auto; right:-39em }
+.neo.clip .crest { width:94em; height:94em; bottom:1em; right:-28em }
+.neo .inkmark { display:none }
+.neo.ink { --accent:#161419; --ink:#100f13 }
+.neo.ink .card { background:#121116 }
+.neo.ink .card:before { background:var(--noise),#eeece6 }
+.neo.ink .details .info > span { color:#181519 }
+.neo.ink .hook { filter:drop-shadow(0 0 1.6em #fffd) }
+.neo.ink .hook path { fill:#09080b; stroke:#e8e7e0; stroke-width:.7 }
+.neo.ink .sprite { display:none }
+.neo.ink .inkmark { display:block; width:100%; height:100%; position:absolute; filter:drop-shadow(0 0 .7em #fff) }
+.neo.ink .crest { filter:drop-shadow(0 0 1.6em #fffd) }
+.neo.ink .inkmark path { fill:#07060b; stroke:#e5e2d9; stroke-width:.4 }
+.neo .emblem { position:absolute; inset:0; display:grid; place-items:center; opacity:0 }
+.neo .emblem .sprite,.neo.ink .change .inkmark { width:48%; aspect-ratio:1; height:auto }
+.neo.ink .change .inkmark { filter:invert(1) }
+.iris { position:absolute; inset:-55%; transform-origin:50% 50%; background:conic-gradient(from 2deg,#393944,#efebff 3%,#101013 6%,#47494f 11%,#141419 15%); clip-path:polygon(50% 50%,50% -10%,100% -10%,100% 26%,56% 48%) }
+.ink .iris { background:conic-gradient(#101015,#393940 10%,#111) }
+
+/* Shards */
+.relic { --cover:258em; --short:344em; --wide:336em; --pad:0em; --ink:#fff5ee; --accent:#ffa8ae }
+.relic .card { background:none }
+.relic .screen { overflow:visible; background:transparent }
+.relic .screen>.cover { clip-path:var(--outline) }
+.relic .lower { height:83em; text-shadow:0 2em 3em #140910,0 1em 8em #140910 }
+.relic .details { gap:12em; padding:0 6em }
+.relic.art .lower { margin-top:16em }
+.relic .details .info > strong { font:normal 23em/1.18 Georgia,serif; text-transform:uppercase; letter-spacing:.054em }
+.relic .details .info > span { font-size:14em; letter-spacing:.13em; text-transform:uppercase; color:#ffd2d3; opacity:1; margin-top:.34em }
+.relic .remaining { color:white; background:#920e23; padding:.26em .68em; font-size:15em; clip-path:polygon(10% 0,100% 0,90% 100%,0 100%) }
+.relic .prism,.relic .drift,.relic .piece,.relic .burst,.relic .fragment,.relic .face,.relic .glint { position:absolute; inset:0; pointer-events:none }
+.relic .prism { z-index:1 }
+.relic .prism svg { width:100%; height:100%; overflow:visible }
+.relic .drift { z-index:-1; filter:drop-shadow(0 4em 3em #100303) }
+.relic .piece { transform-origin:var(--origin) }
+.relic .piece img { object-fit:cover; width:100%; height:100%; filter:brightness(.92) saturate(1.3) }
+.relic .piece:after { content:""; position:absolute; inset:0; background:linear-gradient(115deg,#fff8,transparent 30%,#ff362a40 47%,#fff5 73%,#4600005e) }
+.relic:not(.paused) .piece { animation:floatBit 3.2s ease-in-out var(--wait) infinite alternate }
+@keyframes floatBit { from { translate:0 -4em; rotate:-2deg }to { translate:0 4em; rotate:3deg } }
+.relic.clip .screen { box-shadow:0 0 0 1em #d9c3c4aa }
+.relic.clip .lower { height:88em }
+.relic.clip .details { padding-inline:3em }
+.relic.mini .card { gap:25em; padding:0 13em 0 0; background:linear-gradient(90deg,transparent 12%,#31070ff5 34%,#3f060fc7 60%,transparent) }
+.relic.mini .screen { width:82em }
+.relic.mini .lower { height:80em }
+.relic.mini .details { padding:0; gap:5em }
+.relic.mini .details .info > strong { font-size:20em }
+.relic.mini .details .info > span { font-size:13em }
+.relic.mini .remaining { font-size:14em }
+.relic.mini .prism { opacity:.68 }
+.relic .burst { z-index:4 }
+.relic .fragment { transform-style:preserve-3d }
+.relic .face { backface-visibility:hidden; transform-origin:inherit; clip-path:var(--cut) }
+.relic .face.reverse { transform:rotateY(180deg) }
+.relic .glint { background:linear-gradient(125deg,#fff9,#fff0 50%,#ffd1ce99); opacity:0 }
+.relic .screen:has(.burst)>:is(.cover,video,.prism) { visibility:hidden }
+.relic .screen:has(.burst) .piece { animation-play-state:paused }
+
+/* Zine */
+.zine { --cover:277em; --wide:342em; --short:318em; --ink:#111014; --accent:#ff2486; --pad:10em; transform:rotate(-4deg); --rip:polygon(0 1%,5% 0,7% 1%,14% 0,23% 1%,29% 0,34% 1%,63% 0,68% 1%,89% 0,96% 1%,100% 0,100% 94%,98% 97%,100% 98%,92% 99%,88% 98%,75% 100%,65% 99%,61% 100%,43% 99%,38% 100%,32% 98.6%,14% 100%,9% 98%,3% 99%,0 100%,1% 94%,0 91%,.4% 86%,0 74%) }
+.zine .card { background:var(--noise),#f2eee3; clip-path:var(--rip) }
+.zine .card:before { content:""; position:absolute; inset:60% 0 0 75%; background:radial-gradient(#170f1677 .92em,transparent 1.26em) 0 0/4em 4em; mask-image:linear-gradient(110deg,transparent 5%,black) }
+.zine .lower { height:92em }
+.zine .details { padding:0 4em 8em }
+.zine .details .info { justify-items:start; gap:1em; margin-right:51em; transform:rotate(-1.6deg) }
+.zine .details .info > strong { max-width:100%; text-transform:uppercase; font:italic 30em/1.12 Impact,"Arial Black",sans-serif; letter-spacing:.02em; overflow:clip; padding-right:.15em }
+.zine .details .info > span { max-width:100%; padding:.08em .53em; font:bold 14em/1.28 Consolas,monospace; text-transform:uppercase; letter-spacing:.014em; background:#17151a; transform:rotate(2deg); color:white; opacity:1 }
+.zine .remaining { position:absolute; right:.4em; bottom:1.2em; font-weight:bold; background:#ff418e; color:black; padding:.1em .33em }
+.zine .bars { color:#19171d; right:3em; top:18em; gap:2em; transform:skew(-10deg) }
+.zine .bars i { width:4em; border-radius:0; background:currentColor }
+.zine .paper { position:absolute; inset:2em -4em -1em -7em; rotate:9deg; z-index:-1; clip-path:var(--rip); background:repeating-linear-gradient(45deg,transparent 0 2em,#100a1194 2em 3em),var(--accent) }
+.zine .cut-tape { position:absolute; width:118em; height:36em; top:2em; left:-34em; background:var(--noise),#141316ed; rotate:-23deg; clip-path:polygon(0 0,100% 0,98% 10%,100% 20%,97% 30%,100% 40%,98% 50%,100% 66%,98% 77%,99% 87%,96% 100%,0 100%,2% 90%,0 70%,2% 55%,1% 46%,3% 30%) }
+.zine .cut-tape:before { content:"× × ×"; font:bold 20em/1.7 "Courier New",monospace; color:#f1ece2; display:block; text-align:center }
+.zine .pin { background-position:100% 0; right:-44em; top:-40em; width:114em; rotate:19deg; filter:drop-shadow(0 4em 3em #0008) }
+.zine .paper-edge { position:absolute; inset:0; background:#e5d6c3 }
+.zine .scribble path { stroke-dasharray:1 }
+.zine :is(.cut-tape,.scribble,.pin) { z-index:2; position:absolute }
+.zine .scribble { width:65em; height:64em; left:-44em; bottom:55em; rotate:-11deg }
+.zine.clip { transform:none }
+.zine.clip .pin { width:70em; right:-37em; top:-58em }
+.zine.clip .cut-tape { top:-32em; height:30em; rotate:-12deg; left:-24em }
+.zine.clip .scribble { bottom:33em; width:56em; height:56em; left:-36em }
+.zine.mini .card { padding:11em 16em }
+.zine.mini .lower { height:64em }
+.zine.mini .details { padding:0 }
+.zine.mini .remaining { display:none }
+.zine.mini .details .info > strong { font-size:25em }
+.zine.mini .pin { width:83em; right:-35em; top:-39em }
+.zine.mini .cut-tape { width:83em; height:29em; top:-9em }
+.zine.mini .cut-tape:before { font-size:17em }
+.zine.mini .scribble { width:51em; height:48em; left:-16em; bottom:-12em }
+.zine.mini .bars { top:29em }
+.zine.mini .paper { rotate:6deg }

@@ -70,3 +70,4 @@ test reads the installed user's library.
 - `src/server.rs` and `src/store.rs` implement the loopback API, validation and persistent data.
 - `src/twitch.rs` and `src/twitch/` implement OAuth, Helix and EventSub. `redemptions.rs` handles pending purchase decisions, confirmations and reconnect recovery.
 - `web/panel.html` and `web/widget.html` are compiled into the binary with `include_str!`. The panel header and favicon share `web/icon.png`, a 96 px copy of the icon served at `/icon.png`. Rebuild after changing any of these files.
+- `web/designs/live.js` mounts the OBS designs shared by the dock, settings and viewer. Keep the options in `web/panel.html` and accepted theme IDs in `src/store.rs` in sync. Thorns (`thorns`, `thorns_ink`), Shards (`shards`) and Zine (`zine`) use `nocturne.js` and `nocturne.css`. The server embeds the two decorations from `ornaments.png`. Shards uses stills from the shared video during a transition.

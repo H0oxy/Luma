@@ -3461,7 +3461,7 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.equal(gallery.parentElement,get("studio-pages"));
   assert.equal(run("galleryButton"),get("designs"));
   assert.equal(get("designs")["aria-expanded"],"true");
-  assert.equal(gallery.children.length,17);
+  assert.equal(gallery.children.length,21);
   const family = ["island","mist","glass"];
   assert.deepEqual(select.options.slice(0,3).map(option=>option.value),family);
   assert.deepEqual(gallery.children.slice(0,3).map(tile=>tile.dataset.design),family);
@@ -3478,7 +3478,8 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.deepEqual(posts,[]);
   get("menu").close();
   assert.deepEqual(mounted,["panorama","orbit","ticket","cassette","xp",
-    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass"]);
+    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass",
+    "thorns","thorns_ink","shards","zine"]);
   const pulseGlass=gallery.children.find(tile=>tile.dataset.design==="pulse_glass");
   assert.ok(pulseGlass.classList.contains("locked"));
   assert.equal(pulseGlass["aria-label"],"Пульс · Стекло");
@@ -3519,10 +3520,13 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.equal(orbit["aria-pressed"],"true");
   await orbit.onclick();
   assert.equal(posts.length,1);
-  assert.equal(mounted.length,14);
+  assert.equal(mounted.length,18);
   const deck=gallery.children.find(tile=>tile.dataset.design==="deck");
   const pulseMist=gallery.children.find(tile=>tile.dataset.design==="pulse_mist");
-  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"]]) {
+  const additions = ["thorns","thorns_ink","shards","zine"].map(name =>
+    [gallery.children.find(tile=>tile.dataset.design===name),name]);
+  assert.deepEqual(additions.map(([tile])=>tile["aria-label"]),["Шипы · Хром","Шипы · Тушь","Осколки","Самиздат"]);
+  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"],...additions]) {
     get("designs").onclick();
     await tile.onclick();
     assert.deepEqual(posts.at(-1),{instance:17,widget_theme:theme});

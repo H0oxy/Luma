@@ -121,6 +121,10 @@ pub fn widget_theme(value: &Value) -> bool {
                 | "pulse"
                 | "pulse_mist"
                 | "pulse_glass"
+                | "thorns"
+                | "thorns_ink"
+                | "shards"
+                | "zine"
         )
     )
 }
@@ -1597,6 +1601,10 @@ mod tests {
             "pulse",
             "pulse_mist",
             "pulse_glass",
+            "thorns",
+            "thorns_ink",
+            "shards",
+            "zine",
         ] {
             assert!(widget_theme(&json!(name)));
             write_json(&path, &json!({"widget_theme":name})).unwrap();

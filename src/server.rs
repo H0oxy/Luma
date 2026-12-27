@@ -331,6 +331,8 @@ pub fn router(app: App) -> Router {
                         "\n",
                         include_str!("../web/designs/motion.js"),
                         "\n",
+                        include_str!("../web/designs/nocturne.js"),
+                        "\n",
                         include_str!("../web/designs/live.js"),
                         "\nreturn {variants, mountDesign};\n})();\n",
                         include_str!("../web/widget-themes.js")
@@ -359,8 +361,19 @@ pub fn router(app: App) -> Router {
                         "\n",
                         include_str!("../web/designs/changes.css"),
                         "\n",
-                        include_str!("../web/designs/live.css")
+                        include_str!("../web/designs/live.css"),
+                        "\n",
+                        include_str!("../web/designs/nocturne.css")
                     ),
+                )
+            }),
+        )
+        .route(
+            "/widget-ornaments.png",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    &include_bytes!("../web/designs/ornaments.png")[..],
                 )
             }),
         )
@@ -2741,6 +2754,10 @@ mod tests {
                 "/widget-themes.css",
                 &include_bytes!("../web/widget-themes.css")[..],
             ),
+            (
+                "/widget-ornaments.png",
+                &include_bytes!("../web/designs/ornaments.png")[..],
+            ),
         ] {
             let res = router.clone().oneshot(get_request(path)).await.unwrap();
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
@@ -2749,11 +2766,15 @@ mod tests {
         for (path, markers) in [
             (
                 "/widget-themes.js",
-                ["function widgetFace(", "function mountDesign("],
+                [
+                    "function widgetFace(",
+                    "function mountDesign(",
+                    "nocturneMotion(",
+                ],
             ),
             (
                 "/widget-designs.css",
-                [".jelly.clip", ".pulse[data-material"],
+                [".jelly.clip", ".pulse[data-material", ".relic.clip"],
             ),
         ] {
             let res = router.clone().oneshot(get_request(path)).await.unwrap();
