@@ -15,23 +15,28 @@
   <a href="https://github.com/H0oxy/Luma/releases/tag/v0.9.0">What’s new in 0.9.0</a>
 </p>
 
-![Smart crossfade illustration. Two waveforms share a moving playhead. The yellow bass curves switch faster than the blue volume curves.](docs/media/smart-crossfade.gif)
+<p align="center">
+  <img src="docs/media/luma-island-mini.gif" width="100%" alt="The Island widget expands for two viewer requests, then folds back into one line.">
+  <br>
+  <strong>Island in Mini mode</strong> expands for viewer requests, then folds back into a single line.
+</p>
 
-**Follow the handoff.** Open **Now → Crossfade graph** next to Volume. The cursor follows playback. Blue shows volume, yellow shows bass, mint shows midrange and violet shows filtering.
+## Your OBS dock
 
-*These silent animations illustrate how transitions work. Each pair gets its own timing and curves.*
+Manage requests, reorder the queue and set separate levels for your headphones and stream.
 
-## Where should the next track start?
+<p align="center">
+  <img src="docs/media/luma-dock.png" width="720" alt="Luma’s OBS dock with the playlist menu, viewer requests, queue, volume controls and widget preview.">
+</p>
 
-![Illustration of the outgoing and incoming cue markers moving into alignment on a shared accent.](docs/media/phrase-cues.gif)
+## Smart crossfade
 
-**Smart crossfade** checks possible exits and entrances ahead of time. It can line up a drum hit while keeping the lead-in. If the analysis isn’t ready, playback continues. [How Luma prepares a transition](docs/crossfade.md)
+<p align="center">
+  <img src="docs/media/phrase-cues.gif" width="394" alt="Illustration of two musical cues lining up on a shared accent.">
+  <img src="docs/media/smart-crossfade.gif" width="334" alt="Illustration of a fast yellow bass swap during a longer blue volume fade.">
+</p>
 
-## Skip as fast as you like
-
-![Illustration of Next through A, B, C and D. Only C and D remain in the final fade.](docs/media/rapid-next.gif)
-
-**Next** and **Previous** keep only the current pair in the fade. Set a separate manual fade from **0.1 to 3 seconds** or switch it off under **Settings → Playback → Track transitions**.
+Luma compares possible exits and entrances before the next song starts. Open **Now → Crossfade graph** to follow the mix. In these examples, yellow shows bass and blue shows volume. [How it works](docs/crossfade.md)
 
 ## New OBS widgets
 
