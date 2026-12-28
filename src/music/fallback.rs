@@ -16,7 +16,7 @@ pub fn enabled(settings: &Value) -> bool {
     allow("https://soundcloud.com", settings).is_ok()
 }
 
-fn clean(text: &str) -> String {
+pub(super) fn clean(text: &str) -> String {
     static LABELS: LazyLock<Regex> = LazyLock::new(|| {
         Regex::new(concat!(
             r"(?i)[(\[]\s*(?:official\s+)?",

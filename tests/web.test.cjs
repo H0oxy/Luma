@@ -4436,3 +4436,25 @@ test("Twitch switches, removed rewards and failed edits leave the editor reusabl
   assert.equal(get("tw-save").classList.contains("hidden"),false);
   assert.equal(posts.length,1);
 });
+
+test("a playlist row can preview related songs and add a single batch without starting Endless Jam",async()=>{
+  const selected={url:"https://soundcloud.com/test/a",title:"A",row_id:"second",artist:"Solo"};
+  const results=["B","C"].map(title=>({title,url:"https://soundcloud.com/test/"+title}));
+  const data={"/api/state":{instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"Other"}},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Set",tracks:[{...selected,row_id:"first"},selected]}]},
+    "/api/cmd":{ok:true,instance:7,search_id:"one",results}};
+  const {get,posts,run}=await page("panel",data);
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  list.lastChild.children[1].onclick();
+  const preview=get("menu-items").children.find(b=>b.lastChild==="Похожие треки");
+  assert.ok(preview);
+  await preview.onclick();
+  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:selected.url,row_id:"second",preview:true}]);
+  assert.equal(get("jam-seed").textContent,"A · Solo");
+  const urls=results.map(t=>t.url);
+  data["/api/cmd"]={ok:true,added:urls};
+  await get("jam-all").onclick();
+  assert.deepEqual(posts[1],{cmd:"jam_add",instance:7,search_id:"one",urls});
+  assert.equal(posts.length,2);
+});

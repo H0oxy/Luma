@@ -81,12 +81,19 @@ second search, a 50-song batch, blocked rows and retrying a partial batch.
 The bundled yt-dlp returned 79 YouTube recommendations and 50 SoundCloud
 recommendations in sample lookups. Availability and ranking vary by track.
 
-The playlist row action starts Endless Jam directly. The server resolves
-the playlist ID and recording URL before and after the lookup. A removed
-row or a newer Jam start or stop invalidates the pending action. Only a
-successful lookup replaces the previous recommendations. Tests cover a
-reorder, stale actions, and preserving the playing song, a viewer request
-and a manual addition.
+The playlist row now offers a one-off **Similar tracks** picker as well as
+the direct **Start Jam** action. Both resolve the playlist ID, recording
+URL and optional row ID. A removed row invalidates a late reply. A newer
+Jam start or stop also invalidates a pending direct start. Previewing a
+song leaves the current session alone.
+
+Taking the catalogue's first rows verbatim could bury every other artist
+behind a long run by the seed artist. [Local ordering](playlist-order.md)
+now considers nearby alternatives, including across refill boundaries.
+Tests cover cached order, stale actions, single-artist lists, exhausted
+seeds, and preserving the playing song, a viewer request and a manual
+addition. The panel test adds one song, starts and stops both ways and
+verifies that the manual addition survives.
 
 ## Saving the current track
 

@@ -2687,7 +2687,10 @@ function newTrackRow(t, pid, instance, current=false, mixed=false) {
       const r = await cmd("q_add",identity);
       toast(r.ok ? tr("Трек добавлен в очередь") : r.error);
     }));
-    if (!q) choices.push(choice("jam",tr("Начать джем"),() => playlistJam(identity,t.title)));
+    if (!q) {
+      choices.push(choice("jam",tr("Похожие треки"),() => openJam(t,{cmd:"pl_jam",...identity,preview:true})));
+      choices.push(choice("jam",tr("Начать джем"),() => playlistJam(identity,t.title)));
+    }
     openMenu(t.title,choices);
   };
   const button = (name,title,click,cls) => h("button",{class:cls,title,"aria-label":title,onclick:click},icon(name,name==="play"));

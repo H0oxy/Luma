@@ -3,6 +3,7 @@ pub mod direct;
 pub mod fallback;
 pub mod jam;
 mod sources;
+pub(crate) mod variety;
 pub(crate) mod youtube;
 use anyhow::{Context, Result, ensure};
 use regex::Regex;
