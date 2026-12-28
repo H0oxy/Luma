@@ -84,6 +84,7 @@ fn repeated_clicks_preserve_the_running_decoder_and_seek_supersedes_release() {
     assert!(!e.playback.pausing());
     assert_eq!(e.elapsed(), 47.25);
     assert_eq!(e.current.as_ref().unwrap().heard, 0.1);
+    assert!(p.callback(441, false).iter().all(|&s| s == 0));
     e.command(&json!({"cmd":"pause","eid":id}));
     assert!(!e.paused);
     assert!(e.playback.starting());
@@ -109,6 +110,7 @@ fn queued_selection_during_release_cannot_be_parked_by_the_old_click() {
     assert!(!e.paused);
     assert_eq!(e.orders.len(), 1);
     assert_eq!(e.orders[0].id, old);
+    assert!(p.callback(441, false).iter().all(|&s| s == 0));
     assert!(replies.try_recv().is_err());
 }
 
@@ -131,4 +133,74 @@ fn a_pause_tail_that_reaches_verified_eof_stops_before_the_next_request() {
     assert_eq!(e.previous.len(), 1);
     assert_eq!(e.orders[0].id, next);
     assert_eq!(p.played(), 1.);
+}
+
+#[test]
+fn a_command_after_the_last_pause_block_settles_only_verified_requests() {
+    for command in ["skip", "play_now"] {
+        for complete in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, mut replies) = App::new(dir.path());
+            let mut e = app.inner.lock();
+            let p = playing(&mut e, Origin::Order("first".into()));
+            e.position = 0.;
+            e.draining = complete;
+            let next = enqueue(&mut e, 2);
+            p.callback(441 * 96, false);
+            e.command(&json!({"cmd":"pause"}));
+            p.callback(4410, false);
+            assert!(p.pause_ready());
+            // Command arrives before the worker can park the paused source.
+            let eid = if command == "skip" {
+                e.current.as_ref().unwrap().id
+            } else {
+                next
+            };
+            e.command(&json!({"cmd":command, "eid":eid}));
+            if command == "play_now" && !complete {
+                assert_eq!(e.orders[0].resume_at, 1.);
+            } else {
+                assert_eq!(
+                    replies.try_recv().ok(),
+                    Some(("first".into(), complete)),
+                    "{command}"
+                );
+                assert!(e.orders.iter().all(|o| o.id == next));
+            }
+            assert!(replies.try_recv().is_err());
+        }
+    }
+}
+
+#[test]
+fn split_request_credit_and_short_track_gaps_use_delivered_frames() {
+    for offset in [-1, 0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        let item = e.entry(Origin::Order("first".into()), track(1), "viewer".into());
+        e.select_entry(item, 0.);
+        for frames in [180810, 538020, 604170 + offset] {
+            e.playback.feed_stereo(frames as usize);
+            e.playback.callback(frames as usize, false);
+            let at = e.elapsed();
+            e.interrupt(at);
+        }
+        e.command(&json!({"cmd":"skip"}));
+        assert_eq!(replies.try_recv().unwrap().1, offset >= 0, "{offset}");
+    }
+    for offset in [-1, 0, 1] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        let item = e.entry(Origin::Order("short".into()), track(1), "viewer".into());
+        e.select_entry(item, 0.);
+        e.playback.feed_stereo(6615);
+        e.playback.callback(6615, false);
+        e.interrupt((8820 + offset) as f64 / 44100.);
+        e.playback.feed_stereo((123480 - offset) as usize);
+        e.playback.callback((123480 - offset) as usize, false);
+        e.finish(true);
+        assert_eq!(replies.try_recv().unwrap().1, offset <= 0, "{offset}");
+    }
 }

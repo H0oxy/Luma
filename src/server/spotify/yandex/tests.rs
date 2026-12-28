@@ -338,3 +338,27 @@ async fn rejected_login_is_redacted_and_not_saved() {
     assert!(!Api::load(dir.path()).unwrap().connected());
     assert!(Api::new(Some("https://example.com/token"), None).is_err());
 }
+
+#[tokio::test]
+async fn merged_likes_bind_the_owner_even_when_the_first_link_is_public() {
+    use crate::server::spotify::{Import, LikesOwner};
+    let mut api = fixture(Router::new(), Some(TOKEN)).await;
+    api.uid = Some("12345678901234".into());
+    let imports = [
+        Import::Yandex(api.clone(), Source::Shared("public".into())),
+        Import::Yandex(api.clone(), Source::Likes),
+    ];
+    let owner = LikesOwner::group(&imports).unwrap().unwrap();
+    let saved = serde_json::to_string(&owner).unwrap();
+    assert!(!saved.contains("12345678901234") && !saved.contains(TOKEN));
+    let restored = serde_json::from_str(&saved).unwrap();
+    assert!(owner.check(Some(&restored)).is_ok());
+    api.uid = Some("12345678901235".into());
+    for stale in [None, Some(&restored)] {
+        let wrong = Import::Yandex(api.clone(), Source::Likes);
+        let expected = LikesOwner::Yandex(api.library_owner().unwrap())
+            .check(stale)
+            .unwrap_err();
+        assert_eq!(wrong.load(&Value::Null, stale).await.err(), Some(expected));
+    }
+}

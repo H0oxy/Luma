@@ -191,9 +191,12 @@ impl Api {
         self.check_session(generation)?;
         Ok(result)
     }
-    pub(in crate::server::spotify) async fn liked(&self) -> Result<Playlist, String> {
+    pub(in crate::server::spotify) async fn liked(
+        &self,
+        generation: u64,
+    ) -> Result<Playlist, String> {
         self.pages(
-            self.session(),
+            generation,
             text("Мне нравится", "Liked Songs").into(),
             "me/tracks",
             Value::Null,

@@ -37,7 +37,11 @@ impl Pair {
         let i = usize::try_from(d["index"].as_u64()?).ok()?;
         let from = playlist.tracks.get(i)?;
         let to = &playlist.tracks[(i + 1) % playlist.tracks.len()];
-        if from["url"] != d["from"].as_str()? || to["url"] != d["to"].as_str()? {
+        if from["url"] != d["from"].as_str()?
+            || to["url"] != d["to"].as_str()?
+            || from["row_id"] != d["from_row"]
+            || to["row_id"] != d["to_row"]
+        {
             return None;
         }
         let mut settings = Server::route(e);

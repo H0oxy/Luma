@@ -141,7 +141,7 @@ async fn panel_transport_keeps_one_decoder_and_one_request_credit() {
     eprintln!("HTTP pause at {at:.4}, resumed at {parked:.4}, rapid reversal kept session {first}");
 
     wait_until(&inner, |e| {
-        e.current.as_ref().is_some_and(|c| c.id == request) && e.playback.heard() > 0.2
+        e.current.as_ref().is_some_and(|c| c.id == request) && e.playback.heard() > 2.6
     })
     .await;
     assert_eq!(panel.command("pause", manual, None).await["ok"], false);
@@ -160,14 +160,33 @@ async fn panel_transport_keeps_one_decoder_and_one_request_credit() {
             stream.heard()
         );
     }
-    panel.toggle(request).await;
+    let (other, cursor) = {
+        let mut e = inner.lock();
+        let next = regression::local(
+            &mut e,
+            Origin::Order("other".into()),
+            format!("{}/a.wav", panel.origin),
+        );
+        let id = next.id;
+        e.orders.push_back(next);
+        (id, e.position)
+    };
+    assert!(cursor > 2.5);
+    assert_eq!(panel.command("play_now", other, None).await["ok"], true);
+    wait_until(&inner, |e| {
+        e.current.as_ref().is_some_and(|c| c.id == request) && e.playback.live()
+    })
+    .await;
+    assert_eq!(inner.lock().position, cursor);
+    eprintln!("HTTP request returned after another order at {cursor:.4}");
+    assert_eq!(replies.try_recv().unwrap(), ("other".into(), true));
     let reply = timeout(Duration::from_secs(8), replies.recv())
         .await
         .unwrap()
         .unwrap();
     assert_eq!(reply, ("local-request".into(), true));
     assert!(replies.try_recv().is_err());
-    assert_eq!(inner.lock().previous.len(), 2);
+    assert_eq!(inner.lock().previous.len(), 3);
     worker.abort();
     server.abort();
 }

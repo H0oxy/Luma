@@ -85,6 +85,12 @@ impl Buffers {
 }
 
 impl Playback {
+    // The device can still call back until the old stream is dropped.
+    // Close both cursors under the render lock before reading either one.
+    pub(crate) fn stop_output(&self) {
+        self.buffers.lock().parked = true;
+    }
+
     pub(crate) fn at_end(&self) -> bool {
         let b = self.buffers.lock();
         b.frames > 0 && b.pcm.is_empty() && (!b.stream_required || b.stream_position == b.frames)

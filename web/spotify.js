@@ -121,7 +121,7 @@ const Spotify = (() => {
       visible($("import-retry"),true);
       return message(status,() => r.error || tr("Не получилось"),"err");
     }
-    if (!task && r.import_job && !r.import_job.paused && r.import_job.job !== finishedJob) return restore(r.import_job);
+    if (!task && r.import_job && !r.import_job.paused && r.import_job.job !== finishedJob?.job) return restore(r.import_job);
     if (!$("import-url").value) $("import-by-link").open = !r.connected && !r.pending;
     visible($(provider+"-ready"),r.connected);
     visible($("import-ready"),r.connected && !r.pending && !r.error);
@@ -267,16 +267,31 @@ const Spotify = (() => {
       parked = null;
       visible($("import-strip"),false);
     }
-    if (!job?.job || task || finishedJob === job.job || S?.instance == null) return;
-    if (job.paused && (parked?.job === job.job || dialogOpen())) return;
-    const entry = {instance:S.instance,service:job.service,job:job.job,dialog:true};
+    if (!job?.job || task || finishedJob?.job === job.job || S?.instance == null) return;
+    if (job.paused && ((parked?.job === job.job && parked.attempt === job.attempt) || dialogOpen())) return;
+    const entry = {instance:S.instance,service:job.service,job:job.job,attempt:job.attempt,dialog:true};
     beginDialog(entry,dialogOpen());
     return follow(entry);
   }
 
+  function clearLink(input,origin) {
+    if (input && origin === viewPl && $("pl-url").value.trim() === input) $("pl-url").value = "";
+  }
+
   function watch(reply,input,origin,instance) {
-    if (instance !== S?.instance || task?.job === reply.job) return;
-    const entry = {instance,input,origin,service:reply.service,job:reply.job,dialog:true,collection:true};
+    if (instance !== S?.instance) return;
+    // The state stream can deliver this job, even its receipt, before pl_add returns.
+    const attached = task || parked;
+    if (attached?.job === reply.job) {
+      Object.assign(attached,{input,origin,collection:true});
+      return;
+    }
+    if (task) return;
+    if (finishedJob?.job === reply.job) {
+      if (finishedJob.saved) clearLink(input,origin);
+      return;
+    }
+    const entry = {instance,input,origin,service:reply.service,job:reply.job,attempt:reply.attempt,dialog:true,collection:true};
     beginDialog(entry,false);
     return follow(entry);
   }
@@ -314,16 +329,16 @@ const Spotify = (() => {
     visible($("import-strip"),false);
     visible($("import-live"),false);
     visible($("import-recovery"),false);
-    if (reply.done) finishedJob = entry.job;
     const rows = reply.reports || [{...result,skipped:reply.skipped || 0}];
     const saved = rows.filter(row => row.ok && row.added > 0).length;
+    if (reply.done) finishedJob = {job:entry.job,saved};
     const complete = result.ok && (result.kept || saved === rows.length || !!entry.destination);
     const summary = () => result.kept ? L("Сохранённые треки остались в плейлисте.","Saved tracks are still in the playlist.") : reply.reports
       ? (result.error ? result.error+" " : "") + tr("Сохранено плейлистов — {0} из {1}",saved,reply.collections)
       : result.error || (saved ? tr("Импорт завершён") : tr("Новых треков нет"));
     if (saved) {
       tick();
-      if (entry.input && entry.origin === viewPl && $("pl-url").value.trim() === entry.input) $("pl-url").value = "";
+      clearLink(entry.input,entry.origin);
     }
     if (!dialogOpen()) {
       const name = !reply.reports && saved && result.name ? " · "+result.name : "";
@@ -723,11 +738,11 @@ const Spotify = (() => {
     const control = async action => {
       if (parked !== entry || task || S?.instance !== entry.instance || resume.disabled) return;
       resume.disabled = keep.disabled = true;
-      const reply = await request(entry.instance,action,{job:entry.job});
+      const reply = await request(entry.instance,action,{job:entry.job,attempt:entry.attempt});
       if (parked !== entry || task || S?.instance !== entry.instance) return;
       resume.disabled = keep.disabled = false;
       if (!reply.ok) return message(summary,() => reply.error || tr("Плеер не отвечает"),"err");
-      const next = {...entry,dialog:true};
+      const next = {...entry,attempt:reply.attempt,dialog:true};
       beginDialog(next,dialogOpen());
       return follow(next);
     };
@@ -758,10 +773,11 @@ const Spotify = (() => {
     cancel.onclick = async () => {
       if (!active()) return;
       cancel.disabled = true;
-      const r = await request(instance,"cancel",{job});
+      const r = await request(instance,"cancel",{job,attempt:entry.attempt});
       if (!active()) return;
       if (r.done) return finish(r);
-      if (!r.ok) { cancel.disabled = false; label.textContent = r.error; }
+      cancel.disabled = false;
+      if (!r.ok) label.textContent = r.error;
     };
     progress.replaceChildren(h("span",{},label,bar,song),cancel);
     if (entry.dialog) {
@@ -786,6 +802,7 @@ const Spotify = (() => {
         return;
       }
       if (r.ok && !r.done) {
+        entry.attempt = r.attempt;
         failures = 0;
         if (entry.dialog) {
           if (song.textContent !== (r.current || "")) song.title = song.textContent = r.current || "";
@@ -814,6 +831,7 @@ const Spotify = (() => {
       return finish(r);
     }
     function finish(r) {
+      if (r.done) entry.attempt = r.attempt;
       clearTimeout(entry.timer);
       entry.checkReceipt = null;
       task = null;

@@ -71,6 +71,10 @@ pub(crate) fn pcm_bytes(seconds: f64) -> usize {
     (seconds * RATE as f64).round() as usize * FRAME
 }
 
+pub(crate) fn frame_time(seconds: f64) -> f64 {
+    (seconds * RATE as f64).round() / RATE as f64
+}
+
 pub fn pcm_time(bytes: usize) -> (f64, bool) {
     (
         (bytes / FRAME) as f64 / RATE as f64,
@@ -98,6 +102,7 @@ pub fn filter(gain: f64) -> Option<String> {
 
 struct Buffers {
     pcm: VecDeque<u8>,
+    parked: bool,
     limit: usize,
     fade: Option<crossfade::Fade>,
     planned_exit: Option<(f64, f64, f64)>,
@@ -136,6 +141,7 @@ impl Default for Buffers {
     fn default() -> Self {
         Self {
             pcm: VecDeque::with_capacity(CAPACITY),
+            parked: false,
             limit: CAPACITY,
             fade: None,
             planned_exit: None,
@@ -376,6 +382,10 @@ impl Playback {
 
     fn render_output(&self, out: &mut [i16], mirror: bool, timestamp: OutputStreamTimestamp) {
         let mut b = self.buffers.lock();
+        if b.parked {
+            out.fill(0);
+            return;
+        }
         let first = mirror == b.stream_required
             && if mirror {
                 b.stream_frames == 0

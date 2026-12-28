@@ -3423,7 +3423,7 @@ function updatePlaylistRows(list, rows) {
 let markedTrack;
 function markCurrent(force = false) {
   const now = S?.now;
-  const key = JSON.stringify([S?.instance,now?.eid,now?.playlist_id,now?.url,S?.paused,S?.pending?.eid]);
+  const key = JSON.stringify([S?.instance,now?.eid,now?.playlist_id,now?.url,now?.row_id,S?.paused,S?.pending?.eid,S?.pending?.row_id]);
   if (!force && key === markedTrack) return;
   markedTrack = key;
   for (const row of $("pl-tracks").children) {

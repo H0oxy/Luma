@@ -182,13 +182,23 @@ pub(super) async fn lookup(
         return primary;
     }
     let Some(artist) = song.artists.first() else {
-        return Ok(None);
+        return primary;
     };
-    match music::fallback::lookup_catalog(artist, &song.title, song.seconds, route).await {
-        Ok(Some(track)) => Ok(Some(track.meta)),
-        Ok(None) => Ok(None),
-        Err(e) if !youtube => Err(e.to_string()),
-        Err(_) => primary,
+    let fallback = music::fallback::lookup_catalog(artist, &song.title, song.seconds, route)
+        .await
+        .map(|hit| hit.map(|track| track.meta))
+        .map_err(|e| e.to_string());
+    after_miss(primary, fallback)
+}
+
+// An empty result is final only if neither enabled source failed.
+fn after_miss(
+    primary: Result<Option<Value>, String>,
+    fallback: Result<Option<Value>, String>,
+) -> Result<Option<Value>, String> {
+    match fallback {
+        Ok(None) => primary,
+        other => other,
     }
 }
 
@@ -217,6 +227,17 @@ async fn search_youtube(song: &Song, route: &Value) -> Result<Option<Value>, Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_match_can_resolve_a_failed_catalogue_lookup() {
+        let failed = Err("offline".to_owned());
+        let found = Ok(Some(serde_json::json!({"url":"test"})));
+        assert_eq!(after_miss(failed.clone(), Ok(None)), failed);
+        assert_eq!(after_miss(Ok(None), failed.clone()), failed);
+        assert_eq!(after_miss(failed.clone(), failed.clone()), failed);
+        assert_eq!(after_miss(failed, found.clone()), found);
+        assert_eq!(after_miss(Ok(None), Ok(None)), Ok(None));
+    }
 
     #[tokio::test]
     async fn unsearchable_catalog_entries_are_skips_in_soundcloud_only_imports() {

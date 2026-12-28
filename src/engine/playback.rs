@@ -76,8 +76,8 @@ async fn prepare(
             })
             .map(Arc::downgrade)
             .unwrap_or_default();
-        let resuming =
-            e.current.as_ref().is_some_and(|cur| cur.id == item.id) && e.playback.starting();
+        let resuming = (requested > 0. && requested == item.resume_at)
+            || (e.current.as_ref().is_some_and(|cur| cur.id == item.id) && e.playback.starting());
         (e.cache.clone(), e.s.clone(), login, resuming)
     };
     let original_key = item.audio_key();
@@ -129,12 +129,9 @@ async fn prepare(
         let local = cached.is_some();
         let expected = cached.as_ref().map_or(known, |c| c.seconds);
         policy(item, &track, expected, &settings)?;
-        // A rendered pause cursor can be closer to EOF than the seek slider
-        // allows. Keep it when it is still inside the verified recording.
         let seek = cached
             .as_ref()
-            .filter(|c| !resuming || requested >= c.seconds)
-            .map_or(requested, |c| requested.min((c.seconds - 0.5).max(0.)));
+            .map_or(requested, |c| c.seek(requested, resuming));
         // Keep the gain mode across seeks, order interruptions and reconnects.
         // A measured zero is different from a missing measurement.
         let (gain, live_gain) = if let Some(gain) = item.gain {

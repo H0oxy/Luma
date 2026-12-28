@@ -576,6 +576,7 @@ async fn renaming_an_empty_destination_during_a_slow_read_survives_restart() {
         name: "Temporary name".into(),
         rename_from: None,
         links: vec!["https://open.spotify.com/playlist/1234567890123456789012".into()],
+        owner: None,
         data: None,
         base: 0,
         marks: vec![],
@@ -598,7 +599,7 @@ async fn renaming_an_empty_destination_during_a_slow_read_survives_restart() {
     let mut source = source_rows(&["A"]);
     let data = source[0]
         .remove(0)
-        .load(&restored.import_settings())
+        .load(&restored.import_settings(), None)
         .await
         .unwrap();
     entry.data = Some(Arc::new(data));
@@ -645,4 +646,141 @@ async fn a_concurrent_library_edit_wins_before_the_batch_is_reapplied() {
     );
     assert_eq!(saved.get(&pid).unwrap().name, "New list");
     assert_eq!(saved.active, original);
+}
+
+#[tokio::test]
+async fn resuming_an_independent_destination_after_the_original_playlist_was_deleted() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fresh(dir.path());
+    let original = server.app.inner.lock().lib.active.clone();
+    server
+        .app
+        .inner
+        .lock()
+        .lib
+        .add(&original, vec![hit("existing")]);
+    insert_job(&server, Destination::Playlist(original.clone()));
+    run(
+        &server,
+        "abc",
+        &server.import_settings(),
+        Some(source_rows(&["A", "B"])),
+        |song| async move {
+            if song.id == "B" {
+                Err("offline".into())
+            } else {
+                Ok(Some(hit(&song.id)))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    let frame = progress(&server);
+    let pid = text(&frame["pid"]);
+    assert_ne!(pid, original);
+    assert_eq!(frame["saved"], 1);
+    server.app.inner.lock().lib.delete(&original);
+    let restored = fresh(dir.path());
+    restored.spotify.jobs.lock()[0].result = None;
+    run(
+        &restored,
+        "abc",
+        &restored.import_settings(),
+        None,
+        |song| async move {
+            assert_eq!(song.id, "B");
+            Ok(Some(hit(&song.id)))
+        },
+    )
+    .await
+    .unwrap();
+    let disk = Library::load(dir.path());
+    assert_eq!(titles(&disk, pid), ["A", "B"]);
+    assert!(disk.get(&original).is_none());
+    assert!(disk.get(pid).unwrap().import.is_none());
+}
+
+#[tokio::test]
+async fn deleting_or_editing_one_target_leaves_the_other_selection_independent() {
+    for deleted in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let server = fresh(dir.path());
+        server
+            .spotify
+            .jobs
+            .lock()
+            .push_front(Job::new("abc".into(), Destination::New, 2, false));
+        let mut groups = source_rows(&["A", "B"]);
+        groups.extend(source_rows(&["C"]));
+        let worker = &server;
+        run(
+            &server,
+            "abc",
+            &server.import_settings(),
+            Some(groups),
+            |song| async move {
+                if song.id == "B" {
+                    let frame = wait_for(worker, |s| s["saved"] == 1).await;
+                    let mut e = worker.app.inner.lock();
+                    let pid = text(&frame["pid"]);
+                    if deleted {
+                        e.lib.delete(pid);
+                    } else {
+                        e.lib.remove(pid, text(&hit("A")["url"]));
+                    }
+                }
+                Ok(Some(hit(&song.id)))
+            },
+        )
+        .await
+        .unwrap();
+        let frame = progress(&server);
+        assert!(frame["reports"][0]["error"].is_string(), "{frame}");
+        assert_eq!(frame["reports"][1]["ok"], true);
+        assert_eq!(frame["resumable"], !deleted);
+        let disk = Library::load(dir.path());
+        let first = disk.get(text(&frame["reports"][0]["pid"]));
+        if deleted {
+            assert!(first.is_none());
+        } else {
+            assert!(first.unwrap().tracks.is_empty());
+            assert!(first.unwrap().import.is_some());
+        }
+        let second = text(&frame["reports"][1]["pid"]);
+        assert_eq!(titles(&disk, second), ["C"]);
+        assert!(disk.get(second).unwrap().import.is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_stale_panel_cannot_cancel_or_dismiss_a_new_worker() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fresh(dir.path());
+    let (pid, task) = interrupted(&server).await;
+    let instance = server.app.inner.lock().instance;
+    server.spotify.jobs.lock()[0].progress.attempt = Some("new".into());
+    let mut cancel = json!({"cmd":"spotify_cancel","job":"abc","instance":instance});
+    for previous in [Value::Null, json!("old")] {
+        cancel["attempt"] = previous;
+        let reply = command(&server, &cancel).await.0;
+        assert_eq!(reply["done"], false, "{reply}");
+        assert_eq!(reply["attempt"], "new");
+    }
+    cancel["attempt"] = json!("new");
+    assert_eq!(command(&server, &cancel).await.0["resumable"], true);
+    assert!(task.await.unwrap_err().is_cancelled());
+    for action in ["spotify_keep", "spotify_resume"] {
+        let stale = json!({"cmd":action,"job":"abc","attempt":"old","instance":instance});
+        let reply = command(&server, &stale).await.0;
+        assert_eq!(reply["done"], true);
+        assert_eq!(reply["attempt"], "new");
+        assert_eq!(reply["resumable"], true);
+    }
+    let keep = json!({"cmd":"spotify_keep","job":"abc","attempt":"new","instance":instance});
+    let started = command(&server, &keep).await.0;
+    assert_ne!(started["attempt"], "new");
+    assert!(started["attempt"].is_string());
+    let frame = wait_for(&server, |s| s["done"] == true).await;
+    assert_eq!(frame["result"]["kept"], true);
+    assert_eq!(titles(&Library::load(dir.path()), &pid), ["A", "C"]);
 }

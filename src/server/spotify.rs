@@ -471,6 +471,9 @@ impl State {
     pub(super) fn attach_job(&self, status: &mut Value) {
         if let Some(job) = self.jobs.lock().iter().find(|job| job.visible()) {
             status["import_job"] = json!({"job":job.key, "service":job.service()});
+            if let Some(attempt) = job.attempt() {
+                status["import_job"]["attempt"] = json!(attempt);
+            }
             if job.result.is_some() {
                 status["import_job"]["paused"] = true.into();
             }
@@ -503,7 +506,10 @@ impl State {
                 "Import job not found.",
             ));
         };
-        if d["cmd"] == "spotify_cancel" && job.result.is_none() {
+        if d["cmd"] == "spotify_cancel"
+            && job.result.is_none()
+            && job.attempt() == d["attempt"].as_str()
+        {
             job.cancel();
         }
         job.view()
@@ -523,6 +529,39 @@ enum Import {
     Mix(mix::Import),
     Link(String),
     Direct(Loaded),
+}
+
+#[derive(Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+enum LikesOwner {
+    Spotify(u64),
+    Yandex([u8; 32]),
+}
+
+impl LikesOwner {
+    fn check(&self, expected: Option<&Self>) -> Result<(), String> {
+        if expected != Some(self) {
+            return Err(i18n::text(
+                "Изменился аккаунт или вход. Завершите этот импорт и выберите «Мне нравится» заново.",
+                "The account or login changed. Finish this import and select Liked Songs again.",
+            ).into());
+        }
+        Ok(())
+    }
+
+    fn group(imports: &[Import]) -> Result<Option<Self>, String> {
+        for import in imports {
+            match import {
+                Import::Spotify(api, kind, _) if kind == "collection" => {
+                    return api.library_grant().map(Self::Spotify).map(Some);
+                }
+                Import::Yandex(api, yandex::Source::Likes) => {
+                    return api.library_owner().map(Self::Yandex).map(Some);
+                }
+                _ => {}
+            }
+        }
+        Ok(None)
+    }
 }
 
 fn sources_enabled(route: &Value) -> bool {
@@ -734,7 +773,7 @@ impl Import {
         }
     }
 
-    async fn load(self, route: &Value) -> Result<Loaded, String> {
+    async fn load(self, route: &Value, owner: Option<&LikesOwner>) -> Result<Loaded, String> {
         match self {
             Self::Link(link) => {
                 if !playlist_link(&link) || music::allow(&link, route).is_err() {
@@ -758,15 +797,23 @@ impl Import {
                 direct: vec![],
                 truncated: false,
             }),
-            Self::Yandex(api, source) => Ok(Loaded::from_list(
-                api.read(&source).await?,
-                false,
-                source.link(),
-                true,
-            )),
+            Self::Yandex(api, source) => {
+                if source == yandex::Source::Likes {
+                    LikesOwner::Yandex(api.library_owner()?).check(owner)?;
+                }
+                Ok(Loaded::from_list(
+                    api.read(&source).await?,
+                    false,
+                    source.link(),
+                    true,
+                ))
+            }
             Self::Spotify(api, kind, id) => {
                 let (list, public) = if kind == "collection" {
-                    (api.liked().await?, false)
+                    // Pin pagination to the session that passed the ownership check.
+                    let generation = api.session();
+                    LikesOwner::Spotify(api.library_grant()?).check(owner)?;
+                    (api.liked(generation).await?, false)
                 } else {
                     metadata(&api, &kind, &id, public::read(&kind, &id)).await?
                 };
@@ -785,7 +832,7 @@ impl Import {
 async fn single(server: &Server, key: &str, route: &Value, import: Import) {
     let state = &server.spotify;
     let song = async {
-        let data = import.load(route).await?;
+        let data = import.load(route, None).await?;
         let song = data
             .list
             .songs

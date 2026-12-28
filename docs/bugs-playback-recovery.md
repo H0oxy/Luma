@@ -172,3 +172,17 @@ policy check and redemption decision.
 
 The [transition checks](latency.md#track-transitions-in-074) cover two
 device clocks, queue changes, late gain measurements and stale results.
+
+## A late Pause callback could change the next command
+
+Skip or Play now arriving after the final block could refund or requeue a
+fully played short order. A late mirror callback could also play frames
+past the parked position. Stop callbacks under the output lock before
+taking credit. Only a draining decoder with no remaining source frames
+and a confirmed required output can report completion at this boundary.
+
+The 30-second credit and the 50 ms short-track gap are checked on the
+output frame grid. A late return through the queue keeps a valid saved
+cursor even inside the final half second. Explicit seeks keep their cap.
+[Review tests](review-playback-imports.md) cover the boundary on both
+sides, a stalled mirror and a muted return through the panel API.

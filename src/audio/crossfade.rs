@@ -120,6 +120,7 @@ impl Playback {
     // The incoming source reopens at the same frame through the normal seek.
     pub(crate) fn park(&self) -> (f64, Parked) {
         let mut b = self.buffers.lock();
+        b.parked = true;
         let frames = if b.stream_required {
             b.stream_position
         } else {

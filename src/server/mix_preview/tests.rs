@@ -325,3 +325,34 @@ async fn superseded_click_cannot_replace_a_newer_selection() {
     assert_eq!(run.await.unwrap()["ok"], false);
     assert!(text(&inner.lock().snapshot()["now"]["url"]).ends_with("/2.wav"));
 }
+
+#[tokio::test]
+async fn preview_and_click_reject_stale_occurrences_on_either_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut req) = setup(dir.path(), "127.0.0.1");
+    {
+        let mut e = server.app.inner.lock();
+        let p = e.lib.import_list(req["pid"].as_str().unwrap()).unwrap();
+        let rows = Arc::make_mut(&mut p.tracks);
+        rows[0]["row_id"] = json!("left");
+        rows[1]["row_id"] = json!("right");
+    }
+    req["from_row"] = json!("left");
+    req["to_row"] = json!("right");
+    assert_eq!(
+        command(State(server.clone()), Json(req.clone()))
+            .await
+            .unwrap()
+            .0["pending"],
+        true
+    );
+    for cmd in ["mix_preview", "play_transition"] {
+        for field in ["from_row", "to_row"] {
+            let mut stale = req.clone();
+            stale["cmd"] = json!(cmd);
+            stale[field] = json!("removed");
+            let reply = command(State(server.clone()), Json(stale)).await.unwrap().0;
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+    }
+}

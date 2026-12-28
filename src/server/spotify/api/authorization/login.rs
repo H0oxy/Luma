@@ -153,6 +153,7 @@ impl Api {
         match result {
             Ok(tokens) => {
                 state.generation += 1;
+                state.library_grant = None;
                 state.library_access = tokens.scope.as_deref().is_none_or(|scopes| {
                     scopes.split_whitespace().any(|s| s == "user-library-read")
                 });

@@ -173,3 +173,27 @@ The [local audit](audit-playback-and-widget.md) used two panels and both
 heart buttons. Rust tests also reopen the saved playlist, check the next
 row after a drag and an interruption, and reject a late Smart mix result
 after two equal URLs with distinct row IDs traded places.
+
+## A retry could affect a different import attempt or playlist
+
+A late Cancel or Finish command addressed only a job, so another dock
+could stop its replacement. All job controls now check the displayed
+attempt. An early state announcement and the original response share one
+receipt. Only a successful receipt clears the unchanged input in its
+original view.
+
+A stale starting playlist used to block a valid new target. Publication
+now checks that target and its saved order. A conflict stays local to the
+affected playlist. The other selected lists continue. Catalogue failures
+remain retryable when another source has no match. An unfinished Liked
+Songs read verifies the saved owner before requesting the catalogue.
+[Review tests](review-playback-imports.md) cover a restart, two attempts,
+a changed login and an explicitly edited destination.
+
+## A transition could follow a different occurrence of the same recording
+
+The dock, preload and handoff could match two rows by URL. Selecting a
+later copy then showed the first join. A deleted copy could still start
+from its old plan. Both endpoints now check occurrence IDs. Resume and
+preview use the same row as playback. Tests check the actual dock buttons,
+reject a stale click and leave the surviving row in its original place.

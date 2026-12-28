@@ -218,4 +218,7 @@ async fn stalled_output_cannot_advance_a_parked_request_or_block_another_command
     assert!(p.pause_ready());
     assert_eq!(p.park().0, 221. / RATE as f64);
     assert_eq!(p.heard(), 220. / RATE as f64);
+    assert!(p.callback(221, true).iter().all(|&s| s == 0));
+    assert_eq!(p.resume_position(), 221. / RATE as f64);
+    assert_eq!(p.heard(), 220. / RATE as f64);
 }

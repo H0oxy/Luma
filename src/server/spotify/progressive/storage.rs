@@ -23,18 +23,13 @@ pub(super) async fn edit<T: Send + 'static>(
     loop {
         let (mut snapshot, rules) = {
             let jobs = server.spotify.jobs.lock();
-            let job = jobs
-                .front()
+            jobs.front()
                 .filter(|j| j.running(key))
                 .ok_or_else(changed)?;
             let e = server.app.inner.lock();
-            if route.is_some_and(|r| Server::route(&e) != *r)
-                || (route.is_some()
-                    && job
-                        .destination
-                        .id()
-                        .is_some_and(|pid| e.lib.get(pid).is_none()))
-            {
+            // seed checks the starting location. Later writes validate the
+            // actual destination, which may be a separate new playlist.
+            if route.is_some_and(|r| Server::route(&e) != *r) {
                 return Err(changed());
             }
             if let Some(message) = e.lib.save_error()
@@ -171,6 +166,13 @@ pub(super) async fn catalogue(
 }
 
 impl Job {
+    pub(super) fn record_error(&mut self, target: &Target, reason: String) {
+        let mut report = error(reason).0;
+        report["pid"] = json!(target.pid);
+        report["name"] = json!(target.name);
+        self.record(report);
+    }
+
     pub(super) fn update_target(&mut self, target: Arc<Target>, finished: bool) {
         if finished {
             self.progress.targets.retain(|t| t.pid != target.pid);
@@ -184,6 +186,50 @@ impl Job {
         }
         self.show(target);
     }
+}
+
+// A local edit only invalidates this group. A lost worker, a route change
+// or a failed disk write must still stop the entire job.
+pub(super) fn check_conflict(
+    server: &Server,
+    key: &str,
+    route: &Value,
+    reason: String,
+) -> Result<(), String> {
+    let (target, list) = {
+        let jobs = server.spotify.jobs.lock();
+        let target = jobs
+            .front()
+            .filter(|j| j.running(key))
+            .and_then(|j| j.progress.current.clone())
+            .ok_or_else(changed)?;
+        let e = server.app.inner.lock();
+        if Server::route(&e) != *route {
+            return Err(changed());
+        }
+        let list = e
+            .lib
+            .get(&target.pid)
+            .filter(|list| list.import.as_ref().is_some_and(|v| v["key"] == target.key))
+            .cloned();
+        (target, list)
+    };
+    if list.as_ref().is_some_and(|p| target.intact(p)) {
+        return Err(reason);
+    }
+    let mut jobs = server.spotify.jobs.lock();
+    let job = jobs
+        .front_mut()
+        .filter(|j| j.running(key))
+        .ok_or_else(changed)?;
+    if list.is_none() {
+        job.progress.targets.retain(|t| t.pid != target.pid);
+    }
+    if job.collections == 1 {
+        return Err(reason);
+    }
+    job.record_error(&target, reason);
+    Ok(())
 }
 
 pub(super) async fn keep(server: &Server, key: &str) -> Result<(), String> {

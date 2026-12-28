@@ -146,7 +146,7 @@ impl Engine {
         let (p, i) = self.lib.peek()?;
         (p.id == *pid
             && p.smart_mix()
-            && p.tracks[i]["url"] == next.url()
+            && next.matches_row(&p.tracks[i])
             && self.immediate().is_none())
         .then_some(next)
     }
@@ -177,4 +177,33 @@ impl Engine {
             self.take_next();
         }
     }
+}
+
+#[test]
+fn removing_one_copy_cancels_the_explicit_join_to_that_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = vec![
+        json!({"url":"https://example.test/a"}),
+        json!({"url":"https://example.test/b","row_id":"b1"}),
+        json!({"url":"https://example.test/b","row_id":"b2"}),
+    ];
+    e.lib.import_list(&pid).unwrap().tracks = Arc::new(rows.clone());
+    e.lib.apply_mix(&pid, rows, vec![0, 1, 2], "", false);
+    e.take_next();
+    let next = e.playlist_entry(&pid, 1).unwrap();
+    e.auto_mix = Some(Box::new(AutoMix {
+        next: next.clone(),
+        ready: None,
+        normalized: e.s["normalize"] == true,
+        proxy: e.proxy.clone(),
+    }));
+    assert!(e.auto_successor().is_some());
+    e.lib.remove_row(&pid, next.url(), &next.meta["row_id"]);
+    assert!(e.auto_successor().is_none());
+    e.take_next();
+    assert_eq!(e.current.as_ref().unwrap().meta["row_id"], "b2");
+    assert_eq!(e.lib.peek().unwrap().1, 0);
 }

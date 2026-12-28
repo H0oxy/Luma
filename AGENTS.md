@@ -13,6 +13,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Library recovery](docs/bugs-library-recovery.md) covers playlist files, likes, the stop list and imports.
 - [Paid request recovery](docs/bugs-requests-recovery.md) covers Twitch sessions, rewards, donation feeds and receipts.
 - [Playback and widget audit](docs/audit-playback-and-widget.md) covers repeated rows, request cancellation, panel layout and OBS scene changes.
+- [Playback and import review](docs/review-playback-imports.md) covers the post-0.10.0 findings, fixes and local verification.
 - [Track transitions](docs/crossfade.md) covers buffering, timing and playback.
 - [Drum alignment](docs/crossfade-drums.md) covers matching active percussion before a quiet ending.
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.

@@ -244,7 +244,7 @@ async fn library_and_saved_tracks_keep_offsets_and_ignore_foreign_urls() {
         format!("https://open.spotify.com/playlist/{SONG}")
     );
     assert!(api.library(2).await.unwrap()["next"].is_null());
-    let list = api.liked().await.unwrap();
+    let list = api.liked(api.session()).await.unwrap();
     assert_eq!(list.skipped, 2);
     assert_eq!(list.songs[0].title, "Entry 0");
     assert_eq!(list.songs[1].title, "Entry 2");
@@ -305,7 +305,7 @@ async fn saved_tracks_and_playlists_continue_after_five_hundred_items() {
     let api = connected(&dir, &root);
     for list in [
         api.playlist(SONG).await.unwrap(),
-        api.liked().await.unwrap(),
+        api.liked(api.session()).await.unwrap(),
     ] {
         assert_eq!(list.songs.len(), 523);
         assert_eq!(list.skipped, 0);
@@ -403,6 +403,99 @@ async fn refresh_rotation_survives_caller_cancellation_and_does_not_restore_logo
             assert!(saved(&dir).is_null());
         } else {
             api.track(SONG).await.unwrap();
+            assert_eq!(saved(&dir)["refresh_token"], "rotated");
+        }
+    }
+}
+
+#[tokio::test]
+async fn unfinished_likes_survive_token_rotation_but_do_not_follow_a_different_login() {
+    use crate::{
+        App,
+        server::{Server, spotify::command},
+    };
+    use tokio::time::{Duration, timeout};
+    let calls = Arc::new(AtomicUsize::new(0));
+    let observed = calls.clone();
+    let (dir, root) = fixture(
+        Router::new()
+            .route("/api/token", post(|| async { tokens(json!("rotated")) }))
+            .route(
+                "/v1/me/tracks",
+                get(move || async move {
+                    observed.fetch_add(1, Ordering::SeqCst);
+                    // No catalogue returned. The durable target must remain retryable.
+                    StatusCode::BAD_REQUEST
+                }),
+            ),
+    )
+    .await;
+    let account = dir.path().join("spotify-account");
+    let sign_in = |token: &str| {
+        vault::write(
+            &account,
+            &json!({
+                "client_id":ID,"refresh_token":token,"library_access":true
+            }),
+        )
+        .unwrap()
+    };
+    sign_in("first");
+    let mut job = Value::Null;
+    let mut pid = Value::Null;
+    for (step, requests) in [1, 2, 2].into_iter().enumerate() {
+        if step == 2 {
+            sign_in("different");
+        }
+        let (app, _) = App::new(dir.path());
+        let server = Server::new(app);
+        let api = Api::for_test(dir.path(), &root);
+        assert!(server.spotify.api.set(api.clone()).is_ok());
+        let instance = server.app.inner.lock().instance;
+        let action = if step == 0 {
+            json!({"cmd":"spotify_import","destination":null,"url":"https://open.spotify.com/collection/tracks","instance":instance})
+        } else {
+            json!({"cmd":"spotify_resume","job":job,"instance":instance})
+        };
+        let started = command(&server, &action).await.0;
+        assert_eq!(started["ok"], true, "{started}");
+        if step == 0 {
+            job = started["job"].clone();
+        }
+        let status = timeout(Duration::from_secs(3), async {
+            loop {
+                let frame = command(
+                    &server,
+                    &json!({"cmd":"spotify_progress","job":job,"instance":instance}),
+                )
+                .await
+                .0;
+                if frame["done"] == true {
+                    break frame;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        if step == 0 {
+            pid = status["pid"].clone();
+        }
+        assert_eq!(status["pid"], pid);
+        assert_eq!(status["resumable"], true);
+        assert_eq!(calls.load(Ordering::SeqCst), requests);
+        let stored = crate::store::Library::load(dir.path());
+        let checkpoint = stored
+            .get(pid.as_str().unwrap())
+            .unwrap()
+            .import
+            .as_ref()
+            .unwrap();
+        assert!(checkpoint["owner"]["Spotify"].is_u64());
+        assert!(!checkpoint.to_string().contains("rotated"));
+        assert!(status.get("owner").is_none());
+        assert!(api.status().get("library_grant").is_none());
+        if step < 2 {
             assert_eq!(saved(&dir)["refresh_token"], "rotated");
         }
     }

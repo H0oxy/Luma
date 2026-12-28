@@ -4493,3 +4493,24 @@ test("shuffle only targets the opened playlist on explicit click and keeps repea
   assert.equal(new Set(list.children).size,4);
   assert.equal(posts.length,1);
 });
+
+test("Auto follows the exact repeated row and sends both occurrence IDs on click",async()=>{
+  const tracks=["a","b","a","c"].map((url,i)=>({url,title:url,row_id:"r"+i,mix_bpm:120,duration:90}));
+  const now={...tracks[2],playlist_id:"p",kind:"playlist",eid:3,elapsed:20};
+  const data={"/api/state":{instance:5,rev:1,active:"p",now,upcoming:[tracks[3]],queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const calls=[];
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    calls.push(JSON.parse(opt.body));
+    return {ok:true,json:async()=>({ok:false,pending:true})};
+  }});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  assert.equal(list.children[2].pairButton["aria-pressed"],"true");
+  await timers.get(250)();
+  assert.deepEqual(calls[0],{cmd:"mix_preview",pid:"p",instance:5,index:2,from:"a",to:"c",from_row:"r2",to_row:"r3",auto:true});
+  list.firstChild.pairButton.onclick();
+  assert.deepEqual(calls[1],{cmd:"play_transition",pid:"p",instance:5,index:0,from:"a",to:"b",from_row:"r0",to_row:"r1",auto:false});
+});

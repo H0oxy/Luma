@@ -210,6 +210,13 @@ struct Saved {
 }
 
 impl Target {
+    pub(super) fn intact(&self, list: &LocalList) -> bool {
+        self.base
+            .checked_add(self.count(Mark::Saved))
+            .and_then(|end| list.tracks.get(self.base..end))
+            .is_some_and(|rows| signature(rows) == self.order)
+    }
+
     fn apply(
         &mut self,
         list: &mut LocalList,
@@ -217,12 +224,7 @@ impl Target {
         route: &Value,
         rules: &Value,
     ) -> Result<(), String> {
-        let end = self
-            .base
-            .checked_add(self.count(Mark::Saved))
-            .ok_or_else(changed)?;
-        let existing = list.tracks.get(self.base..end).ok_or_else(changed)?;
-        if signature(existing) != self.order {
+        if !self.intact(list) {
             return Err(changed());
         }
         let source = self.data.as_ref().unwrap();

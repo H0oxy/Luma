@@ -165,6 +165,18 @@ impl Api {
         self.uid.is_some()
     }
 
+    pub(super) fn library_owner(&self) -> Result<[u8; 32], String> {
+        let uid = self.uid.as_ref().ok_or_else(|| {
+            text(
+                "Подключите Яндекс Музыку для импорта «Мне нравится».",
+                "Connect Yandex Music to import Liked Songs.",
+            )
+            .to_owned()
+        })?;
+        let hash = ring::digest::digest(&ring::digest::SHA256, uid.as_bytes());
+        Ok(hash.as_ref().try_into().unwrap())
+    }
+
     pub async fn login(dir: &Path, token: &str) -> Result<(), String> {
         let api = Self::new(Some(token), None)?;
         api.save(dir, token).await

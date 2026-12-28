@@ -48,10 +48,14 @@ an application restart, open the compact bar and choose **Resume import**.
 Luma waits for this click before contacting a service. It retries pending
 and failed rows in their existing destinations. A catalogue that was still
 loading is read again. Completed playlists in a selection stay complete.
+An empty result from one catalogue cannot close a row while the other
+enabled catalogue failed. The row stays available for a retry.
 **Finish without the remaining tracks** removes the outstanding checkpoints
 and keeps all saved rows. A failed initial write cannot create a checkpoint.
 
-Separate imports continue after a catalogue read error. Changing music
+Separate imports continue after a catalogue read error or a change to
+one destination. If a link created a new playlist, its original starting
+playlist may be removed without blocking the new one. Changing music
 sources stops the current attempt. Resume uses the current settings and
 checks the stop list again. If the destination was deleted or the imported
 range was manually reordered or removed, Luma will not guess where a late
@@ -65,8 +69,10 @@ path until the extractor identifies a collection.
 
 ## Checkpoints
 
-One selection has a stable job ID. Each attempt has a fresh internal ID.
-The dock status names the job. The OBS widget receives no import details.
+One selection has a stable job ID. A resumed worker has a new attempt ID.
+After a resume, send the displayed `attempt` with Cancel, Resume or Finish.
+An old command returns the current status without changing the new worker.
+The dock status names the job and attempt. The OBS widget receives no import details.
 Only one import runs at a time. Two concurrent lookups can finish in either
 order. A bounded channel keeps lookups running during a disk write. Save
 the first match immediately, then batch up to 128 lookup results. The wait
@@ -82,6 +88,12 @@ The private `import` field in a playlist file stores the target, original
 slots, catalogue metadata, progress and an ordered digest of the saved
 range. It never contains an OAuth grant or proxy settings. Credentials stay
 in the existing provider stores. Library API responses omit the checkpoint.
+Until a Liked Songs catalogue arrives, its checkpoint also records a local
+login ID for Spotify or a digest of the Yandex user ID. Spotify keeps the
+login ID across token refreshes. A fresh Spotify sign-in, even to the same
+account, requires a new selection if this catalogue had yet to arrive.
+An older missing owner marker also requires a fresh selection. Already
+saved catalogues continue from disk and no longer require a marker.
 Prepare and sync the candidate files outside the playback lock. Recheck the
 attempt, library revision, source settings and block list before replacing
 the index. Only then publish the new rows and progress to the panel.

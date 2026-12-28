@@ -120,6 +120,9 @@ impl Entry {
     fn url(&self) -> &str {
         string(&self.meta, "url")
     }
+    fn matches_row(&self, row: &Value) -> bool {
+        row["url"] == self.url() && row["row_id"] == self.meta["row_id"]
+    }
     fn key(&self) -> String {
         url_key(self.url())
     }
@@ -132,10 +135,13 @@ impl Entry {
             Origin::Order(_) | Origin::Donation(_) | Origin::Test
         )
     }
+    fn total_heard(&self, playback: &Playback) -> f64 {
+        crate::audio::frame_time(self.heard + playback.heard())
+    }
     fn credit_audio(&mut self, start: f64, playback: &Playback) {
         let cursor = playback.resume_position();
         let seconds = playback.heard();
-        self.heard += seconds;
+        self.heard = crate::audio::frame_time(self.heard + seconds);
         if self.heard >= REFUND_BEFORE {
             self.heard_ranges.clear();
         } else if seconds > 0. && seconds >= cursor && self.is_request() {
@@ -155,7 +161,7 @@ impl Entry {
             covered += (to.min(end) - cursor.max(from)).max(0.);
             cursor = cursor.max(to);
         }
-        covered > 0. && covered + 0.05 >= end
+        covered > 0. && crate::audio::frame_time(covered + 0.05) >= crate::audio::frame_time(end)
     }
 
     fn remember_stream(&self, track: &Arc<Track>, settings: &Value) {
@@ -518,10 +524,18 @@ impl Engine {
         }
     }
 
+    fn stop_paused(&self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        self.playback.stop_output();
+        self.draining && self.playback.at_end()
+    }
+
     fn park_playback(&mut self) {
         // A short final tail can reach verified EOF during the release. Do
         // not reopen the last half second or charge a second request.
-        if self.paused && self.draining && self.playback.at_end() {
+        if self.stop_paused() {
             self.finish(true);
             return;
         }
@@ -539,6 +553,9 @@ impl Engine {
     // A previous decoder finishing after a seek or replacement must never
     // finish the new entry, even when both entries refer to the same URL.
     fn interrupt(&mut self, pos: f64) {
+        if self.paused {
+            self.playback.stop_output();
+        }
         self.youtube_prompt = None;
         self.auto_attack_ms = 0;
         self.entry_mix = None;
@@ -812,6 +829,7 @@ impl Engine {
         let key = url_key(string(&meta, "url"));
         if let Some(job) = self.upcoming.iter().find(|job| {
             job.item.key() == key
+                && job.item.meta["row_id"] == meta["row_id"]
                 && matches!(&job.item.origin,Origin::Playlist(id) if id==pid)
                 && self.current.as_ref().is_none_or(|e| e.id != job.item.id)
         }) {
@@ -1311,6 +1329,7 @@ impl Engine {
     }
 
     fn finish_current(&mut self, completed: bool) {
+        let completed = self.stop_paused() || completed;
         self.close_airtime_segment();
         let Some(mut e) = self.current.take() else {
             return;
@@ -1390,6 +1409,10 @@ impl Engine {
         }
     }
     fn requeue(&mut self, at: f64, restart_personal: bool) {
+        if self.stop_paused() {
+            self.finish_current(true);
+            return;
+        }
         self.close_airtime_segment();
         if let Some(mut e) = self.current.take() {
             // Previous deliberately starts the interrupted personal song

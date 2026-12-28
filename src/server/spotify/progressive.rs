@@ -30,6 +30,8 @@ struct Target {
     #[serde(default)]
     rename_from: Option<String>,
     links: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    owner: Option<LikesOwner>,
     data: Option<Arc<Loaded>>,
     base: usize,
     marks: Vec<Mark>,
@@ -109,6 +111,10 @@ impl Job {
         self.progress.attempt.as_ref().unwrap_or(&self.key) == attempt && self.result.is_none()
     }
 
+    pub(super) fn attempt(&self) -> Option<&str> {
+        self.progress.attempt.as_deref()
+    }
+
     pub(super) fn resumable(&self) -> bool {
         !self.progress.targets.is_empty()
     }
@@ -131,6 +137,9 @@ impl Job {
     }
 
     pub(super) fn add_progress(&self, data: &mut Value) {
+        if let Some(attempt) = self.attempt() {
+            data["attempt"] = json!(attempt);
+        }
         data["resumable"] = (self.result.is_some() && self.resumable()).into();
         if let Some(target) = &self.progress.current {
             data["pid"] = json!(target.pid);
@@ -278,7 +287,10 @@ pub(super) fn control(server: &Server, d: &Value) -> Json<Value> {
             "Import job not found.",
         ));
     };
-    if jobs[index].result.is_none() || !jobs[index].resumable() {
+    if jobs[index].result.is_none()
+        || !jobs[index].resumable()
+        || jobs[index].attempt() != d["attempt"].as_str()
+    {
         return jobs[index].view();
     }
     if jobs.front().is_some_and(|j| j.result.is_none()) {
@@ -375,14 +387,18 @@ async fn load_group(
         group = reopen(server, target)?;
     }
     let mut group = group.into_iter();
-    let mut loaded = group.next().ok_or_else(changed)?.load(route).await?;
+    let mut loaded = group
+        .next()
+        .ok_or_else(changed)?
+        .load(route, target.owner.as_ref())
+        .await?;
     if target.destination == Destination::Merged {
         let mut previous: HashSet<_> = loaded.list.songs.iter().map(|s| s.id.clone()).collect();
         for next in group {
             if server.import_settings() != *route {
                 return Err(changed());
             }
-            let mut other = next.load(route).await?;
+            let mut other = next.load(route, target.owner.as_ref()).await?;
             let n = other.list.songs.len();
             other.list.songs.retain(|s| !previous.contains(&s.id));
             previous.extend(other.list.songs.iter().map(|s| s.id.clone()));
@@ -453,7 +469,7 @@ where
             // Mix and ordinary flat lists already contain every source row.
             // Their first durable revision must be recoverable without a re-read.
             let data = if matches!(imports.as_slice(), [Import::Mix(_) | Import::Direct(_)]) {
-                Some(Arc::new(imports.remove(0).load(route).await?))
+                Some(Arc::new(imports.remove(0).load(route, None).await?))
             } else {
                 None
             };
@@ -471,6 +487,7 @@ where
                 flat,
                 destination: destination.clone(),
                 links,
+                owner: LikesOwner::group(&imports)?,
                 data,
                 name,
                 pid: String::new(),
@@ -514,20 +531,19 @@ where
                 Ok(data) => {
                     let loaded = Arc::make_mut(&mut target);
                     loaded.marks = vec![Mark::Pending; data.len()];
+                    loaded.owner = None;
                     loaded.data = Some(Arc::new(data));
                 }
                 Err(reason) => {
-                    state.update(key, |job| {
-                        let mut report = error(reason).0;
-                        report["pid"] = json!(target.pid);
-                        report["name"] = json!(target.name);
-                        job.record(report);
-                    });
+                    state.update(key, |job| job.record_error(&target, reason));
                     continue;
                 }
             }
         }
-        batches::resolve(server, key, route, target, new_source, &lookup).await?;
+        if let Err(reason) = batches::resolve(server, key, route, target, new_source, &lookup).await
+        {
+            storage::check_conflict(server, key, route, reason)?;
+        }
     }
     Ok(())
 }

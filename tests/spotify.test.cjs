@@ -859,3 +859,42 @@ test("a completed import wakes the dock without waiting or issuing overlapping r
   assert.equal(p.notices.length,1);
   assert.deepEqual(p.opened,[]);
 });
+
+test("a dock carries the displayed attempt into resume, cancel and keep",async()=>{
+  let attempt="paused",done=true,kept=false;
+  const p=panel(r=>{
+    if(r.cmd==="spotify_progress")return {ok:true,job:r.job,done,attempt,resumable:done&&!kept,
+      pid:"p",saved:2,total:3,result:done?{ok:kept,kept}:undefined};
+    if(r.cmd==="spotify_resume"){done=false;attempt="next";return {ok:true,attempt};}
+    if(r.cmd==="spotify_cancel"){done=true;return {ok:true,attempt,done,resumable:true,pid:"p",saved:2,total:3};}
+    if(r.cmd==="spotify_keep"){kept=true;attempt="last";return {ok:true,attempt};}
+    throw new Error(r.cmd);
+  });
+  await p.run('Spotify.restore({job:"j",service:"spotify",paused:true,attempt:"paused"})');
+  await p.get("import-resume").onclick();
+  await p.get("import-progress").children[1].onclick();
+  await p.get("import-keep").onclick();
+  assert.deepEqual(p.calls.filter(c=>c.cmd!=="spotify_progress").map(c=>[c.cmd,c.attempt]),
+    [["spotify_resume","paused"],["spotify_cancel","next"],["spotify_keep","next"]]);
+});
+
+test("a fast import announcement and a late button reply share one receipt",async()=>{
+  for(const order of ["during","after","edited","other","failed"]){
+    let done=order!=="during";
+    const p=panel(r=>{
+      assert.equal(r.cmd,"spotify_progress");
+      return {ok:true,job:r.job,done,pid:"p",saved:done?1:0,total:1,
+        result:done?{ok:order!=="failed",pid:"p",added:order==="failed"?0:1}:undefined};
+    });
+    p.get("pl-url").value="link";
+    await p.run('Spotify.restore({job:"job",service:"link"})');
+    if(order==="edited") p.get("pl-url").value="new";
+    if(order==="other") p.ctx.viewPl="two";
+    await p.run('Spotify.watch({job:"job",service:"link"},"link","mix",39)');
+    if(!done){done=true;await p.run("Spotify.restore(null)");}
+    assert.equal(p.get("pl-url").value,order==="edited"?"new":["failed","other"].includes(order)?"link":"",order);
+    assert.equal(p.notices.length,1,order);
+    assert.equal(p.calls.length,order==="during"?2:1,order);
+    assert.deepEqual(p.opened,[]);
+  }
+});
