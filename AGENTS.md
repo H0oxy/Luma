@@ -20,6 +20,9 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Automatic processing](docs/crossfade-auto.md) covers cue verification, vocal entrances and effect selection.
 - [Musical timing](docs/crossfade-dj.md) covers local rhythm, pitch evidence and stereo checks.
 - [Entry and exit points](docs/crossfade-cues.md) covers cached landmarks, protected introductions and verified shorter overlaps.
+- [Entry evidence](docs/crossfade-entry-evidence.md) tracks source clocks, actual output and late handoffs on the integrated planner.
+- [Relative placement](docs/crossfade-placement-transfer.md) compares the same entrance over different parts of the outgoing recording.
+- [Morning listening](docs/crossfade-morning-listening.md) records the separate blind results and future sampling exclusions.
 - [Outgoing midrange](docs/crossfade-foreground.md) covers one-sided EQ and the checks that keep it optional.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.

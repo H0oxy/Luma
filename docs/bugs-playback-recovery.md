@@ -201,3 +201,26 @@ explicit row rules. Actual playback still waits for Play. The
 [integration checks](audit-integrated-playback.md) add a personal song,
 pause, add R and cancel it. The graph returns to B and the personal song
 keeps its place.
+
+## A missed local pickup could still discard the introduction
+
+A repeated musical pickup could start 4.96 s into the incoming recording
+after a five-second transition lost two seconds of its overlap. With timed
+processing a stalled transition could even become a plain fade and keep
+the cancelled cut.
+
+The transfer guard recognized an indexed cue and a verified interval.
+The short-window planner can independently select a later musical entrance
+and record only `musical_entry`. Its source offset survived the fallback.
+
+Reject that transfer at the same deadline when the plan skips incoming
+frames. Make the decision before touching either buffer. The existing
+caller restores the head, finishes A and leaves the ordinary EOF checks
+in charge of genuine padding. The admission deadline remains 40 ms.
+
+The [source-clock tests](../src/audio/crossfade/timing.rs) let the actual
+planner choose a repeated pickup. Zero and 1,764 frames of delay keep the
+entrance. At 1,765 and 88,200 the caller retains both original buffers.
+A [second regression](../src/audio/crossfade/render_pair/transfer_tests.rs)
+covers a timed sweep and stretched tail with and without a cue. See the
+[panel and playback measurements](crossfade-placement-transfer.md).

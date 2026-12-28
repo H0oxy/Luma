@@ -56,6 +56,27 @@ async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     e.s["normalize"] = json!(e.s["normalize"] != true);
     e.prepare_pairs(&next);
     assert!(ids(&e).iter().all(|id| !old.contains(id)));
+    // The same recording can move from a playlist to a long viewer request.
+    // Neither adjacent plan may reuse permission to seek to a later cue.
+    next[0].meta["duration"] = json!(180.);
+    for origin in [
+        Origin::Order("long".into()),
+        Origin::Donation(Donation {
+            label: "long".into(),
+            test: false,
+        }),
+    ] {
+        next[0].origin = Origin::Playlist(pid.clone());
+        e.prepare_pairs(&next);
+        assert!(e.endings.1.jobs[..2].iter().all(|j| j.key.deep_entry));
+        let personal = ids(&e);
+        next[0].origin = origin;
+        e.prepare_pairs(&next);
+        assert!(e.endings.1.jobs[..2].iter().all(|j| !j.key.deep_entry));
+        let guarded = ids(&e);
+        assert!(guarded[..2].iter().all(|id| !personal.contains(id)));
+        assert_eq!(guarded[2..], personal[2..]);
+    }
     next[0].origin = Origin::Order("short".into());
     next[0].meta["duration"] = json!(20.);
     e.prepare_pairs(&next);

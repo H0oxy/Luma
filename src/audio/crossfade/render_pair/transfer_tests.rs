@@ -91,16 +91,25 @@ fn keep_the_same_attack_clock_as_the_reference_on_late_transfers() {
 #[test]
 fn a_missed_musical_entry_leaves_both_sources_untouched() {
     let late = RATE / 25 + 1;
-    let mut p = trial(true, true, true);
-    p.info["cue_at"] = 0.86.into();
-    let (mut old, mut next, mut head) = input(&p, late);
-    let initial = (old.pcm.clone(), head.clone());
-    assert!(
-        p.transfer_checked(&mut old, &mut next, &mut head, false)
-            .is_none()
-    );
-    assert_eq!((old.pcm, head), initial);
-    assert!(p.retimed.is_some() && next.fade.is_none() && next.pcm.is_empty());
+    for indexed in [true, false] {
+        let mut p = trial(true, true, true);
+        if indexed {
+            p.info["cue_at"] = 0.86.into();
+        } else {
+            p.info["musical_entry"] = true.into();
+        }
+        let (mut old, mut next, mut head) = input(&p, late);
+        let initial = (old.pcm.clone(), head.clone());
+        let result = p.transfer_checked(&mut old, &mut next, &mut head, false);
+        assert!(
+            result.is_none(),
+            "indexed={indexed}, style={}, discarded={} frames",
+            p.info["style"],
+            result.map_or(0, |(left, _)| (initial.1.len() - left) / FRAME)
+        );
+        assert!((old.pcm, head) == initial);
+        assert!(p.retimed.is_some() && next.fade.is_none() && next.pcm.is_empty());
+    }
 }
 
 #[test]

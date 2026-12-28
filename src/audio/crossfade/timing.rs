@@ -168,6 +168,62 @@ fn late_musical_entry_does_not_consume_the_incoming_intro() {
 }
 
 #[test]
+fn a_missed_local_pickup_cannot_spend_its_cut_on_a_shorter_mix() {
+    // Both channels carry the same repeated figure in opposite polarity.
+    // Its first five seconds are music, well above the silence gate.
+    fn figure(seconds: usize, incoming: bool) -> Vec<u8> {
+        let mut pcm = Vec::with_capacity(seconds * RATE * FRAME);
+        for i in 0..seconds * RATE {
+            let t = i as f64 / RATE as f64;
+            let (hz, gain) = if incoming {
+                let beat = if i % (RATE / 2) < 6 * HOP { 2. } else { 0.65 };
+                (1200., beat * if i < 5 * RATE { 0.34 } else { 1. })
+            } else {
+                (600., 1.)
+            };
+            let x = (6400. * gain * (std::f64::consts::TAU * hz * t).sin()).round() as i16;
+            pcm.extend(x.to_le_bytes());
+            pcm.extend((-x).to_le_bytes());
+        }
+        pcm
+    }
+
+    let tail = figure(15, false);
+    let head = figure(41, true);
+    let hints = CueHints {
+        intro: 5.,
+        incoming_seconds: 180.,
+        ..Default::default()
+    };
+    assert_eq!(hints.fallback_bytes(&head, true), 0);
+    let plan = render_cached_pair(&tail, &head, 15., hints, None, || true).unwrap();
+    assert_eq!(plan.info["musical_entry"], true);
+    assert!(plan.info.get("cue_at").is_none());
+    assert_eq!(plan.leading, 5 * RATE - 4 * HOP);
+    for late in [0, RATE / 25, RATE / 25 + 1, 2 * RATE] {
+        let mut p = plan.clone();
+        let source = &tail[tail.len() - (p.target() - late) * FRAME..];
+        let mut old = Buffers {
+            pcm: source.to_vec().into(),
+            ..Default::default()
+        };
+        let mut next = Buffers::default();
+        let mut pending = VecDeque::from(head.clone());
+        let result = p.transfer_checked(&mut old, &mut next, &mut pending, false);
+        if late <= RATE / 25 {
+            let (remaining, _) = result.expect("the reviewed entrance is still on time");
+            assert_eq!(remaining, head.len() - plan.leading * FRAME);
+            assert!(next.pcm.make_contiguous() == &head[plan.leading * FRAME..]);
+        } else {
+            assert!(result.is_none(), "late by {late} frames");
+            assert!(pending.make_contiguous() == head && old.pcm.make_contiguous() == source);
+            assert!(next.pcm.is_empty() && next.fade.is_none());
+            assert_eq!(p.info, plan.info);
+        }
+    }
+}
+
+#[test]
 fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
     let mut plan = Plan::plain(RATE).unwrap();
     plan.info["dj_strategy"] = "phrase".into();

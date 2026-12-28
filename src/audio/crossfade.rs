@@ -679,9 +679,12 @@ impl Plan {
     ) -> Option<(usize, f64)> {
         let remaining = (old.pcm.len() / FRAME).checked_sub(self.trailing)?;
         let late = self.source_frames().checked_sub(remaining)?;
-        // A musical entrance is authorized only as part of the planned mix.
+        // A local pickup can skip music without an indexed cue. Its cut
+        // belongs to the reviewed overlap, never to a late fallback.
         if late > RATE / 25
-            && (self.info.get("cue_at").is_some() || self.info["interval_verified"] == true)
+            && (self.info.get("cue_at").is_some()
+                || self.info["interval_verified"] == true
+                || (self.leading > 0 && self.info["musical_entry"] == true))
         {
             return None;
         }

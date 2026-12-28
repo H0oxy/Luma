@@ -21,6 +21,10 @@ checks whether it can approach a cue from the original start.
 
 ## Protecting the opening
 
+The [pair registration test](../src/engine/playback/endings/pairs/tests.rs)
+checks both sides of the same playlist row when a viewer request or
+donation takes its place. The track ID alone cannot authorize a cut.
+
 The extra search is disabled for viewer orders and donations, resumed
 entrances, protected source edges and explicit reference transitions.
 On eligible personal tracks, a later start must be within both 30 seconds
@@ -35,6 +39,16 @@ use the original entrance as their starting point, so small successive
 cuts cannot reset the comparison. A rejected cut leaves the preceding
 plan in place. An instrument can occupy the same frequencies as a voice,
 and short or quiet words can escape detection.
+
+## When the handoff is late
+
+The device cursor can advance while the engine checks the next song.
+An indexed cue, a verified interval or a local musical pickup that skips
+part of B is valid only through 40 ms of delay. That limit comes from
+the original samples available for the splice. It is not a hearing
+threshold. On a later handoff, the player retains both buffers, finishes
+A and rechecks the queue. A normal start of B can still remove verified
+padding. See the [handoff regression](bugs-playback-recovery.md#a-missed-local-pickup-could-still-discard-the-introduction).
 
 ## Shorter overlap with the original opening
 
