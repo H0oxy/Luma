@@ -835,3 +835,27 @@ test("cancel keeps the saved preview and finishing without pending rows does not
   assert.deepEqual(p.calls.map(c=>c.cmd),["spotify_progress","spotify_cancel","spotify_keep","spotify_progress"]);
   assert.deepEqual(p.opened,[]);
 });
+
+test("a completed import wakes the dock without waiting or issuing overlapping reads",async()=>{
+  let complete;
+  const p=panel(r=>{
+    assert.equal(r.cmd,"spotify_progress");
+    if (p.calls.length===1) return {ok:true,done:false,pid:"target",saved:2,total:3,name:"Set"};
+    return new Promise(resolve=>{complete=resolve;});
+  });
+  const active='Spotify.restore({job:"durable",service:"spotify"})';
+  await p.run(active);
+  await p.run(active);
+  assert.equal(p.calls.length,1);
+  assert.deepEqual([...p.timers.keys()],[250]);
+  const final=p.run("Spotify.restore(null)");
+  await p.run("Spotify.restore(null)");
+  assert.equal(p.calls.length,2);
+  assert.equal(p.timers.size,0);
+  assert.equal(p.notices.length,0);
+  complete({ok:true,done:true,result:{ok:true,pid:"target",name:"Set",added:3,found:3}});
+  await final;
+  assert.equal(p.get("import-strip").classList.hidden,true);
+  assert.equal(p.notices.length,1);
+  assert.deepEqual(p.opened,[]);
+});

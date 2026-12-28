@@ -710,12 +710,13 @@ impl Playlist {
     // Positions from the import are hints. A drag, shuffle or removal may
     // move the track while it waits for a lookup or a batch to complete.
     pub fn pending_index(&self, index: usize, url: &str) -> Option<usize> {
-        let index = if self.tracks.get(index).is_some_and(|t| t["url"] == url) {
-            index
+        let pending =
+            |t: &Value| t["url"] == url && t["duration"].as_f64().unwrap_or_default() <= 0.;
+        if self.tracks.get(index).is_some_and(pending) {
+            Some(index)
         } else {
-            self.tracks.iter().position(|t| t["url"] == url)?
-        };
-        (self.tracks[index]["duration"].as_f64().unwrap_or_default() <= 0.).then_some(index)
+            self.tracks.iter().position(pending)
+        }
     }
 }
 

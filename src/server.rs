@@ -1712,11 +1712,43 @@ async fn fill_one(
 }
 
 async fn fill(app: App, pid: String, urls: Vec<(usize, String)>) {
-    let pending = stream::iter(urls)
-        .map(|row| fill_one(&app, &pid, row))
+    fill_metadata(&app.inner, &pid, urls, |row| fill_one(&app, &pid, row)).await;
+}
+
+async fn fill_metadata<F>(
+    inner: &crate::Shared,
+    pid: &str,
+    urls: Vec<(usize, String)>,
+    lookup: impl Fn((usize, String)) -> F,
+) where
+    F: Future<Output = Option<(usize, String, Value)>>,
+{
+    // Keep the first occurrence in request order. Signed URLs with different
+    // query strings must still go through their own route and lookup checks.
+    let mut groups = std::collections::HashMap::new();
+    let mut requests = Vec::new();
+    for (index, url) in &urls {
+        let slots = groups.entry(url.as_str()).or_insert_with(Vec::new);
+        if slots.is_empty() {
+            requests.push((*index, url.clone()));
+        }
+        slots.push(*index);
+    }
+    let pending = stream::iter(requests)
+        .map(lookup)
         .buffer_unordered(BACKGROUND_LIMIT)
-        .filter_map(std::future::ready);
-    save_metadata(&app.inner, &pid, pending).await;
+        .filter_map(std::future::ready)
+        .flat_map(move |(index, url, meta)| {
+            let mut slots = groups.remove(url.as_str()).unwrap();
+            // A move may have changed the first index while we waited.
+            slots[0] = index;
+            stream::iter(
+                slots
+                    .into_iter()
+                    .map(move |i| (i, url.clone(), meta.clone())),
+            )
+        });
+    save_metadata(inner, pid, pending).await;
 }
 
 async fn save_metadata(
@@ -3056,6 +3088,52 @@ mod tests {
                 .enumerate()
                 .all(|(i, t)| t["duration"] == i + 1)
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_import_rows_share_one_metadata_request_after_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let pid = app.inner.lock().lib.active.clone();
+        let a = "https://example.test/recording?key=a";
+        let b = "https://example.test/recording?key=b";
+        {
+            let mut engine = app.inner.lock();
+            let list = engine.lib.import_list(&pid).unwrap();
+            for (i, url) in [a, b, a, a, a].into_iter().enumerate() {
+                list.insert_import(i, json!({"url":url,"row_id":i.to_string()}));
+            }
+            // The first A already has metadata. All pending positions are stale.
+            Arc::make_mut(&mut list.tracks)[0]["duration"] = json!(99);
+        }
+        let calls = Mutex::new(Vec::new());
+        let urls = [a, a, b, a]
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| (i + 5, url.to_string()))
+            .collect();
+        fill_metadata(&app.inner, &pid, urls, |(hint, url)| {
+            calls.lock().push(url.clone());
+            let index = app
+                .inner
+                .lock()
+                .lib
+                .get(&pid)
+                .unwrap()
+                .pending_index(hint, &url)
+                .unwrap();
+            let duration = if url == a { 12 } else { 23 };
+            std::future::ready(Some((index, url, json!({"duration":duration}))))
+        })
+        .await;
+        assert_eq!(calls.into_inner(), [a, b]);
+        let saved = store::Library::load(dir.path());
+        let rows = &saved.get(&pid).unwrap().tracks;
+        assert_eq!(rows.len(), 5);
+        for (i, duration) in [99, 23, 12, 12, 12].into_iter().enumerate() {
+            assert_eq!(rows[i]["duration"], duration);
+            assert_eq!(rows[i]["row_id"], i.to_string());
+        }
     }
 
     #[tokio::test]

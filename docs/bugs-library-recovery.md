@@ -125,3 +125,17 @@ automatic placeholder. Persist the original placeholder independently
 and replace it only if the name still matches. Leave an existing empty
 playlist unchanged until a row is ready. A regression test renames the
 destination, reopens the profile and delivers a different source title.
+
+## Late imports moved keyboard focus
+
+In a real dock, focusing C before B had finished made the problem visible.
+The renderer reused C's DOM node but detached the entire list before
+inserting B. The browser dropped focus. Insert new rows before the existing
+nodes, append contiguous tails and replace only rows whose metadata changed.
+Use the existing full reorder path for moved rows. The panel test guards
+against detaching C for an insertion or a metadata change to another row.
+
+The same update used to rebuild both the sidebar and the playlist grid.
+A keyboard user could lose focus on an unrelated playlist even though its
+view stayed open. Keep the buttons for unchanged playlist IDs and redraw
+only the labels, artwork and current state that changed.

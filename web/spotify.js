@@ -257,9 +257,12 @@ const Spotify = (() => {
     visible(strip,!dialogOpen());
   }
 
-  // Player snapshots only advertise an active picker job. Reuse its polling
-  // loop after a dock reload without opening a dialog or repeating the import.
+  // The final publication wakes the dock. Read its receipt immediately
+  // instead of waiting for the next progress timer. A missing job alone
+  // never implies success or triggers another import.
   function restore(job) {
+    if (task?.checkReceipt && (job?.job !== task.job || job.paused))
+      return task.checkReceipt();
     if (parked && !job?.job && !task) {
       parked = null;
       visible($("import-strip"),false);
@@ -770,6 +773,7 @@ const Spotify = (() => {
     let failures = 0, polls = 0;
     async function poll() {
       if (!active()) return;
+      entry.checkReceipt = null;
       const r = await request(instance,"progress",{job});
       if (!active()) return;
       // Only a completed job reports the import result. Retry reads, never
@@ -801,12 +805,17 @@ const Spotify = (() => {
         else if (entry.dialog && r.title) label.textContent = r.title+" · "+label.textContent;
         const early = (entry.collection || r.saved != null) && polls++ < 4;
         entry.timer = setTimeout(poll,early ? (r.pid ? 250 : 120) : 900);
+        if (entry.dialog && r.pid) entry.checkReceipt = () => {
+          clearTimeout(entry.timer);
+          return poll();
+        };
         return;
       }
       return finish(r);
     }
     function finish(r) {
       clearTimeout(entry.timer);
+      entry.checkReceipt = null;
       task = null;
       visible(progress,false);
       progress.replaceChildren();

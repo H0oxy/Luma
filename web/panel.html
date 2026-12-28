@@ -431,6 +431,7 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #import-job .gbtn{margin-left:auto}
 #import-job .import-minimize{order:-1;margin-left:0;color:var(--lilac)}
 #import-job .spotify-progress>span{order:-2;min-width:0}
+#import-job .spotify-progress>span>span:first-child{display:block;text-wrap:balance}
 #import-job .import-track{margin-top:7px;color:var(--text);font-size:14px}
 #import-job .import-track:empty{display:none}
 #import-live{min-width:0;margin:6px 0 14px}
@@ -442,6 +443,8 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #import-recovery{display:grid;gap:6px;margin:12px 0}
 #import-recovery button{white-space:normal;overflow-wrap:anywhere;min-height:38px;height:auto}
 #import-recovery .gbtn{width:100%;margin:0}
+#import-recovery:not(.hidden)~#import-again{background:#ffffff13;color:var(--text)}
+#import-recovery:not(.hidden)~#import-again:hover{background:#ffffff21}
 body:has(#import-strip:not(.hidden)){--import-space:56px}
 #import-strip{display:flex;position:relative;margin-left:var(--left);width:calc(100% - var(--left));height:var(--import-space);background:#211e2b;padding:0 var(--gap) 3px;gap:12px;text-align:left}
 #import-strip:hover{background:#292536}
@@ -3328,20 +3331,36 @@ $("pl-listen").onclick = async () => {
   if (r.ok && tab === "lists" && p.id === viewPl && S?.instance === instance) go("now");
 };
 function trackCount(n) { return n === 1 ? tr("1 тр.") : tr("{0} тр.",n); }
+// An import changes one list at a time. Leave the other playlist buttons,
+// their covers and any keyboard focus in place across progress updates.
+function updatePlaylistButtons(container, side) {
+  for (const [index,p] of lib.lists.entries()) {
+    const id = p.id, current = id === lib.active, src = p.tracks[0]?.thumbnail;
+    const label = side ? "" : (current ? tr("Текущий · ") : "") + trackCount(p.tracks.length);
+    const prior = container.children[index];
+    let button = prior;
+    if (prior?.dataset.pid !== id) {
+      button = h("button",{class:side?"plist":"tile","data-pid":id,onclick:()=>openPlaylist(id)});
+      if (prior) prior.replaceWith(button);
+      else container.append(button);
+    }
+    const key = JSON.stringify([p.name,src,current,label]);
+    if (button.tileKey === key) continue;
+    button.tileKey = key;
+    button.title = p.name;
+    const image = art(src,!side);
+    button.replaceChildren(side ? image : h("span",{class:"cover"},image),
+      h(side?"span":"b",{class:"cut",text:p.name}));
+    if (!side) button.append(h("small",{text:label}));
+    else if (current) button.append(icon("wave"));
+  }
+  while (container.children.length > lib.lists.length) container.lastChild.remove();
+}
 function renderLists() {
   if (!lib || sorting) return;
   if (confirmDel && confirmDel.id !== viewPl) resetPlaylistDelete();
-  const tile = (p, side) => {
-    const current = p.id === lib.active;
-    const label = (current ? tr("Текущий · ") : "") + trackCount(p.tracks.length);
-    const image = art(p.tracks[0]?.thumbnail, !side);
-    return h("button",{class:side?"plist":"tile",title:p.name,onclick:()=>openPlaylist(p.id)},
-      side ? image : h("span",{class:"cover"},image),
-      h(side?"span":"b",{class:"cut",text:p.name}),
-      side ? current && icon("wave") : h("small",{text:label}));
-  };
-  $("shortcuts").replaceChildren(...lib.lists.map(p=>tile(p,true)));
-  $("pl-chips").replaceChildren(...lib.lists.map(p=>tile(p,false)));
+  updatePlaylistButtons($("shortcuts"),true);
+  updatePlaylistButtons($("pl-chips"),false);
   if (!detail) return;
   const p = lib.lists.find(x => x.id === viewPl);
   if (!p) return;
@@ -3375,13 +3394,27 @@ function renderLists() {
     return newTrackRow(t,p.id,S?.instance,false,!!p.smart_mix);
   });
   if (!rows.length) list.replaceChildren(h("li",{class:"empty",text:tr("Здесь пока нет музыки")}));
-  else if (sameList && rows.length > list.children.length && [...list.children].every((row,i)=>row===rows[i]))
-    list.append(...rows.slice(list.children.length));
+  else if (sameList && !changed && rows.length >= list.children.length) updatePlaylistRows(list,rows);
   else if (rows.length !== list.children.length || rows.some((row,i)=>row!==list.children[i]))
     list.replaceChildren(...rows);
   MixPreview.playlist(p,rows);
   markCurrent(true);
   settle?.();
+}
+// A late match can insert B before a focused C. Reattaching C, even as the
+// same DOM node, loses keyboard focus. Patch inserts and metadata in place.
+function updatePlaylistRows(list, rows) {
+  for (let i=0;i<rows.length;i++) {
+    const row=rows[i], old=list.children[i];
+    if (row === old) continue;
+    if (!old) return list.append(...rows.slice(i));
+    if (row.parentNode === list) return list.replaceChildren(...rows);
+    if (old.dataset.rowId === row.dataset.rowId && old.dataset.url === row.dataset.url)
+      old.replaceWith(row);
+    else list.insertBefore(row,old);
+  }
+  // A concurrent deletion can leave old rows beyond the inserted group.
+  if (list.children.length !== rows.length) list.replaceChildren(...rows);
 }
 let markedTrack;
 function markCurrent(force = false) {

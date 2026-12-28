@@ -72,6 +72,12 @@ order. A bounded channel keeps lookups running during a disk write. Save
 the first match immediately, then batch up to 128 lookup results. The wait
 after a ready result grows from 250 to 900 ms as the playlist fills.
 
+An exact catalogue ID needs one match per destination and attempt. All its
+source slots still get separate row IDs. The background metadata pass also
+shares one request per exact recording URL within the batch. Different query
+strings remain distinct. The writer rechecks each position and skips rows
+with known durations, including an earlier copy of the same recording.
+
 The private `import` field in a playlist file stores the target, original
 slots, catalogue metadata, progress and an ordered digest of the saved
 range. It never contains an OAuth grant or proxy settings. Credentials stay
@@ -123,3 +129,106 @@ Run `cargo test --locked --bin luma server::spotify` and
 `node --test tests/spotify.test.cjs tests/web.test.cjs`. Fixtures use a
 temporary library and simulated credentials. See [development](development.md)
 for full verification.
+
+## Local measurements
+
+The comparison uses the same Windows machine and unoptimized test profile
+for the pre-import build `9aec29a` and the progressive build. Each run has
+a new process, a temporary profile, a selected control track and an empty
+catalogue cache. The application router, playlist store and player commands
+are real. A loopback service supplies synthetic metadata. No provider, audio
+device or media stream participates.
+
+The catalogue takes 24 ms to return the source list. Matching takes 3 to
+5 ms per row except for one slow response of 85 ms every 23 rows. Both
+versions allow two in-flight lookups. A flat link delivers all rows in the
+listing response. Both fixtures leave every eighth duration empty. The
+background pass takes 8 ms per detail request. These are requested delays,
+subject to timer resolution and scheduling.
+
+Measure from the import command to successful index replacement for the
+playlist, first saved track and all rows. Time the final metadata flush
+from the last row publication. The command receipt is sampled separately
+and may overlap that pass. Reopen the library and verify order and durations.
+The times below describe this fixture only.
+
+Five paired runs alternated which build ran first. All 40 runs finished
+without a guard suspension. Each cell gives separate medians in milliseconds
+for the previous → progressive builds. Writes count playlist file publications
+including metadata. Each also replaces the index once.
+
+| Input | Playlist | First track | All rows | Receipt | Metadata | Through flush | Writes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Catalogue 12 | 204.7 → 7.7 | 204.7 → 69.2 | 204.7 → 191.9 | 218.7 → 207.4 | 20.7 → 18.0 | 224.6 → 209.7 | 2 → 5 |
+| Catalogue 512 | 5632.5 → 7.2 | 5632.5 → 71.5 | 5632.5 → 4922.2 | 5633.0 → 4935.2 | 492.7 → 497.5 | 6126.0 → 5418.3 | 2 → 11 |
+| Flat 12 | 33.7 → 6.1 | 33.7 → 51.3 | 33.7 → 51.3 | 33.8 → 68.5 | 16.6 → 19.2 | 50.2 → 70.9 | 2 → 3 |
+| Flat 480 | 41.1 → 18.7 | 41.1 → 51.7 | 41.1 → 51.7 | 41.2 → 59.3 | 465.6 → 464.8 | 505.7 → 516.3 | 2 → 3 |
+
+Both builds fetched one listing each. The two catalogues needed 12 and 512
+matches and 2 and 64 details respectively. The flat lists needed zero matches
+and 2 and 60 details. Releasing a slot as soon as its lookup finishes removes
+the wait behind a slower earlier result. With 512 rows, the first track
+reached disk in 62.7 to 73.6 ms and all rows took 4.88 to 4.95 seconds. The
+small catalogue's completion ranges overlap. The flat fixtures already have
+all tracks at once. Publishing their empty destination and syncing files
+cost an extra 11 to 18 ms before the tracks reached disk. The flat command
+also changed from an inline result to a polled receipt.
+
+A concurrent client polled state and refreshed the library on revision
+changes, alternating Play and Pause on the selected entry and checking its
+identity and state. A separate thread sampled the engine lock every 1 ms.
+The table gives median per-run p95 values in milliseconds. The last column
+is the largest observed lock wait across all five runs.
+
+| Input | State and library | Play or Pause | Longest engine wait |
+| --- | ---: | ---: | ---: |
+| Catalogue 12 | 0.49 → 0.57 | 0.16 → 0.15 | 1.17 → 0.85 |
+| Catalogue 512 | 3.49 → 4.06 | 0.16 → 0.14 | 3.60 → 0.91 |
+| Flat 12 | 0.61 → 0.47 | 0.12 → 0.11 | 1.01 → 0.68 |
+| Flat 480 | 3.93 → 4.21 | 0.16 → 0.13 | 3.63 → 0.77 |
+
+### Repeated recordings
+
+A separate 480-row flat fixture repeats each of the 30 URLs with missing
+durations once. Compare the first progressive implementation `5c11312`
+with the shared metadata pass. Both runs preserve all 480 distinct row IDs.
+In three paired trials the median detail pass fell from 465.4 to 234.8 ms,
+with 60 → 30 requests. Time to the final flush fell from 522.6 to 291.3 ms.
+Both versions wrote three playlist files and replaced the index three times.
+The older release collapsed repeated rows, so this comparison starts at
+the first version with equivalent output.
+
+### Dock timing and keyboard focus
+
+Three additional paired runs used the real panel in headless Chrome with
+separate profiles. The driver pasted a playlist link, minimized the dialog,
+opened the new playlist as soon as its sidebar button appeared and clicked
+the mini player's Play or Pause button during the import. Each click had to
+change its accessible label and toggle the same entry in the player state.
+Time starts at the import click. Completion requires both a full list in
+the DOM and a hidden progress strip. These browser runs are separate from
+the higher-frequency API measurements above.
+
+| Rows | Playlist button | First row | All rows | Completion |
+| --- | ---: | ---: | ---: | ---: |
+| 12 | 204.7 → 23.8 | 206.4 → 59.2 | 206.4 → 183.5 | 932.3 → 183.5 |
+| 512 | 5521.3 → 21.7 | 5533.7 → 68.7 | 5533.7 → 4746.8 | 6368.1 → 4749.2 |
+
+The cells give old → new median elapsed milliseconds. The final state event
+now triggers an immediate progress read when the dock knows the destination.
+The timer remains a fallback. Only a confirmed receipt closes the import.
+
+On the 512-row runs, 111 control clicks on the previous build and 92 on
+the progressive build started before the list filled. Median click-to-label
+latency stayed at 1.8 ms. The pooled p95 rose from 2.2 to 3.2 ms and the
+maximum from 3.4 to 4.7 ms. The p95 animation frame interval across the
+whole browser trial was 17.8 → 17.7 ms and the longest gap was 38.6 → 20.2 ms.
+The small catalogue had only six clicks per build before the list filled.
+
+A separate test held B until A and C were visible. After a forced process
+exit the same profile received two concurrent resume calls and another
+after completion. The service received just one request for B. Reopening
+the library gave A, B and C in the original playlist with C's row ID intact.
+Additional dock checks covered cancellation, a reload, another selected
+playlist, keyboard focus on C or another sidebar button, direct links and
+panel widths of 320, 420, 530 and 1130 pixels.
