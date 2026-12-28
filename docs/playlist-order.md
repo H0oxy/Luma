@@ -90,6 +90,114 @@ playlist row during that session. The session ID and its 20 queue entries
 stayed intact. A one-off addition survived Stop. Each seed used one
 sequential lookup.
 
+## Smart queue for Jam
+
+With Smart crossfade and gapless playback enabled, a fresh Jam page or
+refill can use [stored measurements](harmonic.md) after the artist pass.
+This uses the existing controls. A pending manual selection, immediate
+request or explicit playlist transition leaves the artist ranking in
+charge. For a new session the first join follows the last entry that
+survives replacing the old Jam, or the current recording. A refill uses
+the actual queue tail. A request or alternate recording cannot supply
+that first reference.
+
+Only adjacent rows in the first ten can trade places, once per row.
+The eleventh row can inform the last comparison. The rest of a normal
+20-song fill stays in place, including the eight rows used for artist
+memory. The picker, selected additions and the queue retain their order
+after the initial choice. No existing playlist or order is rearranged.
+
+- Try the in-memory profile lock once. Check at most twelve recordings
+  including the reference. Require known durations within one second
+  of the cache, current measurements, cue data and steady local pulses
+  on the outgoing tail and both candidate heads. A missing measurement
+  keeps the original choice for that comparison. Discard all proposed
+  swaps if the two-millisecond selection budget expires.
+- Promote a neighbor only within the flat region of the existing direct
+  pulse fit (up to 3.5% tempo difference). A half-time match alone does
+  not qualify. The Smart Mix cost includes local rhythm, relative edge
+  levels, bass, pitch and spectral contrast. Require a drop of at least
+  one cost unit and 25% on the first join, and at least one unit across
+  the changed joins with comparable measurements. These are selection
+  margins. They establish no threshold of audibility.
+- Reject new adjacent artist repeats and increases in the existing
+  eight-song artist and reupload penalty. Recheck the affected positions
+  after each successful swap.
+
+Selection starts no downloads, decoders, analysis jobs or pair plans.
+The regular playback worker can prepare consecutive pairs of the chosen
+queue as before. The extra ranking step never waits for a new
+measurement or prepares competing full plans.
+
+### Local comparison against `af23a6b`
+
+Five paired Windows test runs alternated build order. The ten catalogue
+fixtures above were reused with three 20-song batches per list. Eight
+synthetic pulse trains from 100 to 152 BPM supplied profiles through the
+normal measurement code, with half-amplitude intros for four signals.
+The cache was seeded before timing. The same complete measurements scored
+both orders offline, including for intentionally incomplete caches.
+
+Each count includes the join from the seed. Fit counts use the direct
+relative tempo gap `max(BPM) / min(BPM) - 1` up to 3.5%. The last column
+counts distinct known artists in the first ten in both builds.
+
+| Fixture | Fits before / 60 | Fits after / 60 | First ten before | First ten after | Artists |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ten A first | 12 | 14 | 2 | 2 | 4 |
+| A and B | 30 | 30 | 4 | 4 | 2 |
+| Artist blocks | 60 | 60 | 10 | 10 | 4 |
+| Already varied | 60 | 60 | 10 | 10 | 10 |
+| A only | 8 | 17 | 0 | 4 | 1 |
+| Missing credits | 15 | 19 | 2 | 4 | 2 |
+| Artist aliases | 17 | 17 | 3 | 3 | 6 |
+| Alternate uploads | 15 | 17 | 1 | 2 | 4 |
+| First alternative at 25 | 12 | 19 | 1 | 3 | 1 |
+| Short and filtered | 12 | 14 | 3 | 5 | 8 |
+| Total | 241 | 267 | 36 | 47 | 42 |
+
+With full profiles, 18 swaps changed two of the ten immediate choices
+and raised first-join fits from 3 to 5. Mean direct gap across 600 joins
+fell from 15.99% to 14.79%. Mean heuristic cost fell from 21.54 to 19.91.
+Relative edge-level gaps above 4 dB stayed at 235. This measures a tempo
+proxy and the ranking model itself. No listening preference or audible
+improvement was established.
+
+Every group of ten kept its songs. The initial ten in each list kept the
+same 46 tracks by other known artists in total and mean catalogue rank
+6.42. Same-artist neighbors were 132/542 and 132/541 among pairs with
+two known credits. Both builds had 2/18 at the refill boundaries. With
+every third non-seed profile missing, fits reached 250/600. Empty and
+old-version caches reproduced the baseline order exactly.
+
+Each ten-list run per cache condition made the same 30 scheduled lookups
+and 33 sequential extractor calls, including three supplementary replies.
+The headless command benchmark recorded zero decoder starts, media
+downloads and pair jobs during selection. Peak job commit was 28.1 and
+28.3 MiB. Median local picker time with a full cache rose from 1.86 to
+1.95 ms and refill time from 1.42 to 1.50 ms. Without profiles the picker
+took 1.88 ms in both builds. These unoptimized timings include the local
+API and exclude external provider latency.
+
+### Queue ownership during playback
+
+A headless browser used the playlist row, **Start Jam**, **Add to end of
+queue**, the crossfade graph and **Stop Jam** in an isolated profile.
+FFmpeg decoded local pulsed tones. The test build zeroed the output
+buffers at the device boundary. With a 120 BPM tail, the original choice
+was X at 150 BPM. Cached measurements promoted B at 120 BPM. With an
+empty profile cache the panel still chose X. Background jobs from A
+targeted only its chosen successor.
+
+A local viewer order R arrived before B entered. The display changed from
+A → B to A → R. A stale report key yielded no preview. Releasing a delayed
+A → B response after R arrived could not repaint the graph. The original
+B resumed the same Jam after R, one playback decision was recorded and
+Stop left the manual entry in place. A separate local donation fixture
+recorded a single completed receipt and rejected a duplicate. Pending
+pair work also expired on manual reordering and Stop. No live provider,
+Twitch account, payment or listener was involved.
+
 ## Explicit shuffle
 
 Luma applies this permutation only on an explicit **Shuffle** command.

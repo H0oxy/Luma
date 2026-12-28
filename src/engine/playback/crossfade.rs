@@ -1993,6 +1993,73 @@ fn active_graph_uses_actual_fade_clock_until_overlap_ends() {
 }
 
 #[test]
+fn priority_request_replaces_a_live_jam_graph_and_returns_to_the_same_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut replies) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["normalize"] = json!(false);
+    e.s["orders_first"] = json!(true);
+    e.s["music_sites"] = json!(["youtube.com"]);
+    let song = |n: u32, title: &str| json!({"title":title,"duration":180.,"url":format!("https://www.youtube.com/watch?v={n:011}")});
+    let a = song(0, "A");
+    let pid = e.lib.active.clone();
+    e.lib.add(&pid, vec![a.clone()]);
+    e.take_next();
+    e.paused = false;
+    e.start_mix(
+        string(&a, "url").into(),
+        "A".into(),
+        "a".into(),
+        vec![song(1, "B"), song(2, "C")],
+    );
+    e.enqueue_manual(song(3, "M"));
+    let ids = |e: &Engine| e.orders.iter().map(|t| t.id).collect::<Vec<_>>();
+    let original = ids(&e);
+    assert_eq!(original.len(), 3);
+    let (request, mut waiting) = oneshot::channel();
+    e.pending_mix = Some(PendingMix {
+        item: e.orders[0].clone(),
+        proxy: e.proxy.clone(),
+        normalize: false,
+        settings: live_settings(&e.s),
+        reference: None,
+        request,
+    });
+    e.playback.mock_planned_graph((165., 180., 10.));
+    let before = e.active_transition(true);
+    assert_eq!(before["status"], "live");
+    assert_eq!(before["title_in"], "B");
+
+    e.received("r", "Viewer", "demo");
+    e.commit_order("r".into(), "demo".into(), Ok((song(4, "R"), None)));
+    let r = e.target().unwrap();
+    let after = e.active_transition(true);
+    assert_eq!(after["status"], "switching");
+    assert_eq!(after["title_in"], "R");
+    assert_ne!(before["key"], after["key"]);
+    assert!(after.get("preview").is_none());
+    assert!(!e.live_exit_current());
+    let (generation, settings) = (e.generation, e.s.clone());
+    assert!(head(&mut e, generation, &settings).is_none());
+    assert!(e.play_now(r));
+    assert!(matches!(
+        waiting.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(ids(&e), original);
+    assert!(replies.try_recv().is_err());
+    e.current.as_mut().unwrap().heard = REFUND_BEFORE;
+    e.finish_current(true);
+    e.take_next();
+    assert_eq!(replies.try_recv().unwrap(), ("r".into(), true));
+    assert!(replies.try_recv().is_err());
+    assert_eq!(e.current.as_ref().unwrap().id, original[0]);
+    e.stop_mix();
+    assert_eq!(ids(&e), original[2..]);
+}
+
+#[test]
 fn live_graph_survives_pause_without_a_reusable_pcm_pair() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());

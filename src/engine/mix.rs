@@ -96,15 +96,49 @@ impl Engine {
         self.wake();
     }
 
-    pub(crate) fn jam_recent(&self) -> Recent {
-        Recent::from_newest(
+    pub(crate) fn order_jam(&self, tracks: &mut [Value], seed: Option<&str>) {
+        let mut recent = Recent::from_newest(
             self.previous
                 .iter()
                 .chain(&self.current)
                 .chain(&self.orders)
                 .rev()
                 .map(|entry| &entry.meta),
-        )
+        );
+        if let Some(artist) = seed {
+            recent.seed(artist);
+        }
+        let ranked = recent.order(
+            tracks,
+            if seed.is_some() {
+                music::jam::DISPLAY_LIMIT
+            } else {
+                BATCH
+            },
+        );
+        if self.s["crossfade_seconds"].as_u64().unwrap_or_default() == 0
+            || self.s["crossfade_gapless"] == false
+            || self.target().is_some()
+            || self.auto_mix.is_some()
+        {
+            return;
+        }
+
+        // A new session replaces only the old generated rows. A refill
+        // follows the actual queue tail, including any manual additions.
+        let previous = self
+            .orders
+            .iter()
+            .rev()
+            .find(|row| seed.is_none() || !self.mix.ids.contains(&row.id))
+            .or(self.current.as_ref())
+            .filter(|row| !row.is_request() && row.audio_key() == row.key());
+        self.profiles.refine_jam(
+            previous.map(|row| &row.meta),
+            ranked,
+            tracks,
+            Instant::now() + Duration::from_millis(2),
+        );
     }
 
     pub fn start_mix(
@@ -145,7 +179,7 @@ impl Engine {
             .take(needed)
             .collect();
         if refill {
-            self.jam_recent().order(&mut tracks, BATCH);
+            self.order_jam(&mut tracks, None);
         }
         let mut n = 0;
         for track in tracks.into_iter().take(BATCH) {

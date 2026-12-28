@@ -180,9 +180,7 @@ fn filter(e: &Engine, tracks: &mut Vec<Value>, source_artist: Option<&str>) {
     // Rank once, before the display cut. A cache hit must retain the order
     // the dock selected, including after a change to the blocklist.
     if let Some(artist) = source_artist {
-        let mut recent = e.jam_recent();
-        recent.seed(artist);
-        recent.order(tracks, music::jam::DISPLAY_LIMIT);
+        e.order_jam(tracks, Some(artist));
     }
     tracks.truncate(music::jam::DISPLAY_LIMIT);
 }

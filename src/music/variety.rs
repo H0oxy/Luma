@@ -55,6 +55,22 @@ impl Credit {
             && other.seconds > 0.
             && (self.seconds - other.seconds).abs() <= 2.
     }
+
+    fn penalty(&self, history: &[Credit]) -> usize {
+        if self.artist.is_empty() {
+            return 0;
+        }
+        let mut cost = 0;
+        for (prior, weight) in history.iter().rev().zip(WEIGHTS) {
+            if prior.artist == self.artist {
+                cost += weight;
+                if prior.similar_upload(self) {
+                    cost += WINDOW;
+                }
+            }
+        }
+        cost
+    }
 }
 
 pub(crate) struct Recent(VecDeque<Credit>);
@@ -78,38 +94,59 @@ impl Recent {
         }
     }
 
-    fn penalty(&self, candidate: &Credit) -> usize {
-        if candidate.artist.is_empty() {
-            return 0;
-        }
-        let mut cost = 0;
-        for (prior, weight) in self.0.iter().zip(WEIGHTS) {
-            if prior.artist == candidate.artist {
-                cost += weight;
-                if prior.similar_upload(candidate) {
-                    cost += WINDOW;
-                }
-            }
-        }
-        cost
-    }
-
-    pub(crate) fn order(mut self, tracks: &mut [Value], limit: usize) {
+    pub(crate) fn order(self, tracks: &mut [Value], limit: usize) -> Ranked {
         let n = limit.min(tracks.len());
-        let mut credits: Vec<_> = tracks
-            .iter()
-            .take(n + WINDOW - 1)
-            .map(Credit::new)
+        let offset = self.0.len();
+        let mut rows: Vec<_> = self
+            .0
+            .into_iter()
+            .rev()
+            .chain(tracks.iter().take(n + WINDOW - 1).map(Credit::new))
             .collect();
-        for start in 0..n {
-            let end = (start + WINDOW).min(credits.len());
+        for start in offset..offset + n {
+            let end = (start + WINDOW).min(rows.len());
             let next = (start..end)
-                .min_by_key(|&i| i - start + self.penalty(&credits[i]))
+                .min_by_key(|&i| i - start + rows[i].penalty(&rows[..start]))
                 .unwrap();
-            tracks[start..=next].rotate_right(1);
-            credits[start..=next].rotate_right(1);
-            self.push(std::mem::take(&mut credits[start]));
+            tracks[start - offset..=next - offset].rotate_right(1);
+            rows[start..=next].rotate_right(1);
         }
+        rows.truncate(offset + n);
+        Ranked { rows, offset }
+    }
+}
+
+// Keep the same normalized credits for a possible transition tie-break.
+// One adjacent exchange only affects these two songs and the next eight.
+pub(crate) struct Ranked {
+    rows: Vec<Credit>,
+    offset: usize,
+}
+
+impl Ranked {
+    pub(crate) fn try_swap(&mut self, index: usize, previous: Option<&Value>) -> bool {
+        let i = self.offset + index;
+        let (x, y) = (&self.rows[i].artist, &self.rows[i + 1].artist);
+        if x != y
+            && (!y.is_empty()
+                && (self.rows[..i].last().is_some_and(|s| s.artist == *y)
+                    || index == 0 && previous.is_some_and(|s| artist(s) == *y))
+                || !x.is_empty() && self.rows.get(i + 2).is_some_and(|s| s.artist == *x))
+        {
+            return false;
+        }
+        let cost = |rows: &[Credit]| {
+            (i..rows.len().min(i + 2 + WEIGHTS.len()))
+                .map(|j| rows[j].penalty(&rows[..j]))
+                .sum::<usize>()
+        };
+        let before = cost(&self.rows);
+        self.rows.swap(i, i + 1);
+        if cost(&self.rows) > before {
+            self.rows.swap(i, i + 1);
+            return false;
+        }
+        true
     }
 }
 
@@ -120,6 +157,22 @@ mod tests {
 
     fn row(n: usize, name: &str) -> Value {
         json!({"artist":name,"title":format!("Song {n}"),"duration":180,"url":format!("https://example.test/{n}")})
+    }
+
+    #[test]
+    fn a_tie_break_cannot_pull_a_repeat_closer_or_move_one_into_the_next_window() {
+        let a = row(0, "A");
+        let b = row(1, "B");
+        let mut rows = vec![row(2, "X"), row(3, "B")];
+        let mut ranked = Recent::from_newest([&a, &b].into_iter()).order(&mut rows, 2);
+        assert_eq!(rows[0]["artist"], "X");
+        // Moving B forward would bring the last B from three to two places away.
+        assert!(!ranked.try_swap(0, Some(&a)));
+        let mut rows = vec![row(2, "X"), row(3, "Y"), row(4, "Z"), row(5, "X")];
+        let mut ranked = Recent::from_newest([&a].into_iter()).order(&mut rows, 4);
+        assert!(!ranked.try_swap(0, Some(&a)));
+        // The rejected proposal must not have modified the retained history.
+        assert!(ranked.try_swap(1, Some(&a)));
     }
 
     #[test]

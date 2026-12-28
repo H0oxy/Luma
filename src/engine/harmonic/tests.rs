@@ -3,7 +3,7 @@ mod fast;
 mod refresh;
 use std::f64::consts::TAU;
 
-fn synthetic(hz: [f64; 3], bpm: usize, lead: usize, tail: usize) -> Vec<u8> {
+pub(super) fn synthetic(hz: [f64; 3], bpm: usize, lead: usize, tail: usize) -> Vec<u8> {
     let mut pcm = vec![0; lead * 16000];
     for i in 0..8000 * 12 {
         let t = i as f64 / 8000.;
