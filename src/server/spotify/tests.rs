@@ -290,6 +290,7 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
         collections: 1,
         completed: Vec::new(),
         title: String::new(),
+        pending: VecDeque::from(["Artist — Song".into()]),
         destination: Destination::Playlist("p".into()),
         total: 8,
         processed: 5,
@@ -301,6 +302,8 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
     assert_eq!(current["job"], "job1");
     assert_eq!(current["skipped"], 1);
     assert_eq!(current["id"], "p");
+    assert_eq!(current["current"], "Artist — Song");
+    assert!(state.status(json!({})).0["import_job"].is_null());
     assert_eq!(
         state
             .progress(&json!({"cmd":"spotify_cancel","job":"stale"}))
@@ -313,6 +316,7 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
         .progress(&json!({"cmd":"spotify_cancel","job":"job1"}))
         .0;
     assert_eq!(stopped["done"], true);
+    assert!(stopped["current"].is_null());
     assert_eq!(stopped["result"]["ok"], false);
     state.update("job1", |_| panic!("late import after cancellation"));
     assert!(task.await.unwrap_err().is_cancelled());

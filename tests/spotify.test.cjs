@@ -27,7 +27,7 @@ function panel(handle) {
   const ids = {}, calls = [], timers = new Map(), commits = [], notices = [], opened = [];
   const get = id => ids[id] ??= h("div");
   const ctx = vm.createContext({
-    S:{instance:39}, viewPl:"mix", importHelp:"help", h, $:get, icon:name=>name,
+    S:{instance:39}, viewPl:"mix", h, $:get, icon:name=>name,
     URL, URLSearchParams, trackUrl:s=>s, openPlaylist:async id=>{opened.push(id);},
     lib:{lists:[{id:"mix",name:"Live"},{id:"two",name:"Rock"}]},
     document:{documentElement:{}},
@@ -57,8 +57,8 @@ const track = "https://open.spotify.com/track/"+id;
 
 test("Without a Client ID a text search offers Spotify in the browser or account setup", async () => {
   const p = panel(r=>r.cmd==="spotify_search" ? {ok:false,login_required:true} : {ok:true});
-  await p.get("pl-sources").children[0].children[1].onclick();
-  await p.submit("Every Time",false,null);
+  assert.equal(p.submit("Every Time",false,null),undefined);
+  await p.run("Spotify.searchOption")("Every Time").onclick();
   const [outside,inside] = p.get("pl-found").children[0].children;
   assert.ok(!p.get("spotify-login").open);
   await outside.onclick();
@@ -81,7 +81,8 @@ test("A restricted Spotify account can still open a browser search without signi
 
 test("Spotify track, album, playlist and URI work from the default input and leave ordinary links alone", async () => {
   for (const url of [track, "https://open.spotify.com/intl-ru/playlist/"+id+"?si=123",
-    "https://open.spotify.com/album/"+id, "spotify:playlist:"+id]) {
+    "https://open.spotify.com/album/"+id, "spotify:playlist:"+id,
+    "https://open.spotify.com/playlist/"+id+"?from=/track/"+id]) {
     const p = panel(r=>r.cmd==="spotify_import" ? {ok:true,job:"job1"} :
       {ok:true,done:true,result:{ok:true,pid:"mix",added:2},skipped:1});
     assert.equal(p.submit("title",false,null),undefined);
@@ -448,6 +449,69 @@ test("tabs isolate account rows, skip empty Yandex placeholders and preserve sel
   assert.equal(p.get("import-lists").children[0].children[0],check);
 });
 
+test("a missing destination cannot silently turn into a new playlist",async()=>{
+  const p=panel(()=>({ok:true,connected:true,lists:[]}));
+  await p.get("lists-import").onclick();
+  p.get("liked-check").checked=true;
+  p.get("liked-check").onchange();
+  const field=p.get("import-target");
+  field.value="two";
+  p.ctx.lib.lists[1].name="Other";
+  p.run("Spotify.libraryChanged()");
+  assert.equal(field.value,"two");
+  assert.equal(field.children[2].text,"Other");
+  p.ctx.lib.lists.pop();
+  p.run("Spotify.libraryChanged()");
+  assert.equal(field.children.at(-1).disabled,true);
+  await p.get("import-selected").onclick();
+  assert.match(p.get("import-feedback").textContent,/удалён/);
+  assert.equal(p.calls.at(-1).cmd,"spotify_library");
+});
+
+test("a denied text search cannot reset the picker on the other service",async()=>{
+  let respond;
+  const p=panel(r=>r.cmd==="spotify_search" ? new Promise(resolve=>{respond=resolve;}) :
+    {ok:true,connected:true,lists:[],liked_count:7});
+  p.submit("Radio",false,null);
+  const search=p.run("Spotify.searchOption")("Radio").onclick();
+  await p.get("yandex-settings").onclick();
+  p.get("liked-check").checked=true;
+  p.get("liked-check").onchange();
+  respond({ok:false,login_required:true});
+  await search;
+  assert.equal(p.get("import-yandex")["aria-pressed"],"true");
+  assert.equal(p.get("liked-check").checked,true);
+  assert.equal(p.get("import-library").classList.hidden,false);
+  assert.equal(p.get("liked-count").textContent,"7 тр.");
+});
+
+test("retry recovers the picker and cancelling a pending login does not log out",async()=>{
+  let attempt=0;
+  const p=panel(r=>r.cmd==="spotify_status" ?
+    [{ok:false,error:"offline"},{ok:true,pending:true},{ok:true,connected:true}][attempt++] :
+    {ok:true,lists:[]});
+  await p.get("lists-import").onclick();
+  assert.equal(p.get("import-retry").classList.hidden,false);
+  await p.get("import-retry").onclick();
+  assert.equal(p.get("import-retry").classList.hidden,true);
+  await p.get("spotify-disconnect").onclick();
+  assert.deepEqual(p.calls.map(c=>c.cmd),["spotify_status","spotify_status","spotify_cancel_login","spotify_status","spotify_library"]);
+});
+
+test("an expired session during the library read returns to sign in",async()=>{
+  let connected=true;
+  const p=panel(r=>{
+    if(r.cmd==="spotify_library") {
+      connected=false;
+      return {ok:false,login_required:true};
+    }
+    return {ok:true,connected};
+  });
+  await p.get("lists-import").onclick();
+  assert.equal(p.get("spotify-setup").classList.hidden,false);
+  assert.equal(p.get("import-library").classList.hidden,true);
+});
+
 test("one choice can append to a named destination or create a new service playlist",async()=>{
   for (const merge of [false,true]) {
     const p=panel(r=>{
@@ -483,6 +547,63 @@ test("after a dock reload an active dialog import resumes without starting anoth
   assert.equal(p.opened.length,0);
 });
 
+test("minimized imports share one live song line and one polling loop with the modal",async()=>{
+  let checked=12;
+  const p=panel(r=>{
+    if(r.cmd==="spotify_import")return {ok:true,job:"work"};
+    if(r.cmd==="spotify_progress")return checked===20
+      ? {ok:true,done:true,result:{ok:true,pid:"dest",name:"Songbook",added:20,found:20}}
+      : {ok:true,done:false,total:20,processed:checked,matched:8,current:"Artist — <Song "+checked+">",collections:2,finished:1};
+    return {ok:true,connected:false};
+  });
+  await p.get("lists-import").onclick();
+  p.get("import-url").value=track;
+  await p.get("import-link").onclick();
+  const bar=p.get("import-strip"),progress=p.get("import-progress");
+  const song=progress.children[0].children[2];
+  assert.equal(song.textContent,"Artist — <Song 12>");
+  assert.equal(bar.classList.hidden,true);
+  progress.children[2].onclick();
+  assert.equal(bar.classList.hidden,false);
+  assert.equal(p.get("import-strip-label").textContent,"Импорт · Spotify · 2/2");
+  assert.equal(p.get("import-strip-count").textContent,"12 / 20");
+  assert.equal(p.get("import-strip-song").textContent,song.textContent);
+  checked=13;
+  await p.timers.get(900)();
+  assert.equal(song.textContent,"Artist — <Song 13>");
+  assert.equal(p.get("import-strip-meter").value,13);
+  assert.equal(p.get("import-strip-song").textContent,song.textContent);
+  const count=p.calls.length;
+  bar.onclick();
+  assert.equal(p.calls.length,count);
+  assert.equal(p.get("spotify-login").open,true);
+  assert.equal(bar.classList.hidden,true);
+  p.get("spotify-close").onclick();
+  assert.equal(bar.classList.hidden,false);
+  checked=20;
+  await p.timers.get(900)();
+  assert.equal(bar.classList.hidden,true);
+  assert.match(p.notices[0],/Songbook/);
+  p.run('Spotify.restore({job:"work",service:"spotify"})');
+  assert.equal(p.calls.length,count+1);
+  assert.equal(p.opened.length,0);
+});
+
+test("dock snapshots reattach in the background without interrupting navigation",async()=>{
+  const p=panel(()=>({ok:true,done:false,total:100,processed:20,matched:3,current:"A — B"}));
+  const restore=()=>p.run('Spotify.restore({job:"work",service:"yandex"})');
+  await restore();
+  await restore();
+  assert.equal(p.calls.length,1);
+  assert.deepEqual(p.calls[0],{cmd:"spotify_progress",instance:39,job:"work"});
+  assert.ok(!p.get("spotify-login").open);
+  assert.equal(p.get("import-strip").classList.hidden,false);
+  assert.equal(p.get("import-strip-song").textContent,"A — B");
+  p.run("Spotify.reset()");
+  assert.equal(p.get("import-strip").classList.hidden,true);
+  assert.equal(p.timers.size,0);
+});
+
 test("progress stays inside the import dialog across closing, reopening and cancellation",async()=>{
   const p=panel(r=>{
     if(r.cmd==="yandex_import") return {ok:true,job:"job"};
@@ -499,11 +620,13 @@ test("progress stays inside the import dialog across closing, reopening and canc
   assert.equal(p.get("import-job").classList.hidden,false);
   assert.equal(p.get("import-picker").classList.hidden,true);
   p.get("spotify-close").onclick();
+  assert.equal(p.get("import-strip").classList.hidden,false);
   const calls=p.calls.length;
   await p.get("lists-import").onclick();
   assert.equal(p.calls.length,calls);
   await progress.children[1].onclick();
   assert.equal(p.get("import-summary").textContent,"cancelled");
+  assert.equal(p.get("import-strip").classList.hidden,true);
   assert.equal(p.opened.length,0);
   await p.get("import-again").onclick();
   assert.equal(p.get("import-picker").classList.hidden,false);
@@ -581,21 +704,26 @@ test("Export never joins over unsupported rows and reports an unavailable client
   assert.match(unavailable.notices[0],/недоступен/);
 });
 
-test("The Mix file picker imports into the original playlist and rejects stale or oversized reads",async()=>{
+test("the playlist input detects links independently of the preceding service",async()=>{
+  const p=panel(r=>r.cmd==="spotify_import"?{ok:true,job:"job1"}:
+    {ok:true,done:true,result:{ok:true,pid:"mix",added:1}});
+  await p.submit(track);
+  assert.equal(p.submit("Some Artist",false,null),undefined);
+  assert.equal(p.submit("https://youtu.be/abcd"),undefined);
+  assert.equal(p.calls.length,2);
+  const html=readFileSync(join(__dirname,"../web/panel.html"),"utf8");
+  assert.doesNotMatch(html,/id="pl-sources"/);
+  assert.match(html,/id="pl-url" placeholder="[^"]*YouTube[^"]*Spotify[^"]*Яндекс Музык[^"]*SoundCloud/);
+  await p.get("pl-import-open").onclick();
+  assert.ok(p.get("spotify-login").open);
+});
+
+test("a dropped Mix imports into its original playlist and rejects stale or oversized reads",async()=>{
   const d=desktop();
   await d.copy();
   const p=panel(r=>r.cmd==="spotify_import"?{ok:true,job:"job1"}:
     {ok:true,done:true,result:{ok:true,mix_pairs:2,pid:"mix",added:3}});
-  const [tabs,options]=p.get("pl-sources").children;
-  await tabs.children[1].onclick();
-  assert.equal(p.calls.shift().cmd,"spotify_progress");
-  const [open,file]=options.children.slice(-2);
-  file.click=()=>{};
-  const choose=async source=>{
-    open.onclick();
-    file.files=[source];
-    await file.onchange();
-  };
+  const choose = source => p.get("pl-url").ondrop({preventDefault(){},dataTransfer:{files:[source]}});
   await choose({size:2**21,text:async()=>d.copied[0]});
   assert.equal(p.calls.length,0);
   await choose({size:800,text:async()=>{p.ctx.viewPl="other";return d.copied[0];}});

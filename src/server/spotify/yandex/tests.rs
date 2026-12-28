@@ -200,6 +200,7 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
             collections: if merge { 1 } else { 2 },
             completed: vec![],
             title: String::new(),
+            pending: Default::default(),
             destination: if merge {
                 Destination::Merged
             } else {
@@ -218,17 +219,37 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
             vec![vec![items("first")], vec![items("second")]]
         };
         // Even a completely empty existing playlist must remain untouched.
-        let lookup = |song: Song| async move {
-            Ok(Some(
-                json!({"url":format!("https://soundcloud.com/test/{}",song.id),"title":song.id,"duration":song.seconds}),
-            ))
+        let lookup = |song: Song| {
+            let frame = server.spotify.progress(&json!({"job":"batch"})).0;
+            assert_eq!(frame["current"], "Sample — Test (Live)");
+            async move {
+                Ok(Some(
+                    json!({"url":format!("https://soundcloud.com/test/{}",song.id),"title":song.id,"duration":song.seconds}),
+                ))
+            }
         };
         server.spotify.jobs.lock().push_front(job);
+        let dock = crate::server::snapshot(&server, false);
+        assert_eq!(
+            dock["import_job"],
+            json!({"job":"batch","service":"yandex"})
+        );
+        assert!(
+            crate::server::snapshot(&server, true)
+                .get("import_job")
+                .is_none()
+        );
         for group in groups {
             run(&server, "batch", &route, group, lookup).await;
         }
         let status = server.spotify.progress(&json!({"job":"batch"})).0;
         assert_eq!(status["done"], true);
+        assert!(status["current"].is_null());
+        assert!(
+            crate::server::snapshot(&server, false)
+                .get("import_job")
+                .is_none()
+        );
         assert_eq!(status["result"]["ok"], true);
         let e = server.app.inner.lock();
         assert!(e.lib.get(&pid).unwrap().tracks.is_empty());
@@ -262,6 +283,37 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
         }
         task.abort();
     }
+}
+
+#[tokio::test]
+async fn malformed_likes_return_an_error_and_broken_credentials_allow_reconnection() {
+    use crate::{
+        App,
+        server::{Server, spotify::command},
+    };
+    let mut api = fixture(
+        Router::new().route(
+            "/users/17/likes/tracks",
+            get(|| async { Json(json!({"result":[]})) }),
+        ),
+        Some(TOKEN),
+    )
+    .await;
+    api.uid = Some("17".into());
+    assert_eq!(api.read(&Source::Likes).await.unwrap_err(), invalid());
+
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let instance = server.app.inner.lock().instance;
+    vault::write(&dir.path().join(ACCOUNT), &json!({"uid":17})).unwrap();
+    let result = command(&server, &json!({"cmd":"yandex_status","instance":instance}))
+        .await
+        .0;
+    assert_eq!(result["ok"], true);
+    assert_eq!(result["connected"], false);
+    assert!(result["error"].is_string());
+    Api::logout(dir.path()).unwrap();
 }
 
 #[tokio::test]

@@ -1,4 +1,4 @@
-//! Match an unavailable YouTube recording to a playable SoundCloud release.
+//! Match a YouTube recording or catalog entry to a playable SoundCloud release.
 use super::{Track, allow, check, extract, host, http, live, metadata, one, parse_track, string};
 use crate::store;
 use anyhow::{Context, Result, bail, ensure};
@@ -46,7 +46,34 @@ fn terms(meta: &Value) -> String {
     }
 }
 
-fn matches_song(wanted: &str, seconds: f64, info: &Value) -> bool {
+const MAX_QUERY_BYTES: usize = 300;
+
+struct Recording {
+    query: String,
+    artist: Option<String>,
+    seconds: f64,
+}
+
+impl Recording {
+    fn catalog(artist: &str, title: &str, seconds: f64) -> Option<Self> {
+        // Unlike a video title, a catalog title can contain a dash before the edition.
+        let artist = clean(artist);
+        let title = clean(title);
+        if artist.is_empty() || title.is_empty() {
+            return None;
+        }
+        let query = format!("{artist} {title}");
+        (query.len() <= MAX_QUERY_BYTES).then_some(Self {
+            query,
+            artist: Some(artist),
+            seconds,
+        })
+    }
+}
+
+fn matches_song(recording: &Recording, info: &Value) -> bool {
+    let seconds = recording.seconds;
+    let wanted = recording.query.as_str();
     let duration = info["duration"].as_f64().unwrap_or_default();
     if duration <= 0.
         || (seconds > 0. && (duration - seconds).abs() > (seconds * 0.05).clamp(3., 12.))
@@ -57,7 +84,11 @@ fn matches_song(wanted: &str, seconds: f64, info: &Value) -> bool {
     let artist = clean(string(&candidate, "artist"));
     let title = clean(string(&candidate, "title"));
     let full_title = clean(string(info, "title"));
-    if artist.is_empty() || title.is_empty() || live(info) {
+    if artist.is_empty()
+        || recording.artist.as_ref().is_some_and(|a| a != &artist)
+        || title.is_empty()
+        || live(info)
+    {
         return false;
     }
     // Never strip edition markers. SoundCloud can put "remix" in title
@@ -90,14 +121,8 @@ pub fn recheck(track: &Track, settings: &Value, order: bool) -> Result<()> {
     validate(&track.meta, settings, order)
 }
 
-fn playable(
-    info: &Value,
-    wanted: &str,
-    seconds: f64,
-    settings: &Value,
-    order: bool,
-) -> Option<Track> {
-    if !matches_song(wanted, seconds, info)
+fn playable(info: &Value, recording: &Recording, settings: &Value, order: bool) -> Option<Track> {
+    if !matches_song(recording, info)
         || ["format_id", "format_note"]
             .iter()
             .any(|k| string(info, k).to_lowercase().contains("preview"))
@@ -111,17 +136,9 @@ fn playable(
     Some(track)
 }
 
-async fn search(original: &Value, settings: &Value, order: bool) -> Result<Option<Track>> {
+async fn search(recording: &Recording, settings: &Value, order: bool) -> Result<Option<Track>> {
     let proxy = string(settings, "music_proxy");
-    let wanted = terms(original);
-    ensure!(
-        wanted.split_whitespace().count() >= 2 && wanted.len() <= 300,
-        crate::i18n::text(
-            "не хватает данных для поиска на SoundCloud",
-            "not enough information to search SoundCloud"
-        )
-    );
-    let seconds = original["duration"].as_f64().unwrap_or_default();
+    let wanted = &recording.query;
     let results = extract(&format!("scsearch5:{wanted}"), proxy, &["--flat-playlist"]).await?;
     let candidates = results["entries"].as_array().context(crate::i18n::text(
         "SoundCloud не вернул результаты",
@@ -129,7 +146,7 @@ async fn search(original: &Value, settings: &Value, order: bool) -> Result<Optio
     ))?;
     for candidate in candidates
         .iter()
-        .filter(|v| matches_song(&wanted, seconds, v))
+        .filter(|v| matches_song(recording, v))
         .take(2)
     {
         let page = string(candidate, "webpage_url");
@@ -142,7 +159,7 @@ async fn search(original: &Value, settings: &Value, order: bool) -> Result<Optio
         let Ok(info) = one(page, proxy, false).await else {
             continue;
         };
-        if let Some(track) = playable(&info, &wanted, seconds, settings, order) {
+        if let Some(track) = playable(&info, recording, settings, order) {
             return Ok(Some(track));
         }
     }
@@ -150,7 +167,23 @@ async fn search(original: &Value, settings: &Value, order: bool) -> Result<Optio
 }
 
 pub async fn find(original: &Value, settings: &Value, order: bool) -> Result<Track> {
-    lookup(original, settings, order)
+    if let Some(reason) = store::banned(settings, original) {
+        bail!(reason);
+    }
+    let query = terms(original);
+    ensure!(
+        query.split_whitespace().count() >= 2 && query.len() <= MAX_QUERY_BYTES,
+        crate::i18n::text(
+            "не хватает данных для поиска на SoundCloud",
+            "not enough information to search SoundCloud"
+        )
+    );
+    let recording = Recording {
+        query,
+        artist: None,
+        seconds: original["duration"].as_f64().unwrap_or_default(),
+    };
+    lookup(recording, settings, order)
         .await?
         .context(crate::i18n::text(
             "На SoundCloud нет подходящей записи",
@@ -158,15 +191,24 @@ pub async fn find(original: &Value, settings: &Value, order: bool) -> Result<Tra
         ))
 }
 
-pub async fn lookup(original: &Value, settings: &Value, order: bool) -> Result<Option<Track>> {
+pub async fn lookup_catalog(
+    artist: &str,
+    title: &str,
+    seconds: f64,
+    settings: &Value,
+) -> Result<Option<Track>> {
+    let Some(recording) = Recording::catalog(artist, title, seconds) else {
+        return Ok(None);
+    };
+    lookup(recording, settings, false).await
+}
+
+async fn lookup(recording: Recording, settings: &Value, order: bool) -> Result<Option<Track>> {
     ensure!(
         enabled(settings),
         crate::i18n::text("SoundCloud отключён", "SoundCloud is disabled")
     );
-    if let Some(reason) = store::banned(settings, original) {
-        bail!(reason);
-    }
-    timeout(Duration::from_secs(18), search(original, settings, order))
+    timeout(Duration::from_secs(18), search(&recording, settings, order))
         .await
         .context(crate::i18n::text(
             "SoundCloud не ответил вовремя",
@@ -356,7 +398,12 @@ mod tests {
             terms(&json!({"title":"Folded [Official Audio]","artist":"Kehlani - Topic"}))
         );
         let s = json!({"music_sites":["soundcloud.com"]});
-        assert!(playable(&result(), &wanted, 239., &s, true).is_some());
+        let recording = Recording {
+            query: wanted,
+            artist: None,
+            seconds: 239.,
+        };
+        assert!(playable(&result(), &recording, &s, true).is_some());
         for (k, v) in [
             ("title", json!("Folded (Acapella)")),
             ("title", json!("Folded - Remix")),
@@ -369,16 +416,43 @@ mod tests {
         ] {
             let mut other = result();
             other[k] = v;
-            assert!(
-                playable(&other, &wanted, 239., &s, true).is_none(),
-                "{other}"
-            );
+            assert!(playable(&other, &recording, &s, true).is_none(), "{other}");
         }
+    }
+
+    #[test]
+    fn catalog_editions_keep_the_artist_and_match_both_titles() {
+        let mut info = result();
+        info["artist"] = json!("Blue Sky");
+        info["track"] = json!("Night (Radio Edit)");
+        info["title"] = json!("Blue Sky - Night (Radio Edit)");
+        for dash in ["-", "–", "—"] {
+            let title = format!("Night {dash} Radio Edit");
+            let song = Recording::catalog("Blue Sky", &title, 238.).unwrap();
+            assert_eq!(song.query, "blue sky night radio edit");
+            assert!(matches_song(&song, &info));
+            let mut other = info.clone();
+            other["title"] = json!("Blue Sky - Night");
+            assert!(!matches_song(&song, &other));
+            other["artist"] = json!("Blue");
+            other["track"] = json!("Sky Night (Radio Edit)");
+            other["title"] = info["title"].clone();
+            assert!(!matches_song(&song, &other));
+        }
+    }
+
+    #[test]
+    fn catalog_query_limit_counts_utf8_bytes() {
+        let title = "я".repeat(148);
+        assert!(Recording::catalog("AB", &title, 180.).is_some());
+        assert!(Recording::catalog("ABC", &title, 180.).is_some());
+        assert!(Recording::catalog("ABCD", &title, 180.).is_none());
     }
 
     #[test]
     fn fallback_obeys_policy_for_the_actual_soundcloud_track() {
         let s = json!({"music_sites":["youtube.com","soundcloud.com"]});
+        let recording = Recording::catalog("Kehlani", "Folded", 238.).unwrap();
         assert!(youtube("https://music.youtube.com/watch?v=abcdefghijk"));
         assert!(!youtube("https://notyoutube.com/watch?v=abcdefghijk"));
         for (k, v) in [
@@ -392,7 +466,7 @@ mod tests {
             let mut changed = s.clone();
             changed[k] = v;
             assert!(
-                playable(&result(), "kehlani folded", 238., &changed, true).is_none(),
+                playable(&result(), &recording, &changed, true).is_none(),
                 "{changed}"
             );
         }

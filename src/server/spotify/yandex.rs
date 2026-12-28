@@ -214,7 +214,7 @@ impl Api {
 
     async fn likes(&self, uid: &str) -> Result<Value, String> {
         let mut result = self.get(&format!("users/{uid}/likes/tracks")).await?;
-        let library = result["library"].take();
+        let library = result.get_mut("library").ok_or_else(invalid)?.take();
         if id(&library["uid"]).is_some_and(|owner| owner != uid) || !library["tracks"].is_array() {
             return Err(invalid());
         }

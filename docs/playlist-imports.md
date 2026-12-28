@@ -29,8 +29,9 @@ reject a request because of the region, account permissions or a rate limit.
 
 The server holds one job for a selection. Progress, cancellation and results
 stay in the dialog. Only clicking a result opens its playlist. Closing the
-dialog or dock leaves the job running. Reopening the dialog resumes monitoring
-the current job. Cancellation preserves finished playlists and prevents late writes.
+dialog or dock leaves the job running. The dock snapshot advertises the job
+ID and service to reconnect after a reload. A compact button above the main
+view shows the current track and count. Click it to reopen the same job. Cancellation preserves finished playlists and prevents late writes.
 Separate imports report individual failures and continue with the next
 playlist. A destination or source settings change stops pending work.
 

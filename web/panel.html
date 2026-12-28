@@ -25,7 +25,7 @@ aside{position:fixed;inset:0 auto 0 0;width:var(--left);z-index:5;display:flex;f
 .sect{border-top:1px solid var(--line);margin:19px 10px 9px;padding-top:16px;font-size:13px;font-weight:570;color:var(--mute)}.sect .icon{margin-right:-9px;color:#c4c0ce;width:32px;height:32px}
 .plist{padding:7px 10px;border-radius:10px;gap:11px;justify-content:flex-start;width:100%;min-height:46px;color:#e3e1eb;font-size:14px;flex:none}.plist img,.art{box-shadow:0 0 0 1px #ffffff12 inset,0 1px 5px #0003}.plist>svg{margin-left:auto;color:var(--lilac);flex:none;width:17px}.plist.on{background:var(--hi)}
 aside footer{margin-top:auto;padding:20px 0 17px}.identity{display:flex;width:100%;justify-content:flex-start;text-align:left;padding:13px 10px;gap:11px;border-radius:14px}.identity strong{display:block;font-weight:600}.identity small{font-size:12px}.avatar{display:grid;place-items:center;background:linear-gradient(145deg,#b071ff,#7c37ed);border-radius:50%;width:37px;height:37px;position:relative;flex:none;color:white}.avatar i{position:absolute;background:var(--ok);width:11px;height:11px;border-radius:50%;bottom:-1px;right:0;border:2px solid var(--side)}.avatar svg{width:20px;height:20px}.identity>svg{margin-left:auto;width:15px;color:var(--mute)}
-main{margin-left:var(--left);height:100dvh;overflow:auto;isolation:isolate;position:relative;scrollbar-width:thin;scrollbar-color:#ffffff26 transparent}
+main{margin-left:var(--left);height:calc(100dvh - var(--import-space));overflow:auto;isolation:isolate;position:relative;scrollbar-width:thin;scrollbar-color:#ffffff26 transparent}
 .canvas{max-width:1370px;margin:auto;padding:0 var(--gap)}
 .banner{position:relative;isolation:isolate;overflow:hidden;background:var(--base)}
 .wash{position:absolute;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
@@ -376,9 +376,16 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #pl-name{overflow-wrap:anywhere}#pl-import{margin:12px 0}
 .search-sources{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 9px;font-size:13px;color:var(--mute)}
 .search-sources .segment{margin:0}.search-sources .segment button{padding-inline:13px}
-.search-sources .gbtn{color:var(--lilac);min-height:30px}
+.pl-entry{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-width:0}
+.pl-entry>input,.pl-entry>span{grid-area:1/1}
+.pl-entry>span{align-self:center;visibility:hidden;padding:10px 13px;color:#aaa9b6;font-size:14px;pointer-events:none;overflow-wrap:anywhere}
+.pl-entry input:placeholder-shown:not(:focus)::placeholder{color:transparent}
+.pl-entry input:placeholder-shown:not(:focus)+span{visibility:visible}
+#pl-add{align-self:center;min-height:42px}
+#pl-import-open{font-size:13px;gap:6px;min-height:34px;margin-top:3px}
+#pl-import-open svg{width:16px;height:16px}
+#pl-status:empty{margin:0;min-height:0}
 .search-sources .segment button[aria-pressed=true]:last-child{color:var(--ok)}
-.search-sources .hint{display:flex;flex-wrap:wrap;gap:0 3px;align-items:center}
 .spotify-progress{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin:7px 0}
 .spotify-progress span{flex:1}.spotify-progress progress{width:100%;height:5px;accent-color:var(--lilac);display:block;margin-top:5px}
 #spotify-login{width:min(500px,calc(100% - 24px))}
@@ -403,8 +410,17 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #spotify-login .segment svg{width:18px;height:18px}
 @media(max-width:380px){#spotify-login .segment button{white-space:normal;gap:4px;padding-inline:2px}}
 .catalog-list small{color:var(--mute);font:500 13px var(--ui);white-space:nowrap;flex:none}
-.import-target{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:9px 0}
-.import-target select{width:auto;flex:1;cursor:pointer;font-size:14px;text-overflow:ellipsis}
+.import-target{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:10px;margin:9px 0;min-width:0;width:100%;max-width:100%}
+.import-target select{width:100%;min-width:0;max-width:100%;cursor:pointer;font-size:14px;text-overflow:ellipsis}
+@supports (appearance:base-select){
+ .import-target select,.import-target select::picker(select){appearance:base-select}
+ .import-target select{align-items:center;gap:6px}
+ .import-target select>button{flex:1;justify-content:flex-start}
+ .import-target selectedcontent{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .import-target select::picker(select){width:anchor-size(width);max-width:calc(100vw - 32px);max-height:min(350px,60vh);background:#2d2c32;border:1px solid var(--line);border-radius:11px}
+ .import-target option{white-space:normal;overflow-wrap:anywhere;padding:8px 10px}
+ .import-target option:is(:hover,:focus-visible,:checked){background:#484157}
+}
 #import-single,#import-mode{flex-basis:100%}
 #import-mode{margin:0 8px 4px;color:var(--mute);font-size:13px}
 #import-job h3{margin:0;padding:0;border:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:8px}
@@ -413,6 +429,24 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #import-job .spotify-progress>span{flex-basis:100%;overflow-wrap:anywhere;font-size:14px;line-height:1.45}
 #import-job progress{height:8px;margin-top:12px}
 #import-job .gbtn{margin-left:auto}
+#import-job .import-minimize{order:-1;margin-left:0;color:var(--lilac)}
+#import-job .spotify-progress>span{order:-2;min-width:0}
+#import-job .import-track{margin-top:7px;color:var(--text);font-size:14px}
+#import-job .import-track:empty{display:none}
+body:has(#import-strip:not(.hidden)){--import-space:56px}
+#import-strip{display:flex;position:relative;margin-left:var(--left);width:calc(100% - var(--left));height:var(--import-space);background:#211e2b;padding:0 var(--gap) 3px;gap:12px;text-align:left}
+#import-strip:hover{background:#292536}
+#import-strip:active{transform:none}
+#import-strip:focus-visible{outline-offset:-3px}
+#import-strip-mark svg{width:24px;height:24px}
+#import-strip small{display:block;color:var(--lilac);font-weight:600;font-size:12px;margin-bottom:3px}
+#import-strip-song{font-size:14px;font-weight:550}
+#import-strip-count{font-size:13px;font-weight:600;white-space:nowrap;color:var(--lilac);font-variant-numeric:tabular-nums}
+#import-strip>svg{width:16px;height:16px;color:var(--mute)}
+#import-strip-meter{position:absolute;inset:auto 0 0;width:100%;height:3px;accent-color:var(--lilac);border:0}
+#import-strip-meter::-webkit-progress-bar{background:#ffffff12}
+#import-strip-meter::-webkit-progress-value{background:var(--lilac);transition:width .25s}
+@media(max-width:390px){#import-strip{gap:7px}#import-strip-mark svg{width:20px;height:20px}#import-strip-count{font-size:12px}}
 #import-results{list-style:none;padding:0;margin:6px 0 16px}
 #import-results li{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
 #import-results button{color:var(--lilac);text-align:left;overflow-wrap:anywhere}
@@ -442,8 +476,8 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #import-actions .pbtn{min-width:156px}
 @media(max-width:410px){
  #import-actions .pbtn{width:100%}
- .import-target{flex-direction:column;align-items:stretch;gap:5px;margin:2px 0}
- .import-target select{width:100%;flex:auto;padding:8px}
+ .import-target{grid-template-columns:minmax(0,1fr);gap:5px;margin:2px 0}
+ .import-target select{padding:8px}
 }
 #spotify-disconnect{flex:none}
 @media(max-width:380px){#spotify-login{padding:16px}#spotify-login h2{font-size:19px}#spotify-login .segment button{font-size:12px}}
@@ -779,9 +813,9 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 @container (max-width:320px){#wmode button{font-size:12px;padding-inline:1px}}
 @container (max-width:235px){#wmode{flex-wrap:wrap}#wmode button{flex-basis:28%}}
 /* Keep the transport centered on the window, independent of the sidebar. */
-:root{--player-h:90px;--nav-space:0px;--player-space:calc(var(--player-h) + var(--nav-space))}
+:root{--import-space:0px;--player-h:90px;--nav-space:0px;--player-space:calc(var(--player-h) + var(--nav-space))}
 body:has(#mini.show) aside{bottom:var(--player-space)}
-body:has(#mini.show) main{height:calc(100dvh - var(--player-space));scroll-padding-bottom:18px}
+body:has(#mini.show) main{height:calc(100dvh - var(--player-space) - var(--import-space));scroll-padding-bottom:18px}
 body:has(#mini.show) .page{padding-bottom:36px}
 .miniplayer.show{display:grid}
 .miniplayer{position:fixed;z-index:5;inset:auto 0 0;height:var(--player-space);padding:0 clamp(16px,1.3vw,26px) var(--nav-space);align-items:center;gap:18px;
@@ -923,6 +957,12 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <footer><button class="identity" id="account" data-goto="tw" title="Twitch">
     <span class="avatar"><svg class="i" aria-hidden="true"><use href="#i-twitch"/></svg><i></i></span><span class="col"><strong id="user-name">Twitch</strong><small id="dj">Подключение…</small></span></button></footer>
 </aside>
+<button id="import-strip" class="hidden" aria-haspopup="dialog" aria-controls="spotify-login" title="Показать ход импорта">
+  <span id="import-strip-mark" aria-hidden="true"></span>
+  <span class="col"><small id="import-strip-label" class="cut"></small><span class="cut" id="import-strip-song"></span></span>
+  <span id="import-strip-count"></span><svg aria-hidden="true"><use href="#i-right"/></svg>
+  <progress id="import-strip-meter" aria-hidden="true"></progress>
+</button>
 <main id="content">
   <div class="mobileHead"><button class="brand" data-goto="now" aria-label="Luma"><img class="logo" src="icon.png" alt=""><span>Luma</span></button><button class="online" id="mobile-tw" data-goto="tw"><svg class="i" aria-hidden="true"><use href="#i-twitch"/></svg>Twitch<i class="dot"></i></button></div>
   <div class="warnings">
@@ -1070,14 +1110,17 @@ body:has(#mini.show) .page{padding-bottom:36px}
     <div class="src hidden" id="pl-src"><svg class="i"><use href="#i-cloud"/></svg><span></span></div>
 
     <div id="pl-import" class="hidden">
-    <div id="pl-sources" class="search-sources"></div>
     <div class="field">
-      <input class="inp" id="pl-url" placeholder="Название трека или ссылка на трек, альбом, плейлист" autocomplete="off">
+      <label class="pl-entry">
+        <input class="inp" id="pl-url" placeholder="Название трека или ссылка на YouTube, Spotify, Яндекс Музыку или SoundCloud" autocomplete="off">
+        <span aria-hidden="true">Название трека или ссылка на YouTube, Spotify, Яндекс Музыку или SoundCloud</span>
+      </label>
       <button class="pbtn" id="pl-add" aria-label="Найти или добавить по ссылке"><svg class="i"><use href="#i-plus"/></svg></button>
     </div>
+    <button class="tint" id="pl-import-open" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-download"/></svg>Импорт плейлиста</button>
     <div class="spotify-progress hidden" id="pl-progress"></div>
     <ul class="list found hidden" id="pl-found"></ul>
-    <div class="status" id="pl-status" role="status">Вставьте ссылку на плейлист Spotify, Яндекс Музыки, YouTube или SoundCloud. Подборка займёт пустой плейлист или создаст новый. Порядок треков можно менять перетаскиванием.</div>
+    <div class="status" id="pl-status" role="status"></div>
 
     </div>
     <div id="mix-order" class="hidden"></div>
@@ -1525,6 +1568,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <div id="import-account" class="between">
     <span class="bridge-ok hidden" id="import-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span>
     <div id="spotify-status" class="status" role="status"></div>
+    <button id="import-retry" class="gbtn hidden">Повторить</button>
     <button id="spotify-disconnect" class="gbtn hidden">Отключить</button>
   </div>
   <div id="import-library" class="hidden">
@@ -2210,6 +2254,7 @@ function applyState(s) {
   }
   S = s;
   syncLanguage(s);
+  Spotify.restore(s.import_job);
   updateYoutube(s);
   Studio.state(s);
   MixPreview.state(s);
@@ -3180,7 +3225,6 @@ function playlistMotion(list) {
     }
   };
 }
-const importHelp = $("pl-status").textContent?.trim().replace(/\s+/g," ") || "";
 function showPlaylist(pid, refresh = false) {
   if (pid !== viewPl) {
     MixPreview.close();
@@ -3189,7 +3233,7 @@ function showPlaylist(pid, refresh = false) {
     $("pl-import").classList.add("hidden");
     $("pl-found").replaceChildren();
     $("pl-status").className = "status";
-    statusText($("pl-status"),() => tr(importHelp));
+    statusText($("pl-status"),() => "");
     $("pl-url").value = "";
   }
   viewPl = pid;
@@ -3213,6 +3257,7 @@ async function loadLibrary() {
   libraryApplied = request;
   lib = latest;
   libRev = lib.rev;
+  Spotify.libraryChanged();
   if (!lib.lists.some(p => p.id === viewPl)) {
     if (viewPl != null) {
       endRename(false);
@@ -3451,7 +3496,15 @@ async function search(q, queue = false) {  // название — 5 вариа�
   const r = await cmd("pl_search", {q});
   btn.disabled = false; btn.replaceChildren(icon("plus"));
   if (instance !== S?.instance || (!queue && pid !== viewPl)) return;
-  if (!r.results) { ul.classList.add("hidden"); st.className = "status err"; statusText(st,() => r.error || tr("Не получилось")); return; }
+  const alternate = queue ? null : Spotify.searchOption(q);
+  if (!r.results) {
+    ul.replaceChildren();
+    if (alternate) ul.append(h("li",{class:"next"},alternate));
+    ul.classList.toggle("hidden",!alternate);
+    st.className = "status err";
+    statusText(st,() => r.error || tr("Не получилось"));
+    return;
+  }
   st.className = "status"; statusText(st,() => queue ? tr("Выберите трек для очереди") : tr("Выберите трек для плейлиста"));
   ul.classList.remove("hidden");
   ul.replaceChildren(...r.results.map(t => {
@@ -3465,7 +3518,7 @@ async function search(q, queue = false) {  // название — 5 вариа�
       else { add.disabled = false; st.className = "status err"; statusText(st,() => a.error || (a.banned ? tr("Трек в чёрном списке") : tr("Не получилось"))); }
     };
     return resultRow(t, add);
-  }), h("li", {class: "next"}, h("button", {class: "gbtn", onclick: () => ul.classList.add("hidden")}, icon("x"), tr("Скрыть"))));
+  }), h("li", {class: "next"}, alternate, h("button", {class: "gbtn", onclick: () => ul.classList.add("hidden")}, icon("x"), tr("Скрыть"))));
 }
 async function addLink() {
   const input = $("pl-url").value.trim();
@@ -4610,6 +4663,7 @@ function syncLanguage(s) {
   if (s.language && !edits.has("language")) $("s-language").value = s.language;
   if (!PanelI18n.setLanguage(s.lang)) return;
   Downloads.language();
+  Spotify.language();
   queueKey = upcomingKey = twKey = "";
   histRev = -1;
   if (loadingTimer != null) {

@@ -8,11 +8,11 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/H0oxy/Luma/releases/download/v0.9.0/Luma_Setup_0.9.0.exe"><strong>Download for Windows</strong></a>
+  <a href="https://github.com/H0oxy/Luma/releases/download/v0.10.0/Luma_Setup_0.10.0.exe"><strong>Download for Windows</strong></a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/H0oxy/Luma/releases/download/v0.9.0/Luma_Portable_0.9.0.zip">Portable ZIP</a>
+  <a href="https://github.com/H0oxy/Luma/releases/download/v0.10.0/Luma_Portable_0.10.0.zip">Portable ZIP</a>
   &nbsp; · &nbsp;
-  <a href="https://github.com/H0oxy/Luma/releases/tag/v0.9.0">What’s new in 0.9.0</a>
+  <a href="https://github.com/H0oxy/Luma/releases/tag/v0.10.0">What’s new in 0.10.0</a>
 </p>
 
 <p align="center">
@@ -51,7 +51,8 @@ Try **Vinyl**, **Garden**, **Jellyfish** or **Purr** in the widget picker. The s
 3. Add `http://127.0.0.1:8735/widget` as a **500 × 440** browser source. Pick a design from the preview.
 
 - **Requests** — take Twitch Channel Points and [donation requests](docs/donations.md), then return to your playlist.
+- **[Playlist imports](docs/playlist-imports.md)** — choose Spotify or Yandex Music playlists and Liked Songs. Save them separately or together and follow matching in the dock.
 - **Jam** — start from a playlist track and keep the recommendations coming.
 - **Downloads** — save eligible MP3 or MP4 files with the creator’s permission.
 
-[Setup guide (EN / RU)](https://github.com/H0oxy/Luma/releases/download/v0.9.0/Luma_Guide.html) · [OBS Bridge](docs/bugs-bridge.md) · [Build from source](docs/development.md)
+[Setup guide (EN / RU)](https://github.com/H0oxy/Luma/releases/download/v0.10.0/Luma_Guide.html) · [OBS Bridge](docs/bugs-bridge.md) · [Build from source](docs/development.md)

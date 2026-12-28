@@ -20,8 +20,9 @@ link. Connected imports also try this view once if the catalog returns
 IDs and durations. No audio previews, cookies or authenticated sessions
 are used. This is a best-effort public view. Its format can change and
 a long playlist can expose only a subset. The panel flags this case.
-Opening text search in the Spotify website also works without configuring
-an app. Copy the desired link back into Luma.
+Enter a title to start a YouTube search. The results offer **Find on Spotify**
+to search that catalogue as well. Without a grant, open the Spotify web
+search from there and copy the desired link back into Luma.
 
 ## Connected mode
 
@@ -101,8 +102,8 @@ profile with an isolated interface directory.
 1. Open a readable mixed playlist in the desktop app. Its menu can copy
    a Luma Mix or request a JSON download. Some clients disable downloads.
    Copying replaces the clipboard. Neither action modifies the playlist.
-2. Paste the copied JSON into the playlist add field in Luma, or select
-   Spotify and import the file. The panel accepts up to 1 MiB and 2,000
+2. Paste the copied JSON into the playlist add field in Luma, or drag
+   the JSON file onto that field. The panel accepts up to 1 MiB and 2,000
    tracks per Mix. Catalogue imports are paginated separately.
 3. Review the matched pairs in Smart mix. A transition can use a manual
    or automatic cue, or fall back to local measurements.

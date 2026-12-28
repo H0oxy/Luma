@@ -181,9 +181,10 @@ pub(super) async fn lookup(
     if !soundcloud || matches!(primary, Ok(Some(_))) || !current() {
         return primary;
     }
-    let wanted =
-        serde_json::json!({"artist":song.artists[0],"title":song.title,"duration":song.seconds});
-    match music::fallback::lookup(&wanted, route, false).await {
+    let Some(artist) = song.artists.first() else {
+        return Ok(None);
+    };
+    match music::fallback::lookup_catalog(artist, &song.title, song.seconds, route).await {
         Ok(Some(track)) => Ok(Some(track.meta)),
         Ok(None) => Ok(None),
         Err(e) if !youtube => Err(e.to_string()),
@@ -211,4 +212,28 @@ async fn search_youtube(song: &Song, route: &Value) -> Result<Option<Value>, Str
         })?
         .map_err(|err| err.to_string())?;
     Ok(best(song, hits, route))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn unsearchable_catalog_entries_are_skips_in_soundcloud_only_imports() {
+        let route = serde_json::json!({"music_sites":["soundcloud.com"]});
+        for (artists, title) in [
+            (vec!["A".into()], "a".repeat(299)),
+            (vec!["A".into()], "…".into()),
+            (vec!["…".into()], "Radio Edit".into()),
+            (vec![], "Night".into()),
+        ] {
+            let song = Song {
+                id: "1".into(),
+                artists,
+                title,
+                seconds: 180.,
+            };
+            assert!(lookup(song, &route, || true).await.unwrap().is_none());
+        }
+    }
 }

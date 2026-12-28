@@ -167,7 +167,11 @@ impl Api {
             .await?;
         let items = page["items"].as_array().ok_or_else(malformed)?;
         let total = page["total"].as_u64().ok_or_else(malformed)?;
-        if page["offset"].as_u64() != Some(offset) || (items.is_empty() && offset < total) {
+        let next = offset.saturating_add(items.len() as u64);
+        if page["offset"].as_u64() != Some(offset)
+            || next > total
+            || (items.is_empty() && offset < total)
+        {
             return Err(malformed().into());
         }
         let lists: Vec<_> = items.iter().filter_map(|row| {
@@ -175,7 +179,6 @@ impl Api {
             Some(json!({"title":name(row)?, "url":format!("https://open.spotify.com/playlist/{id}"),
                 "count":row["items"]["total"].as_u64().or_else(||row["tracks"]["total"].as_u64())}))
         }).collect();
-        let next = offset.saturating_add(items.len() as u64);
         let mut result =
             json!({"service":"spotify","lists":lists, "next":(next < total).then_some(next)});
         if offset == 0
@@ -184,6 +187,8 @@ impl Api {
         {
             result["liked_count"] = liked["total"].as_u64().into();
         }
+        // Counting likes is optional, but a rejected grant invalidates the whole page.
+        self.check_session(generation)?;
         Ok(result)
     }
     pub(in crate::server::spotify) async fn liked(&self) -> Result<Playlist, String> {

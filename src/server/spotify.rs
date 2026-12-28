@@ -136,6 +136,9 @@ async fn yandex_command(server: &Server, d: &Value, cmd: &str) -> Json<Value> {
     }
     let api = match yandex::Api::load(&dir) {
         Ok(api) => api,
+        Err(reason) if cmd == "yandex_status" => {
+            return state.status(json!({"connected":false,"error":reason}));
+        }
         Err(reason) => return error(reason),
     };
     match cmd {
@@ -234,6 +237,10 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
             }
             Err(reason) => error(reason),
         },
+        "spotify_cancel_login" => {
+            api.cancel_login();
+            response(json!({}))
+        }
         "spotify_logout" => {
             state.cancel_active(false);
             match api.logout() {
@@ -243,7 +250,9 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
         }
         "spotify_library" => match api.library(d["offset"].as_u64().unwrap_or_default()).await {
             Ok(data) => response(data),
-            Err(failure) => error(failure.reason),
+            Err(failure) => response(json!({
+                "error": failure.reason, "login_required":api.status()["connected"] != true
+            })),
         },
         "spotify_batch" => {
             let status = api.status();
@@ -383,6 +392,9 @@ struct Job {
     collections: usize,
     completed: Vec<Value>,
     title: String,
+    // At most BACKGROUND_LIMIT lookups are buffered. Show the first one
+    // still waiting to be counted, in the same order as the playlist.
+    pending: VecDeque<String>,
     destination: Destination,
     total: usize,
     processed: usize,
@@ -398,6 +410,7 @@ impl Job {
     }
 
     fn record(&mut self, mut result: Value) {
+        self.pending.clear();
         if self.collections == 1 {
             self.result = Some(result);
             return;
@@ -419,6 +432,7 @@ impl Job {
             "queue":self.destination == Destination::Queue, "dialog":self.destination.dialog(),
             "service":if self.yandex {"yandex"} else {"spotify"},
             "collections":self.collections, "finished":self.completed.len(), "title":self.title,
+            "current":self.pending.front().filter(|_| self.result.is_none()),
             "reports": (self.result.is_some() && self.collections>1).then_some(&self.completed),
             "total":self.total, "processed":self.processed, "matched":self.matched,
             "skipped":self.processed - self.matched, "done":self.result.is_some(), "result":self.result
@@ -441,6 +455,14 @@ impl State {
     }
 
     fn status(&self, mut status: Value) -> Json<Value> {
+        self.attach_job(&mut status);
+        status["ok"] = true.into();
+        Json(status)
+    }
+
+    // Only the dock needs the job identity to reattach after a reload.
+    // Titles and counters stay in the dedicated progress response.
+    pub(super) fn attach_job(&self, status: &mut Value) {
         if let Some(job) = self.jobs.lock().front()
             && job.destination.dialog()
             && job.result.is_none()
@@ -448,8 +470,6 @@ impl State {
             status["import_job"] =
                 json!({"job":job.key, "service":if job.yandex {"yandex"} else {"spotify"}});
         }
-        status["ok"] = true.into();
-        Json(status)
     }
 
     fn cancel_active(&self, yandex: bool) {
@@ -609,6 +629,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
         collections,
         completed: Vec::new(),
         title: String::new(),
+        pending: VecDeque::new(),
         destination,
         total: 0,
         processed: 0,
@@ -781,6 +802,8 @@ async fn run<F>(
     let items = stream::iter(list.songs)
         .map(|song| {
             let attrs = rows.remove(&song.id);
+            let name = format!("{} — {}", song.artists.join(", "), song.title);
+            state.update(key, |job| job.pending.push_back(name));
             let lookup = lookup(song);
             async move {
                 let mut hit = lookup.await?;
@@ -814,6 +837,7 @@ async fn run<F>(
             }
         }
         state.update(key, |job| {
+            job.pending.pop_front();
             job.processed += 1;
             job.matched = hits.len();
         });

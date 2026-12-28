@@ -153,6 +153,9 @@ async fn pkce_nonce_challenge_consent_restart_and_logout() {
     let result = callback(&fields["state"]).send().await.unwrap();
     assert_eq!(result.status(), StatusCode::OK);
     assert_eq!(result.headers()["cache-control"], "no-store");
+    // The panel may still show "Cancel" after the browser confirms sign-in.
+    api.cancel_login();
+    assert_eq!(api.status()["connected"], true);
     assert_eq!(
         saved(&dir),
         json!({"client_id":ID,"refresh_token":"replacement","library_access":true})
@@ -248,6 +251,33 @@ async fn library_and_saved_tracks_keep_offsets_and_ignore_foreign_urls() {
 }
 
 #[tokio::test]
+async fn library_rejects_an_inconsistent_page_or_an_expired_session() {
+    let (dir, root) = fixture(
+        Router::new()
+            .route("/api/token", post(|| async { tokens(Value::Null) }))
+            .route(
+                "/v1/me/playlists",
+                get(|Query(fields): Query<Fields>| async move {
+                    let offset = fields["offset"].parse::<u64>().unwrap();
+                    Json(json!({"offset":offset,"total":1,"items":[{"id":SONG,"name":"Night"}]}))
+                }),
+            )
+            .route("/v1/me/tracks", get(|| async { StatusCode::UNAUTHORIZED })),
+    )
+    .await;
+    vault::write(
+        &dir.path().join("spotify-account"),
+        &json!({"client_id":ID,"refresh_token":"fake-refresh","library_access":true}),
+    )
+    .unwrap();
+    let api = Api::for_test(dir.path(), &root);
+    assert_eq!(api.library(1).await.unwrap_err().reason, malformed());
+    assert_eq!(api.status()["connected"], true);
+    assert!(api.library(0).await.is_err());
+    assert_eq!(api.status()["connected"], false);
+}
+
+#[tokio::test]
 async fn saved_tracks_and_playlists_continue_after_five_hundred_items() {
     async fn page(Query(fields): Query<Fields>) -> Json<Value> {
         let start = fields["offset"].parse::<usize>().unwrap();
@@ -293,10 +323,15 @@ async fn cancelling_scope_upgrade_keeps_the_old_grant() {
     let fields = url.query_pairs().into_owned().collect::<Fields>();
     assert!(fields["scope"].contains("user-library-read"));
     assert_eq!(api.status()["pending"], true);
-    api.logout().unwrap();
+    api.cancel_login();
     assert_eq!(api.status()["pending"], false);
     assert_eq!(api.status()["connected"], true);
     assert_eq!(saved(&dir)["refresh_token"], "fake-refresh");
+    api.login(ID).await.unwrap();
+    api.logout().unwrap();
+    assert_eq!(api.status()["pending"], false);
+    assert_eq!(api.status()["connected"], false);
+    assert!(saved(&dir).is_null());
 }
 
 #[tokio::test]

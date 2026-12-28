@@ -81,3 +81,24 @@ name and source. The dialog now owns progress and passes an explicit
 destination. Creating a collection and adding its first tracks share one
 save. Tests cover a previously empty library, separate and merged selections,
 appending without renaming, cancellation and opening a result by choice.
+
+## The import picker overflowed the dock or lost its progress
+
+The widest option in the destination menu set the minimum width of the
+footer. Constrain the grid column and select, and wrap the option labels
+in browsers that support customizable selects. Test long names at 320,
+420 and 530 px and check that the dialog has no horizontal scroll range.
+
+Closing the dialog hid the only progress view. The dock now keeps one
+polling loop and shows the current lookup in a compact bar. Tests minimize,
+reopen and reload the dock, then check completion and cancellation. The OBS
+widget receives no job reference.
+
+## A changed account or destination could invalidate the picker
+
+A Spotify permission upgrade could finish before the user cancelled the
+pending login. A late logout then erased the new grant. Cancel only the
+pending attempt and recheck the session after reading the liked count.
+Reject malformed Yandex Music likes without panicking. Refresh destinations
+when the local library changes and require a new choice after deletion.
+Local API fixtures and panel tests cover these races and damaged credentials.

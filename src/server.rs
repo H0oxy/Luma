@@ -471,6 +471,7 @@ fn snapshot(server: &Server, widget: bool) -> Value {
         state
     };
     state["twitch"] = server.app.twitch.presence();
+    server.spotify.attach_job(&mut state);
     state
 }
 

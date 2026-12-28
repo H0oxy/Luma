@@ -155,13 +155,13 @@ impl Api {
         })
     }
 
+    pub fn cancel_login(&self) {
+        // The browser may have finished the sign-in since the panel's last poll.
+        self.0.state.lock().pending = None;
+    }
+
     pub fn logout(&self) -> Result<(), String> {
         let mut state = self.0.state.lock();
-        if state.pending.is_some() && !state.refresh.is_empty() {
-            // Cancelling a permission upgrade keeps the previously granted session.
-            state.pending = None;
-            return Ok(());
-        }
         vault::delete(&self.0.path).map_err(|_| storage_error())?;
         *state = State {
             generation: state.generation + 1,
@@ -172,6 +172,13 @@ impl Api {
 
     pub(super) fn session(&self) -> u64 {
         self.0.state.lock().generation
+    }
+
+    pub(super) fn check_session(&self, generation: u64) -> Result<(), CatalogError> {
+        if self.session() != generation {
+            return Err(sign_in().into());
+        }
+        Ok(())
     }
 
     fn client(&self) -> Result<&Client, String> {
@@ -315,11 +322,8 @@ impl Api {
                 return Err(CatalogError::from_response(response).await);
             }
             let data = response.json::<Value>().await.map_err(|_| malformed())?;
-            return if self.session() == generation {
-                Ok(data)
-            } else {
-                Err(sign_in().into())
-            };
+            self.check_session(generation)?;
+            return Ok(data);
         }
         Err(sign_in().into())
     }

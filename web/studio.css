@@ -123,8 +123,8 @@
    of the sortable list, even when a transition is available. */
 #t-lists.with-pair{max-width:1850px}
 #t-lists.with-pair #detail{min-width:0}
-#pair-rail{--rail-h:calc(100dvh - 42px);position:sticky;top:20px;align-self:start;min-width:0;max-height:var(--rail-h);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#ffffff21 transparent;background:var(--side);border-radius:18px;padding:18px 20px 20px;font-variant-numeric:tabular-nums}
-body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42px)}
+#pair-rail{--rail-h:calc(100dvh - var(--import-space,0px) - 42px);position:sticky;top:20px;align-self:start;min-width:0;max-height:var(--rail-h);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#ffffff21 transparent;background:var(--side);border-radius:18px;padding:18px 20px 20px;font-variant-numeric:tabular-nums}
+body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - var(--import-space,0px) - 42px)}
 @media(min-width:1051px){
   #t-lists.with-pair{display:grid;grid-template-columns:minmax(0,1fr) clamp(336px,26vw,450px);gap:clamp(22px,2.4vw,48px)}
 }
@@ -171,7 +171,7 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 }
 #pair-rail .pair-hide,#pair-rail .pair-expand{display:none}
 @media(max-width:1050px){
-  #pair-rail{position:fixed;top:auto;bottom:calc(12px + var(--player-space));left:calc(var(--left) + 10px);right:10px;max-width:500px;margin-left:auto;max-height:calc(100dvh - var(--player-space) - 32px);padding:12px 16px;box-shadow:0 4px 28px #000a,0 0 0 1px var(--line);z-index:12}
+  #pair-rail{position:fixed;top:auto;bottom:calc(12px + var(--player-space));left:calc(var(--left) + 10px);right:10px;max-width:500px;margin-left:auto;max-height:calc(100dvh - var(--player-space) - var(--import-space,0px) - 32px);padding:12px 16px;box-shadow:0 4px 28px #000a,0 0 0 1px var(--line);z-index:12}
   #pair-rail:not(.expanded){padding:0 14px}
   #pair-rail:not(.expanded)>:not(.pair-expand){display:none}
   #pair-rail:not(.expanded) .pair-expand{display:flex;align-items:center;gap:10px;min-height:46px;color:var(--lilac);width:100%;text-align:left}
