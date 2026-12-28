@@ -221,6 +221,19 @@ fn a_missed_local_pickup_cannot_spend_its_cut_on_a_shorter_mix() {
             assert_eq!(p.info, plan.info);
         }
     }
+
+    // The local pickup also needs the ordinary EOF check if A ends in
+    // silence. Keep the release reserve when restoring the uncut B head.
+    let mut padded = tail;
+    padded.resize(17 * RATE * FRAME, 0);
+    let deep = CueHints {
+        deep_entry: true,
+        ..hints
+    };
+    let p = render_cached_pair(&padded, &head, 17., deep, None, || true).unwrap();
+    assert_eq!(p.info["musical_entry"], true);
+    assert_eq!(p.leading, plan.leading);
+    assert_eq!(p.missed_padding, Some(2 * RATE - 4 * HOP));
 }
 
 #[test]

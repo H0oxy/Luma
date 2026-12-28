@@ -97,3 +97,56 @@ It does not establish listener preference or the real frequency of
 missed handoffs. The private rule and receipt hashes start with
 `b2d1f605cac0d4b3` and `91fc5fdc30c19b46` in `target/lab/entry/`.
 No listener vote or earlier decision has been changed.
+
+Two additional q03 runs recorded the relay field through the same
+router before and after the fix. At 1,765 frames the three stale
+values were the only differences in the drain record. The original
+preview was identical. Both unexpired handoffs retained the relay,
+and both late transfers discarded it. The extended receipt begins
+`2982469c395e96f7`.
+
+## Padding after a missed local pickup
+
+An additional check on [t08](crossfade-placement-transfer.md#a-different-finding-on-t08)
+found a second consequence of that missed pickup. At `8573f6b`, B
+was intact but the natural ending still played all the padding on A.
+The check used for relative fade cuts specifically excluded local
+musical pickups. Remove that exclusion for the same eligible personal
+plans. The check runs once during preparation, before a device handoff.
+It confers no permission to trim an inexact retained tail.
+
+The original plan would have skipped 437,913 frames at the end of A.
+The last 132 consecutive 10 ms cells were below the existing silence
+gate independently in each channel. Keep the 40 ms release reserve.
+Of the resulting 56,448 removable frames, only the last 24,308 were
+exact digital zeros. The maximum absolute sample in the permitted
+interval was 19 in signed 16-bit PCM. The same 381,465 frames of
+earlier material that would have been skipped in the planned overlap
+were kept on the natural route.
+
+At 1,765 and 88,200 frames of delay the ending shortened by exactly
+1.28 s. The decoded ending used in the test contained 860,310 frames.
+Each software output delivered 803,862 of them in each late replay.
+They matched the source after accounting for the 50 ms startup ramp.
+The playing cursor excluded all removed samples. The incoming buffer
+kept all 1,808,100 frames, the graph went back to pending and the
+playlist advanced once. The only changes in the two drain records
+were the amount of padding removed and the resulting played time.
+
+At zero and exactly 40 ms of delay both original mixes, preview
+clocks and incoming positions survived unchanged. The four isolated
+API calls used the same three-frame decoder correction described in
+the original report. The synthetic timing test failed before the
+fix on two seconds of padding and passed after it, retaining the
+usual last 40 ms. Private rule and replay hashes start with
+`143b08775ca5abd6` and `9b3d9f7bd56366f0`.
+
+Four separate [Windows switching tests](../src/engine/switching.rs)
+used temporary player profiles, zero output volume and synthetic WAV
+streams on loopback. A manual restart kept the exact beginning.
+Both directions between a personal track and a viewer request kept
+the expected overlap and live graph. A short paid fixture played its
+full three seconds, produced one completion and no refund. These
+controls exercised the real output path without any payment, broadcast
+or listening evaluation. The musical recordings stayed on the
+software outputs described above.

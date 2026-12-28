@@ -454,12 +454,11 @@ impl Plan {
         strategy::focus_bass(&mut plan, tail, head, &levels);
         strategy::spectral_mix(&mut plan, tail, head, &levels);
         plan.record_envelope();
-        // A relative fade detector can skip a quiet phrase without setting
-        // a musical cue. Check the ordinary EOF permission off the device
-        // thread. Retain the full ending unless both channels confirm it.
+        // A local pickup and a relative fade cut both need the natural
+        // ending if the mix expires. Verify both channels off the device
+        // thread before authorizing any removal from A.
         if hints.deep_entry
             && hints.reference.is_none()
-            && plan.info.get("musical_entry").is_none()
             && plan.leading > 0
             && plan.leading * FRAME > hints.fallback_bytes(head, true)
         {

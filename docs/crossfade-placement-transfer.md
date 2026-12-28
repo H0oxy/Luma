@@ -168,7 +168,10 @@ and rechecks B's ordinary intro. All 1,808,100 buffered frames of B
 survived byte for byte. This B has no removable padding. In each route
 the track epoch and playlist cursor advanced once. Both software outputs
 received the same samples in blocks of up to 480 frames. There was no
-physical device or streaming service in the test.
+physical device or streaming service in the test. A subsequent
+[gapless replay](crossfade-late-entrances.md#padding-after-a-missed-local-pickup)
+also omitted 1.28 s of verified padding in A without changing any
+of these four incoming starts.
 
 The test posts both commands to the real router and uses local PCM in
 an isolated cache. Seeking A in the decoder returned three fewer frames

@@ -225,6 +225,13 @@ A [second regression](../src/audio/crossfade/render_pair/transfer_tests.rs)
 covers a timed sweep and stretched tail with and without a cue. See the
 [panel and playback measurements](crossfade-placement-transfer.md).
 
+The same missed pickup could leave 1.28 s of verified padding playing
+after the music ended in A. The check for a natural ending excluded
+plans tagged `musical_entry`. Apply the ordinary stereo check to these
+local cuts too. Keep 40 ms of release. The [gapless replay](crossfade-late-entrances.md#padding-after-a-missed-local-pickup)
+preserved 381,465 frames that the original plan would have skipped
+at the end of A. Both late replays kept B intact.
+
 ## A late plain fade could discard a quiet phrase
 
 Even without a musical cue, the relative fade detector could choose
