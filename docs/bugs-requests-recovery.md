@@ -34,3 +34,16 @@
 - **Cause** The creation form bypassed edit validation and the server silently defaulted malformed numbers. EventSub could report a new reward before the player knew its ID.
 - **Fix** Validate creation and edits in the panel and backend. Prices must be positive integers and cooldowns must be integers from 0 to 604800 seconds. Request a Helix reconciliation immediately after installing a new reward ID, including when its local save fails.
 - **Verification** Rust and dock fixtures check invalid fields and the valid upper cooldown boundary. A delayed creation response lets the first purchase arrive early. The signaled scan recovers it once and a later redelivery is ignored.
+
+## Twitch cancellation after acceptance
+
+A cancellation from Twitch used to leave the last accepted song in the
+panel state and both an acceptance and a rejection in widget replay.
+An already accepted request now uses the same removal event as a direct
+queue edit. Only a query still under review gets the decline card.
+Twitch's confirmation still settles the local history entry.
+
+The server test covers a playing song, a queued song, a pending check and
+a repeated cancellation. A [browser check](audit-playback-and-widget.md)
+verified that the newer card survives, replay contains only the removals,
+and playback continues without a second decision.

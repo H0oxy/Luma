@@ -75,9 +75,9 @@
 #mix-order .tool-hint button{font-size:inherit;font-weight:550}
 #mix-order .field{align-items:center;gap:12px;flex-wrap:wrap}
 #mix-order .mix-scope{flex:1 1 100%;min-width:0;margin:0}
-.mix-scope-inputs{display:flex;align-items:center;gap:8px;max-width:65%;min-width:0}
-.mix-scope-inputs select{min-width:0;flex:1}
-.mix-scope-inputs .mix-number{width:7ch;min-width:0;text-align:center;font-variant-numeric:tabular-nums}
+.mix-scope-inputs{display:flex;align-items:center;flex-wrap:wrap;gap:8px;max-width:65%;min-width:0}
+.mix-scope-inputs .inp{min-width:0;flex:1 1 max-content}
+.mix-scope-inputs .mix-number{min-width:9ch;field-sizing:content;text-align:center;font-variant-numeric:tabular-nums}
 .mix-scope-inputs .mix-number[aria-invalid=true]{border-color:#ff959c}
 @media(max-width:440px){.mix-scope .tool-field{align-items:stretch;flex-direction:column;gap:6px}.mix-scope-inputs{max-width:none;width:100%}}
 #np-bar{position:relative}

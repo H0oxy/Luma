@@ -138,17 +138,19 @@ impl Engine {
             }
         } else {
             let removed = if let Some(item) = self.checking.remove(oid) {
+                self.event(&item, "rejected");
                 Some(item)
             } else if let Some(i) = self.orders.iter().position(|e| e.matches_order(oid)) {
+                self.retract_requests(&[self.orders[i].id]);
                 self.orders.remove(i)
-            } else if self.current.as_ref().is_some_and(|e| e.matches_order(oid)) {
+            } else if let Some(item) = self.current.as_ref().filter(|e| e.matches_order(oid)) {
+                self.retract_requests(&[item.id]);
                 self.interrupt(0.);
                 self.current.take()
             } else {
                 None
             };
             if let Some(item) = removed {
-                self.event(&item, "rejected");
                 self.record(
                     "refund",
                     &item,

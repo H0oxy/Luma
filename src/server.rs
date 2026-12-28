@@ -379,6 +379,10 @@ pub fn router(app: App) -> Router {
         )
         .route("/api/identity", get(async || "Luma"))
         .route("/api/state", get(state))
+        .route(
+            "/api/widget-state",
+            get(async |State(server): State<Server>| Json(snapshot(&server, true))),
+        )
         .route("/api/updates", get(updates))
         .route("/api/orders", get(orders))
         .route("/api/widget-shown", post(widget_shown))
@@ -1514,12 +1518,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         let mut e = app.inner.lock();
         let Some(meta) = e
             .lib
-            .get(text(id))
-            .and_then(|p| {
-                p.tracks.iter().find(|t| {
-                    t["url"] == source && (d["row_id"].is_null() || d["row_id"] == t["row_id"])
-                })
-            })
+            .requested_row(text(id), source, &d["row_id"])
+            .and_then(|index| e.lib.get(text(id))?.tracks.get(index))
+            .filter(|t| t["url"] == source)
             .cloned()
         else {
             return error(crate::i18n::text(
@@ -2077,9 +2078,18 @@ mod tests {
         assert_eq!(full["now"]["title"], "second");
         assert_eq!(lean["now"]["title"], "second");
         assert_eq!(lean["now"]["eid"], full["now"]["eid"]);
+        let initial = json_response(&router, get_request("/api/widget-state")).await;
+        assert_eq!(initial, lean);
         assert!(full["queue"].is_array());
         assert!(full["now"]["liked"].is_boolean());
-        for key in ["queue", "notices", "twitch", "added"] {
+        for key in [
+            "queue",
+            "personal_queue",
+            "notices",
+            "twitch",
+            "added",
+            "import_job",
+        ] {
             assert!(lean.get(key).is_none());
         }
         assert!(lean["now"].get("liked").is_none());
@@ -2087,6 +2097,9 @@ mod tests {
             .lock()
             .events
             .send(json!({"id":4,"status":"received","title":"private"}));
+        let polled = json_response(&router, get_request("/api/widget-state")).await;
+        assert_eq!(polled["orders_seq"], 1);
+        assert_eq!(polled["instance"], full["instance"]);
         let chunk = tokio::time::timeout(Duration::from_millis(350), widget.next())
             .await
             .unwrap()
@@ -2143,6 +2156,46 @@ mod tests {
             json!([{"seq":3,"status":"removed","ids":[removed]}])
         );
         assert!(app.inner.lock().snapshot()["added"].is_null());
+    }
+
+    #[tokio::test]
+    async fn twitch_cancellation_retracts_live_and_replayed_acceptances_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let router = router(app.clone());
+        let (first, last) = {
+            let mut e = app.inner.lock();
+            for oid in ["a", "b", "c"] {
+                e.received(oid, "Listener", "private query");
+                if oid != "c" {
+                    let track = json!({"title":oid,"url":format!("https://www.youtube.com/watch?v={oid}bcdef12345"),"duration":120});
+                    e.commit_order(oid.into(), "private query".into(), Ok((track, None)));
+                }
+            }
+            let s = e.snapshot();
+            let first = s["queue"][0]["eid"].clone();
+            let last = s["queue"][1]["eid"].clone();
+            e.command(&json!({"cmd":"play_now","eid":first})).unwrap();
+            assert_eq!(e.snapshot()["now"]["eid"], first);
+            e.external_status("a", false);
+            assert_eq!(e.snapshot()["added"]["id"], last);
+            e.external_status("b", false);
+            e.external_status("b", false);
+            e.external_status("c", false);
+            assert!(e.snapshot()["added"].is_null());
+            assert_eq!(e.order_count(), 0);
+            assert_eq!(e.history()["items"].as_array().unwrap().len(), 3);
+            assert!(e.pending_answers().is_empty());
+            (first, last)
+        };
+        assert!(replies.try_recv().is_err());
+        let replay = json_response(&router, get_request("/api/orders?after=0&poll=true")).await;
+        let events = replay["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], json!({"seq":3,"status":"removed","ids":[first]}));
+        assert_eq!(events[1], json!({"seq":4,"status":"removed","ids":[last]}));
+        assert_eq!(events[2]["status"], "rejected");
+        assert!(events[2].get("title").is_none());
     }
 
     #[tokio::test]

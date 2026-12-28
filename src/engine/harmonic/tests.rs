@@ -314,6 +314,27 @@ async fn saved_mix_can_toggle_while_another_playlist_owns_the_scanner() {
 }
 
 #[tokio::test]
+async fn swapping_two_occurrences_of_one_recording_cancels_the_old_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let pid = "copies";
+    {
+        let mut e = app.inner.lock();
+        let rows = ["a", "b"].map(
+            |id| json!({"url":"https://example.test/a","row_id":id,"mix_bpm":120,"mix_intro":0.2}),
+        );
+        e.lib.save_broadcast(pid, "Copies", rows.to_vec());
+        assert_eq!(e.harmonic_start(app.inner.clone(), pid)["state"], "running");
+        e.lib.move_track(pid, 0, 1, "");
+    }
+    assert_eq!(finished(&app.inner).await["state"], "error");
+    let e = app.inner.lock();
+    let list = e.lib.get(pid).unwrap();
+    assert!(!list.smart_mix());
+    assert_eq!(list.tracks[0]["row_id"], "b");
+}
+
+#[tokio::test]
 async fn metadata_during_analysis_follows_reordered_songs_but_edits_cancel() {
     for edit in ["metadata", "move", "remove"] {
         let dir = tempfile::tempdir().unwrap();

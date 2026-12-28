@@ -937,7 +937,7 @@ async function tick() {
   const timer = setTimeout(() => controller.abort(), 1800);
   let s;
   try {
-    const response = await fetch("/api/state", {cache: "no-store", signal: controller.signal});
+    const response = await fetch("/api/widget-state", {cache: "no-store", signal: controller.signal});
     if (!response.ok) throw new Error();
     s = await response.json();
   } catch {

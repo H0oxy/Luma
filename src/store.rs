@@ -652,14 +652,14 @@ impl Playlist {
         self.original_order.is_some()
     }
 
-    fn playing_slot(&self, url: &str) -> Option<usize> {
-        if url.is_empty() {
+    fn playing_slot(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
             return None;
         }
         self.pos
             .checked_sub(1)
-            .filter(|&i| self.tracks.get(i).is_some_and(|t| t["url"] == url))
-            .or_else(|| self.tracks.iter().position(|t| t["url"] == url))
+            .filter(|&i| self.tracks.get(i).is_some_and(|t| row_key(t) == key))
+            .or_else(|| self.tracks.iter().position(|t| row_key(t) == key))
     }
 
     pub(crate) fn preserve_mix_order(&mut self) {
@@ -1046,14 +1046,20 @@ impl Library {
     }
 
     pub(crate) fn find_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
-        if row.is_null() {
-            return self.find(pid, url);
-        }
-        let id = row.as_str()?;
         self.get(pid)?
             .tracks
             .iter()
-            .position(|t| t["row_id"] == id && t["url"] == url)
+            .position(|t| t["url"] == url && &t["row_id"] == row)
+    }
+
+    pub(crate) fn requested_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
+        // A pre-existing untagged row wins over imported copies of the same URL.
+        // Older players can still start a track by URL alone.
+        let exact = self.find_row(pid, url, row);
+        if exact.is_none() && row.is_null() {
+            return self.find(pid, url);
+        }
+        exact
     }
 
     pub fn find(&self, pid: &str, url: &str) -> Option<usize> {
@@ -1122,50 +1128,55 @@ impl Library {
         }
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, pid: &str, url: &str) {
-        self.remove_row(pid, url, &Value::Null);
-    }
-
-    pub(crate) fn remove_row(&mut self, pid: &str, url: &str, row: &Value) {
-        if let Some(i) = self.find_row(pid, url, row) {
-            let p = self.get_mut(pid).unwrap();
-            Arc::make_mut(&mut p.tracks).remove(i);
-            if p.tracks.len() < 2 {
-                p.original_order = None;
-            } else if let Some(order) = &mut p.original_order {
-                p.mix_pending = true;
-                let order = Arc::make_mut(order);
-                let removed = order.remove(i);
-                for index in order {
-                    if *index > removed {
-                        *index -= 1;
-                    }
-                }
-            }
-            if i < p.pos {
-                p.pos -= 1;
-            }
-            self.changed.insert(pid.to_owned());
-            self.save();
+        if let Some(i) = self.find(pid, url) {
+            self.remove_slot(pid, i);
         }
     }
 
-    pub fn move_track(&mut self, pid: &str, from: usize, to: usize, playing_url: &str) {
+    pub(crate) fn remove_row(&mut self, pid: &str, url: &str, row: &Value) {
+        // Repeating a removal must never fall back to another occurrence.
+        if let Some(i) = self.find_row(pid, url, row) {
+            self.remove_slot(pid, i);
+        }
+    }
+
+    fn remove_slot(&mut self, pid: &str, i: usize) {
+        let p = self.get_mut(pid).unwrap();
+        Arc::make_mut(&mut p.tracks).remove(i);
+        if p.tracks.len() < 2 {
+            p.original_order = None;
+        } else if let Some(order) = &mut p.original_order {
+            p.mix_pending = true;
+            let order = Arc::make_mut(order);
+            let removed = order.remove(i);
+            for index in order {
+                if *index > removed {
+                    *index -= 1;
+                }
+            }
+        }
+        if i < p.pos {
+            p.pos -= 1;
+        }
+        self.changed.insert(pid.to_owned());
+        self.save();
+    }
+
+    pub fn move_track(&mut self, pid: &str, from: usize, to: usize, playing_key: &str) {
         let Some(p) = self.get_mut(pid) else { return };
         let n = p.tracks.len();
         if from == to || from >= n || to >= n {
             return;
         }
         let next = row_key(&p.tracks[p.pos % n]).to_owned();
-        let playing = p
-            .playing_slot(playing_url)
-            .map(|i| row_key(&p.tracks[i]).to_owned());
         let tracks = Arc::make_mut(&mut p.tracks);
         let item = tracks.remove(from);
         tracks.insert(to, item);
         // Follow the playing track in the new order, otherwise preserve the previous next item.
-        p.pos = playing
-            .and_then(|key| p.tracks.iter().position(|t| row_key(t) == key))
+        p.pos = p
+            .playing_slot(playing_key)
             .map(|i| i + 1)
             .or_else(|| p.tracks.iter().position(|t| row_key(t) == next))
             .unwrap_or(0);
@@ -1227,21 +1238,40 @@ impl Library {
             .min_by_key(|p| (p.id != self.active, p.id != self.liked))
     }
 
-    pub fn liked(&self, url: &str) -> bool {
+    fn like_slot(&self, p: &Playlist, track: &Value, origin: Option<&str>) -> Option<usize> {
+        if origin == Some(&p.id) {
+            p.playing_slot(row_key(track))
+        } else {
+            self.find(&p.id, track["url"].as_str()?)
+        }
+    }
+
+    pub fn liked(&self, track: &Value, origin: Option<&str>) -> bool {
         self.like_target()
-            .and_then(|p| self.find(&p.id, url))
+            .and_then(|p| self.like_slot(p, track, origin))
             .is_some()
     }
 
-    pub fn keep(&mut self, track: &Value, name: &str) -> Value {
+    pub fn keep(&mut self, track: &Value, name: &str, origin: Option<&str>) -> Value {
         let Some(url) = track["url"].as_str().filter(|u| !u.is_empty()) else {
             return json!({});
         };
         let pid = if let Some(p) = self.like_target() {
             let pid = p.id.clone();
-            if self.find(&pid, url).is_some() {
+            if let Some(i) = self.like_slot(p, track, origin) {
                 let result = json!({"removed": p.name});
-                self.remove(&pid, url);
+                self.remove_slot(&pid, i);
+                return result;
+            }
+            if origin == Some(&pid) {
+                // Toggle this occurrence even when the playlist still contains
+                // the same recording. Restoring it keeps its own ID and cues.
+                let result = json!({"added": p.name});
+                let p = self.get_mut(&pid).unwrap();
+                p.insert_import(p.tracks.len(), track.clone());
+                self.liked.clone_from(&pid);
+                self.changed.insert(pid);
+                self.save();
                 return result;
             }
             pid
@@ -1817,11 +1847,11 @@ mod tests {
         let (p, i) = lib.peek().unwrap();
         assert_eq!(p.tracks[i]["title"], "Песня");
         assert_eq!(p.tracks[i]["artist"], "A");
-        assert!(lib.liked("https://x/song"));
+        assert!(lib.liked(&t, Some(&mix)));
         lib.delete(&own);
-        assert_eq!(lib.keep(&t, "")["need_playlist"], true);
-        assert_eq!(lib.keep(&t, "Мой")["added"], "Мой");
+        assert_eq!(lib.keep(&t, "", None)["need_playlist"], true);
+        assert_eq!(lib.keep(&t, "Мой", None)["added"], "Мой");
         assert_eq!(lib.active, mix);
-        assert_eq!(lib.keep(&t, "")["removed"], "Мой");
+        assert_eq!(lib.keep(&t, "", None)["removed"], "Мой");
     }
 }

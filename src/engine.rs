@@ -110,6 +110,13 @@ struct Entry {
 }
 
 impl Entry {
+    fn playlist_id(&self) -> Option<&str> {
+        match &self.origin {
+            Origin::Playlist(pid) => Some(pid),
+            _ => None,
+        }
+    }
+
     fn url(&self) -> &str {
         string(&self.meta, "url")
     }
@@ -707,6 +714,16 @@ impl Engine {
         self.wake();
     }
 
+    fn retract_requests(&mut self, ids: &[u64]) {
+        if self.added["id"]
+            .as_u64()
+            .is_some_and(|id| ids.contains(&id))
+        {
+            self.added = Value::Null;
+        }
+        self.events.removed(ids);
+    }
+
     fn answer(&mut self, e: &Entry, accepted: bool, reason: &str) {
         self.answer_batch(std::slice::from_ref(e), accepted, reason);
     }
@@ -718,13 +735,7 @@ impl Engine {
                 .filter(|e| e.is_request())
                 .map(|e| e.id)
                 .collect();
-            if self.added["id"]
-                .as_u64()
-                .is_some_and(|id| ids.contains(&id))
-            {
-                self.added = Value::Null;
-            }
-            self.events.removed(&ids);
+            self.retract_requests(&ids);
         }
         // Persist the entire batch before sending the first Twitch decision.
         let before = self.log.len();
@@ -1524,6 +1535,15 @@ impl Engine {
             self.select_previous(1);
         }
     }
+
+    fn playing_in(&self, pid: &str) -> &str {
+        self.current
+            .as_ref()
+            .filter(|item| item.playlist_id() == Some(pid))
+            .map(|item| store::row_key(&item.meta))
+            .unwrap_or_default()
+    }
+
     fn play_at(&mut self, pid: &str, index: usize) {
         let Some(next) = self.playlist_entry(pid, index) else {
             return;
@@ -1603,6 +1623,7 @@ impl Engine {
         let mut result = json!({});
         // Keep old clients working, but never play a stale row index if a URL was supplied.
         let track_index = |field: &str| match d["url"].as_str() {
+            Some(url) if cmd == "pl_play" => self.lib.requested_row(&pid, url, &d["row_id"]),
             Some(url) => self.lib.find_row(&pid, url, &d["row_id"]),
             None => d[field].as_u64().map(|n| n as usize),
         };
@@ -1670,7 +1691,7 @@ impl Engine {
             }
             "like" => {
                 if let Some(e) = &self.current {
-                    result = self.lib.keep(&e.meta, name);
+                    result = self.lib.keep(&e.meta, name, e.playlist_id());
                 }
             }
             "hist_like" => {
@@ -1682,6 +1703,7 @@ impl Engine {
                         } else {
                             name
                         },
+                        None,
                     )
                 } else {
                     error("Нет в истории", "Not in history")
@@ -1759,9 +1781,10 @@ impl Engine {
                     ));
                 };
                 let index = |field: &str, id: &str| {
-                    self.lib.upcoming().zip(urls).position(|(t, u)| {
-                        *u == d[field] && (d[id].is_null() || d[id] == t["row_id"])
-                    })
+                    self.lib
+                        .upcoming()
+                        .zip(urls)
+                        .position(|(t, u)| *u == d[field] && d[id] == t["row_id"])
                 };
                 let (Some(from), Some(target)) =
                     (index("url", "row_id"), index("target", "target_row"))
@@ -1781,12 +1804,7 @@ impl Engine {
                         "The track has already been removed from the playlist",
                     ));
                 };
-                let url = self
-                    .current
-                    .as_ref()
-                    .filter(|e| matches!(&e.origin,Origin::Playlist(p) if p==&pid))
-                    .map(Entry::url)
-                    .unwrap_or_default();
+                let playing = self.playing_in(&pid).to_owned();
                 let to = if let Some(target) = d.get("target") {
                     let Some(j) = target
                         .as_str()
@@ -1798,7 +1816,7 @@ impl Engine {
                 } else {
                     d["to"].as_u64()? as usize
                 };
-                self.lib.move_track(&pid, from, to, url);
+                self.lib.move_track(&pid, from, to, &playing);
             }
             "pl_play" => {
                 let Some(index) = track_index("index") else {
@@ -1890,7 +1908,10 @@ impl Engine {
                 // is toggled mid-track. Never scan the list on each tick.
                 if let Some(p) = playlist.filter(|p| p.smart_mix())
                     && let Some(i) = p.pos.checked_sub(1)
-                    && let Some(row) = p.tracks.get(i).filter(|t| t["url"] == e.url())
+                    && let Some(row) = p
+                        .tracks
+                        .get(i)
+                        .filter(|t| store::row_key(t) == store::row_key(&e.meta))
                 {
                     for field in ["mix_bpm", "mix_key"] {
                         if let Some(value) = row.get(field) {
@@ -1926,7 +1947,7 @@ impl Engine {
             let liked = match self.like_cache.get() {
                 Some((id, rev, value)) if id == e.id && rev == self.lib.rev => value,
                 _ => {
-                    let value = self.lib.liked(e.url());
+                    let value = self.lib.liked(&e.meta, e.playlist_id());
                     self.like_cache.set(Some((e.id, self.lib.rev, value)));
                     value
                 }

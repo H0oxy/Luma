@@ -67,7 +67,8 @@ async function page(name, data, globals = {}) {
     clearTimeout(id) { timers.delete(id); }, setInterval() {}, clearInterval() {},
     async fetch(path, options) {
       if (options.body) posts.push(JSON.parse(options.body));
-      const result = data[path];
+      // Reuse the same playback fixture for the widget and the panel.
+      const result = data[path === "/api/widget-state" ? "/api/state" : path];
       if (result === undefined) throw Error("offline");
       return {ok: true, json: async () => result};
     },
@@ -83,6 +84,20 @@ async function page(name, data, globals = {}) {
   await new Promise(resolve => setImmediate(resolve));
   return {get, timers, posts, tick: context.tick, run: expr => vm.runInContext(expr, context)};
 }
+
+test("widget starts and polls with the compact state and resumes at its order cursor", async () => {
+  const calls=[];
+  const {run,tick}=await page("widget",{},{
+    async fetch(path) {
+      calls.push(path);
+      return {ok:true,json:async()=>({instance:7,widget:"cover",orders_seq:42,now:null})};
+    }
+  });
+  await tick();
+  assert.deepEqual(calls,["/api/widget-state","/api/widget-state"]);
+  assert.equal(run("cursor"),42);
+  assert.equal(run("shownNotice"),null);
+});
 
 test("YouTube sign-in waits for consent, dismisses once and retries only the challenged entry", async () => {
   const state = {instance:42, rev:1, notices:[], queue:[], now:{eid:3, title:"Still playing"}};
@@ -485,6 +500,8 @@ test("repeated imported recordings keep independent controls as earlier slots ar
   await run('moveRow($("pl-tracks"),$("pl-tracks").lastChild,$("pl-tracks").firstChild,false)');
   assert.deepEqual(posts.at(-1),{cmd:"pl_move",instance:4,id:"p",url:first.url,
     target:first.url,row_id:"second",target_row:"first",after:false});
+  await get("pl-listen").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:4,id:"p",url:first.url,row_id:"first"});
 });
 
 test("playlist covers pause and resume only the current playlist entry", async () => {

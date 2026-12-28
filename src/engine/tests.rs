@@ -343,6 +343,73 @@ fn pending_decision_survives_history_rotation() {
 }
 
 #[test]
+fn removing_the_playing_copy_does_not_redirect_a_drag_or_the_heart() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    let mut copy = track(1);
+    copy["row_id"] = json!("second");
+    copy["spotify_mix"] = json!({"cue":12});
+    let rows = vec![track(1), track(2), copy.clone(), track(3), track(4)];
+    let pid = "personal";
+    e.lib.save_broadcast(pid, "Personal", rows.clone());
+    e.command(&json!({"cmd":"pl_play","id":pid,"url":copy["url"],"row_id":"second"}))
+        .unwrap();
+    assert_eq!(e.snapshot()["now"]["liked"], true);
+    e.command(&json!({"cmd":"like"})).unwrap();
+    assert_eq!(e.snapshot()["now"]["liked"], false);
+    assert_eq!(
+        *e.lib.get(pid).unwrap().tracks,
+        [track(1), track(2), track(3), track(4)]
+    );
+    e.command(&json!({"cmd":"pl_move","id":pid,"url":rows[4]["url"],"target":rows[1]["url"]}))
+        .unwrap();
+    assert_eq!(e.snapshot()["upcoming"][0]["title"], "Song 3");
+    e.command(&json!({"cmd":"like"})).unwrap();
+    assert_eq!(e.snapshot()["now"]["liked"], true);
+    let saved = Library::load(dir.path());
+    assert_eq!(
+        *saved.get(pid).unwrap().tracks,
+        [track(1), track(4), track(2), track(3), copy]
+    );
+}
+
+#[test]
+fn moving_an_imported_copy_before_an_older_row_preserves_both_controls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = "personal";
+    let mut copy = track(1);
+    copy["row_id"] = json!("second");
+    e.lib
+        .save_broadcast(pid, "Personal", vec![track(1), track(2), copy.clone()]);
+    e.command(
+        &json!({"cmd":"pl_move","id":pid,"url":copy["url"],"row_id":"second","target":copy["url"]}),
+    )
+    .unwrap();
+    e.command(&json!({"cmd":"pl_play","id":pid,"url":copy["url"]}))
+        .unwrap();
+    assert!(e.snapshot()["now"]["row_id"].is_null());
+    assert_eq!(e.lib.get(pid).unwrap().pos, 2);
+    e.command(&json!({"cmd":"like"})).unwrap();
+    assert_eq!(e.snapshot()["now"]["liked"], false);
+    e.lib
+        .remove_row(pid, string(&track(1), "url"), &Value::Null);
+    assert_eq!(*e.lib.get(pid).unwrap().tracks, [copy, track(2)]);
+    // A request can interrupt the removed, still audible row. Resuming the
+    // playlist must not pick the other copy as a substitute.
+    let order = enqueue(&mut e, 3);
+    e.command(&json!({"cmd":"play_now", "eid":order})).unwrap();
+    assert_eq!(e.snapshot()["upcoming"][0]["title"], "Song 2");
+    assert!(e.resume.is_none());
+    // A deliberate URL-only play from an older dock still works.
+    e.command(&json!({"cmd":"pl_play","id":pid,"url":track(1)["url"]}))
+        .unwrap();
+    assert_eq!(e.snapshot()["now"]["row_id"], "second");
+}
+
+#[test]
 fn playlist_commands_follow_the_url_after_a_drag() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());

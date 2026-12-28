@@ -152,3 +152,24 @@ row IDs and metadata after reopening the library, including several rows
 for the same recording. The server test rejects stale and unfinished
 actions. The panel test opens an inactive playlist without reordering it,
 then sends one shuffle command for that exact playlist.
+
+## Editing or interrupting a repeated song could target its neighbor
+
+The heart could remove the first copy while the second one was playing.
+Clicking it again removed the second copy too. A delayed removal from
+another tab could also delete an imported copy after the original row
+without an ID had gone. Moving another row or accepting a request could
+then send the cursor back to that copy.
+
+Use the saved occurrence for the heart when the song belongs to the target
+personal playlist. Turning the heart back on appends that occurrence with
+its ID and cues. A different destination or history still uses recording
+identity. A destructive edit or an internal resume must match the row.
+URL-only playback from older docks prefers an untagged row if one remains.
+Clients editing an imported row must carry its `row_id` and the target's
+`target_row` for a drag. A stale removal leaves other copies intact.
+
+The [local audit](audit-playback-and-widget.md) used two panels and both
+heart buttons. Rust tests also reopen the saved playlist, check the next
+row after a drag and an interruption, and reject a late Smart mix result
+after two equal URLs with distinct row IDs traded places.

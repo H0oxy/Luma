@@ -106,7 +106,7 @@ fn same_order(current: &[Value], source: &[Value]) -> bool {
             && current
                 .iter()
                 .zip(source)
-                .all(|(a, b)| a["url"] == b["url"])
+                .all(|(a, b)| a["url"] == b["url"] && a["row_id"] == b["row_id"])
 }
 
 // Applying and restoring an order both replace the original Arc. Ignore
@@ -345,14 +345,6 @@ impl Engine {
             self.harmonic.state = "cancelled";
             task.abort();
         }
-    }
-
-    fn playing_in(&self, pid: &str) -> &str {
-        self.current
-            .as_ref()
-            .filter(|item| matches!(&item.origin, Origin::Playlist(id) if id == pid))
-            .map(Entry::url)
-            .unwrap_or_default()
     }
 
     // A reference mix is already ordered. Re-enabling it must not shuffle
@@ -621,7 +613,7 @@ impl Engine {
                 return true;
             }
             if same_order(&list.tracks, source) {
-                // Compare URLs only once per changed snapshot, not per scan.
+                // Compare row identities only once per changed snapshot.
                 job.source = current;
                 return true;
             }

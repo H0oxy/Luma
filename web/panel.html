@@ -3330,7 +3330,8 @@ $("pl-listen").onclick = async () => {
   const p = lib?.lists.find(x => x.id === viewPl);
   if (!p) return;
   const instance = S.instance;
-  const r = await (p.tracks.length ? cmd("pl_play",{id:p.id,url:p.tracks[0].url,instance}) : cmd("pl_select",{id:p.id,instance}));
+  const first = p.tracks[0];
+  const r = await (first ? cmd("pl_play",{id:p.id,url:first.url,row_id:first.row_id,instance}) : cmd("pl_select",{id:p.id,instance}));
   if (r.ok && tab === "lists" && p.id === viewPl && S?.instance === instance) go("now");
 };
 function trackCount(n) { return n === 1 ? tr("1 тр.") : tr("{0} тр.",n); }

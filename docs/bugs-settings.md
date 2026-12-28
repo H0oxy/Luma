@@ -289,3 +289,12 @@ commands, temporary outages, delayed subscriptions and revocation.
   Toggle pause using the current entry ID. Keep explicit play actions.
 - **Verification** The dock test checks pause, resume, upcoming covers,
   a different song, duplicate URLs across playlists and viewer requests.
+
+## Widget reloads and the analysis selector
+
+The widget used to fetch the entire queue on startup and fallback. Tests
+compare `/api/widget-state` with the event stream and its order cursor.
+
+The Smart mix number field took half the space and clipped the unit.
+The controls now fit their contents and wrap for long values. The
+[audit](audit-playback-and-widget.md) checked both languages and OBS.

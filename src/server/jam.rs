@@ -19,7 +19,7 @@ fn track_page(e: &Engine, d: &Value) -> Option<(url::Url, String, String)> {
         &history
     } else if d["cmd"] == "pl_jam" {
         let pid = d["id"].as_str()?;
-        let index = e.lib.find_row(pid, d["url"].as_str()?, &d["row_id"])?;
+        let index = e.lib.requested_row(pid, d["url"].as_str()?, &d["row_id"])?;
         &e.lib.get(pid)?.tracks[index]
     } else {
         e.current_track(d["eid"].as_u64()?)?
