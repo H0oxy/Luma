@@ -1311,6 +1311,7 @@ pub(super) async fn drain(
             _ = &mut fallback => unreachable!(),
         };
         let finished = plan.is_none();
+        let mut skipped_padding = 0.;
         {
             let mut e = inner.lock();
             let next = head(&mut e, generation, settings);
@@ -1389,16 +1390,29 @@ pub(super) async fn drain(
                             e.prepared = Some(start);
                             return Ok(true);
                         }
-                        Err(bytes) => start.pcm.restore_head(bytes),
+                        Err(bytes) => {
+                            start.pcm.restore_head(bytes);
+                            if gapless(settings)
+                                && e.current.as_ref().is_some_and(|old| deep_entry(old, &next))
+                            {
+                                skipped_padding = playback.trim_missed_padding(&plan);
+                            }
+                        }
                     }
                 }
             }
         }
         if !finished {
-            soften();
+            // A confirmed quiet ending already has a release. Applying the
+            // manual fallback ramp here could bury the final phrase of A.
+            if skipped_padding == 0. {
+                soften();
+            }
             out.finish().await?;
             {
-                crate::media::check_duration(playback.played(), length)?;
+                // Duration validation concerns decoded frames, including
+                // verified padding. Playback credit uses the device cursor.
+                crate::media::check_duration(playback.played() + skipped_padding, length)?;
                 let mut e = inner.lock();
                 if let Some(next) = head(&mut e, generation, settings)
                     && same(item, &next)

@@ -224,3 +224,21 @@ entrance. At 1,765 and 88,200 the caller retains both original buffers.
 A [second regression](../src/audio/crossfade/render_pair/transfer_tests.rs)
 covers a timed sweep and stretched tail with and without a cue. See the
 [panel and playback measurements](crossfade-placement-transfer.md).
+
+## A late plain fade could discard a quiet phrase
+
+Even without a musical cue, the relative fade detector could choose
+a start several seconds past an active introduction. A timed plan that
+missed its deadline lost the processing but kept the cut. In one case
+the graph still advertised the previous bass event.
+
+Compare the proposed skip with the ordinary EOF permission during
+preparation. Reject a late timed replacement that would exceed it.
+Restore B and let A finish with at most its verified stereo padding
+removed. In a valid plain replacement drop the stale bass marker,
+relay mode and natural level change from the graph data.
+
+The [before and after checks](crossfade-late-entrances.md) recover
+5.50, 10.00 and 7.75 seconds on three late starts. A control retains
+its 1.81 s technical skip. A second control keeps its start and loses
+only the obsolete graph fields.

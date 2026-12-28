@@ -50,6 +50,14 @@ threshold. On a later handoff, the player retains both buffers, finishes
 A and rechecks the queue. A normal start of B can still remove verified
 padding. See the [handoff regression](bugs-playback-recovery.md#a-missed-local-pickup-could-still-discard-the-introduction).
 
+A relative level change can also suggest a cut without a cue. If a
+timed mix degrades to a plain fade after the deadline, that cut must
+fit the ordinary EOF permission. Otherwise the engine restores the
+incoming recording. When gapless playback permits it, an exact tail
+can still lose its independently verified padding. The device cursor
+and listening credit exclude the skipped frames. See the
+[late entrance tests](crossfade-late-entrances.md).
+
 ## Shorter overlap with the original opening
 
 The background worker can also check an unretimed transition that already

@@ -295,6 +295,28 @@ impl Playback {
         self.buffers.lock().planned_graph.clone()
     }
 
+    // Called only after restoring B for ordinary playback at EOF. Never
+    // count the discarded padding as played or drop a queued mirror block.
+    pub(crate) fn trim_missed_padding(&self, plan: &Plan) -> f64 {
+        let Some(padding) = plan.missed_padding.filter(|&n| n > 0) else {
+            return 0.;
+        };
+        let mut b = self.buffers.lock();
+        let frames = b.pcm.len() / FRAME;
+        if frames >= plan.target().saturating_sub(RATE / 25)
+            || !b.pcm.len().is_multiple_of(FRAME)
+            || b.stream_required
+            || b.edges.release_started(b.frames)
+            || b.fade.as_ref().is_some_and(|f| !f.done())
+        {
+            return 0.;
+        }
+        let remove = padding.min(frames);
+        b.edges.clear_release();
+        b.pcm.truncate((frames - remove) * FRAME);
+        remove as f64 / RATE as f64
+    }
+
     pub(crate) async fn wait_fade(&self, window: (usize, usize)) {
         self.wait_fade_graph(window, None, None).await;
     }
@@ -432,6 +454,18 @@ impl Plan {
         strategy::focus_bass(&mut plan, tail, head, &levels);
         strategy::spectral_mix(&mut plan, tail, head, &levels);
         plan.record_envelope();
+        // A relative fade detector can skip a quiet phrase without setting
+        // a musical cue. Check the ordinary EOF permission off the device
+        // thread. Retain the full ending unless both channels confirm it.
+        if hints.deep_entry
+            && hints.reference.is_none()
+            && plan.info.get("musical_entry").is_none()
+            && plan.leading > 0
+            && plan.leading * FRAME > hints.fallback_bytes(head, true)
+        {
+            let padding = ending::hidden_ending(tail, 15 * (RATE / 100) * FRAME).unwrap_or(0);
+            plan.missed_padding = Some(padding.min(plan.trailing));
+        }
         Some(plan)
     }
 
@@ -698,6 +732,9 @@ impl Plan {
             || self.info.get("contour_db").is_some()
             || self.info.get("dj_strategy").is_some();
         let stalled = late > RATE / 25 && timed;
+        if stalled && self.missed_padding.is_some() {
+            return None;
+        }
         let frames = if stalled {
             remaining.min(available).min(self.frames)
         } else {
@@ -769,6 +806,9 @@ impl Plan {
                 "rhythmic_exit",
                 "musical_entry",
                 "cue_at",
+                "bass_cue_at",
+                "bass_relay",
+                "natural_drop_db",
                 "cue_quiet_entry",
                 "entry_section",
                 "section_db",

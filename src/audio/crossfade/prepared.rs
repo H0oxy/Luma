@@ -306,6 +306,10 @@ impl PreparedPair {
             return None;
         }
         let mut plan = self.plan.clone();
+        if !exact[0] && plan.missed_padding.is_some() {
+            // Sparse anchors do not certify every sample of a quiet tail.
+            plan.missed_padding = Some(0);
+        }
         if !exact[0]
             && let Some((source, pcm)) = &mut plan.retimed
         {
@@ -363,6 +367,7 @@ mod tests {
     fn a_long_runout_needs_three_independent_music_witnesses_and_provenance() {
         let mut plan = Plan::plain(2 * RATE).unwrap();
         plan.trailing = 31 * RATE;
+        plan.missed_padding = Some(30 * RATE);
         plan.info["join"] = 147.into();
         let mut tail: Vec<u8> = (0..4 * RATE)
             .flat_map(|i| (i as i16).wrapping_mul(67).to_le_bytes().repeat(2))
@@ -370,6 +375,10 @@ mod tests {
         let head = tail.clone();
         tail.resize(35 * RATE * FRAME, 0);
         let ready = PreparedPair::new(plan, &tail, &head).unwrap();
+        let exact = ready
+            .reuse_after_seek(&tail, &head, 180., 180., None)
+            .unwrap();
+        assert_eq!(exact.missed_padding, Some(30 * RATE));
         assert!(
             ready.anchors[0][..ANCHORS]
                 .iter()
@@ -383,11 +392,10 @@ mod tests {
                 .reuse_after_seek(&tail, &head, 180., 180., None)
                 .is_none()
         );
-        assert!(
-            ready
-                .reuse_with_tolerance(&tail, &head, 180., 180., true)
-                .is_some()
-        );
+        let shifted = ready
+            .reuse_with_tolerance(&tail, &head, 180., 180., true)
+            .unwrap();
+        assert_eq!(shifted.missed_padding, Some(0));
         let mark = ready.anchors[0][ANCHORS].at + 3 * RATE / 2;
         let mut quieter = tail.clone();
         for word in quieter[(mark - SHIFT) * FRAME..(mark + WINDOW + SHIFT) * FRAME]

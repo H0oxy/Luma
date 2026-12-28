@@ -23,6 +23,8 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Entry evidence](docs/crossfade-entry-evidence.md) tracks source clocks, actual output and late handoffs on the integrated planner.
 - [Relative placement](docs/crossfade-placement-transfer.md) compares the same entrance over different parts of the outgoing recording.
 - [Morning listening](docs/crossfade-morning-listening.md) records the separate blind results and future sampling exclusions.
+- [Quiet openings](docs/crossfade-quiet-openings.md) tests the missing phrase, outgoing room and low entrance together.
+- [Late entrances](docs/crossfade-late-entrances.md) compares relative cuts, technical padding and actual starts after the splice deadline.
 - [Outgoing midrange](docs/crossfade-foreground.md) covers one-sided EQ and the checks that keep it optional.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.

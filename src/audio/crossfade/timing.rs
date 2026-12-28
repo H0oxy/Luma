@@ -224,12 +224,99 @@ fn a_missed_local_pickup_cannot_spend_its_cut_on_a_shorter_mix() {
 }
 
 #[test]
+fn a_missed_relative_trim_returns_a_real_intro_instead_of_a_plain_fade() {
+    // The mono index misses this quiet stereo lead-in. Only the relative
+    // comparison with the much louder body can remove its first seconds.
+    let mut head = Vec::new();
+    for i in 0..21 * RATE {
+        let v = if i < 6 * RATE { 300 + i / 180 } else { 8200 };
+        let x = if i % 36 < 18 { v as i16 } else { -(v as i16) };
+        head.extend(x.to_le_bytes());
+        head.extend((-x).to_le_bytes());
+    }
+    let mut tail = 900i16.to_le_bytes().repeat(2 * 15 * RATE);
+    tail.resize(19 * RATE * FRAME, 0);
+    let hints = CueHints {
+        deep_entry: true,
+        incoming_seconds: 180.,
+        ..Default::default()
+    };
+    assert_eq!(hints.fallback_bytes(&head, true), 0);
+    let plan = render_cached_pair(&tail, &head, 180., hints, None, || true).unwrap();
+    assert!(plan.leading >= 2 * RATE, "{}", plan.leading);
+    assert!(plan.info.get("cue_at").is_none() && plan.info.get("musical_entry").is_none());
+    for late in [0, RATE / 25, RATE / 25 + 1, 2 * RATE] {
+        let mut p = plan.clone();
+        let source = &tail[tail.len() - (p.target() - late) * FRAME..];
+        let mut old = Buffers {
+            pcm: source.to_vec().into(),
+            ..Default::default()
+        };
+        let mut next = Buffers::default();
+        let mut pending = VecDeque::from(head.clone());
+        let res = p.transfer_checked(&mut old, &mut next, &mut pending, false);
+        if late <= RATE / 25 {
+            assert!(res.is_some());
+            assert_eq!(p.leading, plan.leading);
+        } else {
+            assert!(
+                res.is_none(),
+                "late {late}, style {}, discarded {} frames",
+                p.info["style"],
+                p.leading
+            );
+            assert!(pending.make_contiguous() == head && old.pcm.make_contiguous() == source);
+            assert!(next.pcm.is_empty() && next.fade.is_none());
+            let play = Playback::new();
+            *play.buffers.lock() = old;
+            let padding = play.trim_missed_padding(&p);
+            assert_eq!(padding, 3.96);
+            let mut b = play.buffers.lock();
+            assert_eq!(b.frames, 0);
+            assert!(
+                b.pcm.make_contiguous() == &source[..source.len() - (4 * RATE - 4 * HOP) * FRAME]
+            );
+        }
+    }
+}
+
+#[test]
+fn a_padding_receipt_never_shortens_an_active_or_protected_output() {
+    let play = Playback::new();
+    let mut plan = Plan::plain(2 * RATE).unwrap();
+    plan.trailing = RATE;
+    plan.missed_padding = Some(RATE);
+    let at = plan.target() - RATE / 25;
+    {
+        let mut b = play.buffers.lock();
+        b.pcm.resize(at * FRAME, 0);
+        b.mirror = Some(VecDeque::from([[1, -1]; 16]));
+    }
+    assert_eq!(play.trim_missed_padding(&plan), 0.);
+    {
+        let mut b = play.buffers.lock();
+        b.pcm.truncate((at - 1) * FRAME);
+        b.stream_required = true;
+    }
+    assert_eq!(play.trim_missed_padding(&plan), 0.);
+    play.buffers.lock().stream_required = false;
+    assert_eq!(play.trim_missed_padding(&plan), 1.);
+    let b = play.buffers.lock();
+    assert_eq!(b.pcm.len(), (at - 1 - RATE) * FRAME);
+    assert_eq!(b.mirror.as_ref().unwrap().len(), 16);
+    assert_eq!((b.frames, b.audible_frames, b.stream_frames), (0, 0, 0));
+}
+
+#[test]
 fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
     let mut plan = Plan::plain(RATE).unwrap();
     plan.info["dj_strategy"] = "phrase".into();
     plan.info["dj_beats"] = 4.into();
     plan.info["dj_sync_error_ms"] = 10.into();
     plan.info["dj_improvement"] = 1.2.into();
+    plan.info["bass_cue_at"] = 0.6.into();
+    plan.info["bass_relay"] = "musical_cue".into();
+    plan.info["natural_drop_db"] = 12.5.into();
     plan.info["style"] = "phrase".into();
     plan.info["curve"] = "long".into();
     plan.info["outgoing"] = serde_json::json!([0.3, 0.4]);
@@ -253,10 +340,13 @@ fn a_late_dj_plan_drops_its_strategy_and_keeps_the_entrance() {
         "dj_beats",
         "dj_sync_error_ms",
         "dj_improvement",
+        "bass_cue_at",
+        "bass_relay",
+        "natural_drop_db",
         "outgoing",
         "incoming",
         "waveform",
     ] {
-        assert!(plan.info.get(key).is_none());
+        assert!(plan.info.get(key).is_none(), "{key}");
     }
 }
