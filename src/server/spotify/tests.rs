@@ -131,8 +131,71 @@ async fn stale_panels_disabled_sources_and_invalid_targets_fail_without_network(
     }
     server.app.inner.lock().s["music_sites"] = json!([]);
     let data = json!({"instance":instance,"cmd":"spotify_search","q":"a"});
-    assert_eq!(command(&server, &data).await.0, enable_youtube().0);
+    assert_eq!(command(&server, &data).await.0, enable_sources().0);
     assert!(server.spotify.jobs.lock().is_empty());
+}
+
+#[tokio::test]
+async fn personal_links_require_sign_in_and_never_request_a_public_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let instance = server.app.inner.lock().instance;
+    for (cmd, url) in [
+        ("spotify_import", "spotify:collection:tracks"),
+        (
+            "spotify_import",
+            "https://open.spotify.com/intl-ru/collection/tracks",
+        ),
+        ("yandex_import", "https://music.yandex.ru/collection/tracks"),
+    ] {
+        let reply = command(&server, &json!({"cmd":cmd,"instance":instance,"url":url}))
+            .await
+            .0;
+        assert_eq!(reply["login_required"], true);
+    }
+    assert!(server.spotify.jobs.lock().is_empty());
+}
+
+#[test]
+fn soundcloud_only_import_creates_a_separate_playlist_and_preserves_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let pid = server.app.inner.lock().lib.active.clone();
+    let link = "https://music.yandex.ru/playlists/lk.123";
+    let old = hit("Original", "Test", 120);
+    let mut matched = hit("Matched", "Sample", 105);
+    matched["url"] = json!("https://soundcloud.com/sample/matched");
+    {
+        let mut e = server.app.inner.lock();
+        e.lib.add(&pid, vec![old.clone()]);
+        e.s["music_sites"] = json!(["soundcloud.com"]);
+    }
+    let route = server.import_settings();
+    assert!(sources_enabled(&route));
+    assert!(!sources_enabled(&json!({"music_sites":[]})));
+    let save = |track| {
+        commit(
+            &server,
+            Some(&pid),
+            link,
+            &route,
+            "My music",
+            vec![track],
+            true,
+        )
+        .0
+    };
+    assert_eq!(save(old.clone())["ok"], false);
+    let result = save(matched.clone());
+    assert_eq!(result["added"], 1);
+    assert_ne!(result["pid"], pid);
+    let e = server.app.inner.lock();
+    assert_eq!(e.lib.get(&pid).unwrap().tracks.as_slice(), [old]);
+    let new = e.lib.get(text(&result["pid"])).unwrap();
+    assert_eq!(new.source, link);
+    assert_eq!(new.tracks.as_slice(), [matched]);
 }
 
 #[test]
@@ -168,6 +231,10 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
     let task = tokio::spawn(std::future::pending::<()>());
     state.jobs.lock().push_back(Job {
         key: "job1".into(),
+        yandex: false,
+        collections: 1,
+        completed: Vec::new(),
+        title: String::new(),
         pid: Some("p".into()),
         total: 8,
         processed: 5,
@@ -185,6 +252,8 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
             .0["ok"],
         false
     );
+    state.cancel_active(true);
+    assert!(state.jobs.lock()[0].result.is_none());
     let stopped = state
         .progress(&json!({"cmd":"spotify_cancel","job":"job1"}))
         .0;

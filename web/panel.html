@@ -381,10 +381,46 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 .search-sources .hint{display:flex;flex-wrap:wrap;gap:0 3px;align-items:center}
 .spotify-progress{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin:7px 0}
 .spotify-progress span{flex:1}.spotify-progress progress{width:100%;height:5px;accent-color:var(--lilac);display:block;margin-top:5px}
-#spotify-login p{margin-bottom:12px}#spotify-login .url{margin:6px 0 13px}
+#spotify-login{width:min(500px,calc(100% - 24px))}
+#spotify-login .dhead{margin-bottom:14px}
+#spotify-login:has(#import-library:not(.hidden)){padding-bottom:0}
+#import-by-link summary{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--lilac);font:550 14px var(--ui)}
+#import-by-link summary svg{width:15px;height:15px}
+#import-by-link[open] summary svg{rotate:90deg}
+#spotify-login .field{margin:7px 0;flex-wrap:wrap}
+#spotify-login .field .inp{flex:1 1 152px}
+#spotify-login .field .pbtn{flex-grow:0}
+@media(max-width:410px){#spotify-login .field .pbtn{flex-grow:1}.catalog-list small{display:none}}
+#spotify-login p,#spotify-login ol{margin:8px 0;line-height:1.45}
+#spotify-login ol{padding-left:20px}
+#spotify-login li+li{margin-top:7px}
+#spotify-login label{font-size:14px;font-weight:550}
+#spotify-login a{text-underline-offset:3px}
+#spotify-login h3{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+#spotify-login .segment{margin:10px 0 14px}
+#spotify-login .status{min-height:0;overflow-wrap:anywhere}
+#spotify-login .status:empty{margin:0}
+#spotify-login .copy-examples{display:flex;flex-wrap:wrap;gap:4px 14px}
+.copy-examples button,#import-paste{font-size:13px;gap:5px;min-height:28px}
+.copy-examples svg,#import-paste svg{width:15px;height:15px}
+#spotify-login .url{width:100%;margin:5px 0;text-align:left;color:var(--lilac)}
 #spotify-login .url .mono{font-size:13px;user-select:all;white-space:normal;overflow-wrap:anywhere}
-#spotify-login .field{margin:6px 0;flex-wrap:wrap}#spotify-login .field .inp{flex:1 1 155px}
-#spotify-login label{font-size:13px}#spotify-dashboard{text-decoration:underline;text-underline-offset:2px;font:inherit;display:inline}
+.catalog-list,.catalog-check{display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer}
+.catalog-list{min-height:44px;padding:8px;border-radius:10px}
+.catalog-list:hover,.catalog-list:has(:checked),#spotify-login .url:hover{background:var(--hi)}
+.catalog-list span{flex:1;min-width:0;overflow-wrap:anywhere}
+.catalog-list svg{height:18px;width:18px;color:var(--mute)}
+#spotify-login input[type=checkbox]{accent-color:var(--lilac);width:17px;height:17px;cursor:pointer;margin:0;flex:none}
+#import-library{margin-top:5px}
+#import-library .catalog-check{padding:8px}
+#import-library .catalog-check:has(#import-all){border-bottom:1px solid var(--line);margin-bottom:4px;color:var(--mute)}
+#import-actions{position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;padding:10px 0 16px;background:#242429;border-top:1px solid var(--line);margin-top:6px}
+#import-actions .pbtn{min-width:156px}
+@media(max-width:410px){#import-actions .pbtn{width:100%}}
+#pl-found .import-report{display:block;overflow-wrap:anywhere;padding:8px 0;font-size:13px;border-bottom:1px solid var(--line)}
+#pl-found .import-report button{text-align:left;overflow-wrap:anywhere;color:var(--lilac)}
+#spotify-disconnect{flex:none}
+@media(max-width:380px){#spotify-login{padding:16px}#spotify-login h2{font-size:19px}#spotify-login .segment button{font-size:12px}}
 .found .spotify-link{justify-content:flex-start;max-width:100%;gap:5px;margin-top:4px;color:var(--ok);font-size:12px}
 .found .spotify-link svg{width:13px;height:13px}
 #pl-cover .thumb,.tile img.thumb{width:100%;height:100%}
@@ -541,6 +577,11 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 #feed-list .dx-tests small{color:var(--mute);font-size:13px;line-height:1.35;text-align:left;margin:4px 0 0}
 #feed-tip{margin:0 4px 14px}
 .pref-open svg:last-child{width:16px;height:16px;color:var(--mute)}
+.import-service>svg{margin-left:auto}
+.pref-open .bridge-ok svg{width:14px;height:14px;color:inherit}
+#import-account{margin-top:8px;flex-wrap:wrap;gap:4px 8px}
+#import-account #spotify-disconnect{margin-left:auto}
+#import-account .status:empty{display:none}
 .pref-open small{margin-left:auto;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:36%;color:var(--mute)}
 .pref-box details>div,.obs-urls>div,#tw-account>div{margin-top:12px}
 #pref-sheet{background:#17171b;border-radius:24px;width:min(540px,calc(100vw - 24px));padding:0;max-height:92dvh;overflow:hidden}
@@ -967,7 +1008,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   </div>
 </section>
 <section id="t-lists" class="hidden canvas page">
-  <div class="phead"><h1 id="lists-heading">Плейлисты</h1><button class="pill primary" id="create"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Создать</button></div>
+  <div class="phead"><h1 id="lists-heading">Плейлисты</h1><div class="flex"><button id="lists-import" class="pill" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Импорт</button><button class="pill primary" id="create"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Создать</button></div></div>
   <div class="grid" id="pl-chips"></div>
   <div id="detail" class="hidden">
     <div class="between">
@@ -998,9 +1039,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
     </div>
     <div class="spotify-progress hidden" id="pl-progress"></div>
     <ul class="list found hidden" id="pl-found"></ul>
-    <div class="status" id="pl-status" role="status">Играет, когда нет заказов, и продолжается после них. Вставьте ссылку на плейлист или альбом Spotify, плейлист или «Микс» YouTube,
-      набор или страницу SoundCloud. Подборка займёт пустой плейлист или создаст новый. ♥ — только в свои плейлисты.
-      Порядок — перетаскиванием.</div>
+    <div class="status" id="pl-status" role="status">Вставьте ссылку на плейлист Spotify, Яндекс Музыки, YouTube или SoundCloud. Подборка займёт пустой плейлист или создаст новый. Порядок треков можно менять перетаскиванием.</div>
 
     </div>
     <div id="mix-order" class="hidden"></div>
@@ -1301,7 +1340,6 @@ body:has(#mini.show) .page{padding-bottom:36px}
           <label class="check"><input type="checkbox" id="s-youtube"><span class="service"><svg viewBox="0 0 24 24" aria-hidden="true"><rect fill="#ff3445" x="1" y="4" width="22" height="16" rx="5"/><path fill="white" d="M10 8v8l7-4z"/></svg>YouTube</span></label>
           <label class="check"><input type="checkbox" id="s-soundcloud"><span class="service"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#ff853d" d="M11 18V7a6 6 0 0 1 9 4 3.5 3.5 0 1 1 0 7Z"/><path stroke="#ff853d" stroke-width="1.8" d="M2 13v3m3-6v7m3-9v9"/></svg>SoundCloud</span></label>
           <div class="between hidden" id="yt-connected"><span>Cookies YouTube до закрытия Luma</span><button type="button" id="yt-disconnect">Отключить</button></div>
-          <button type="button" id="spotify-settings" class="pref-open" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-note"/></svg>Поиск и импорт из Spotify<small id="spotify-badge"></small><svg aria-hidden="true"><use href="#i-right"/></svg></button>
           <span class="field-error" id="error-music_sites" role="alert"></span>
           <details><summary>Прокси<svg><use href="#i-right"/></svg></summary>
           <div><label class="lbl" for="s-proxy">Адрес сервера</label><input class="inp" id="s-proxy" aria-describedby="error-music_proxy" placeholder="http://127.0.0.1:2080" inputmode="url" spellcheck="false">
@@ -1309,6 +1347,13 @@ body:has(#mini.show) .page{padding-bottom:36px}
           </details>
         </div>
         <p class="pref-hint" id="source-hint"></p>
+      </section>
+      <section>
+        <h2 class="pref-head" style="--badge:#556cdc"><svg aria-hidden="true"><use href="#i-cloud"/></svg>Импорт плейлистов</h2>
+        <div class="pref-box">
+          <button type="button" class="pref-open import-service" id="spotify-settings" aria-haspopup="dialog">Spotify<span class="bridge-ok hidden" id="spotify-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+          <button type="button" class="pref-open import-service" id="yandex-settings" aria-haspopup="dialog">Яндекс Музыка<span class="bridge-ok hidden" id="yandex-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+        </div>
       </section>
       <section>
         <h2 class="pref-head" style="--badge:#228c80"><svg aria-hidden="true"><use href="#i-wave"/></svg>Воспроизведение</h2>
@@ -1387,20 +1432,72 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <div class="field"><button class="gbtn" id="yt-later">Позже</button><button class="pbtn" id="yt-retry" disabled>Подключить и повторить</button></div>
 </dialog>
 <dialog id="spotify-login" aria-labelledby="spotify-title">
-  <div class="dhead between"><h2 id="spotify-title">Spotify</h2><button id="spotify-close" class="icon" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
-  <p class="hint">Открытые ссылки можно добавлять без входа. Для поиска внутри Luma и личных плейлистов подключите Spotify. Аудио подбирается на YouTube. Версии могут отличаться.</p>
-  <div id="spotify-setup" class="hidden">
-    <p class="hint"><button id="spotify-dashboard" class="tint">Создайте приложение Spotify</button> с Web API. Добавьте адрес возврата и скопируйте Client ID.</p>
-    <span class="hint">Адрес возврата (Redirect URI)</span>
-    <div class="url"><span class="mono" id="spotify-redirect"></span><button id="spotify-copy" class="mini" aria-label="Скопировать адрес"><svg aria-hidden="true"><use href="#i-copy"/></svg></button></div>
-    <label for="spotify-id">Client ID</label>
+  <div class="dhead between"><h2 id="spotify-title">Импорт плейлистов</h2><button id="spotify-close" class="icon" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <details id="import-by-link" open>
+    <summary>Ссылка из Spotify или Яндекс Музыки<svg aria-hidden="true"><use href="#i-right"/></svg></summary>
     <div class="field">
-      <input id="spotify-id" class="inp" type="password" spellcheck="false" autocomplete="off" placeholder="Client ID" maxlength="64">
+      <input id="import-url" class="inp" type="url" autocomplete="off" spellcheck="false" aria-label="Ссылка на плейлист" placeholder="Ссылка на плейлист">
+      <button id="import-link" class="pbtn">Импортировать</button>
+    </div>
+    <button id="import-paste" class="tint"><svg aria-hidden="true"><use href="#i-copy"/></svg>Вставить и импортировать</button>
+    <p class="hint">В плейлисте нажмите «Поделиться» → «Скопировать ссылку». Для открытых ссылок вход не нужен.</p>
+  </details>
+  <p class="hint">Luma ищет записи на YouTube и SoundCloud. До 500 треков из каждого плейлиста. Версии могут отличаться.</p>
+  <div id="import-feedback" class="status" role="status"></div>
+  <h3>Мои плейлисты</h3>
+  <div class="segment" role="group" aria-label="Музыкальный сервис">
+    <button id="import-spotify" class="on" aria-pressed="true">Spotify</button>
+    <button id="import-yandex" aria-pressed="false">Яндекс Музыка</button>
+  </div>
+  <div id="spotify-setup" class="hidden">
+    <p class="hint">Для входа нужен Spotify Premium. Настройка понадобится один раз.</p>
+    <ol class="hint">
+      <li><a id="spotify-dashboard" href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Откройте Spotify Dashboard</a> <span>и нажмите Create app.</span></li>
+      <li>Заполните App name и App description. Выберите Web API.
+        <div class="copy-examples">
+          <button id="copy-name" class="tint">Luma<svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+          <button id="copy-description" class="tint">Playlist import<svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+        </div>
+      </li>
+      <li>Вставьте адрес в Redirect URIs и нажмите Add.
+        <button class="url" id="spotify-copy" aria-label="Скопировать адрес"><span class="mono" id="spotify-redirect"></span><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+      </li>
+      <li>Примите условия и нажмите Save. В Settings скопируйте Client ID и вставьте ниже.</li>
+    </ol>
+    <div class="field">
+      <input id="spotify-id" class="inp" type="password" spellcheck="false" autocomplete="off" aria-label="Client ID" placeholder="Client ID" maxlength="64">
       <button id="spotify-connect" class="pbtn">Войти в Spotify</button>
     </div>
   </div>
-  <div id="spotify-status" class="status" role="status"></div>
-  <button id="spotify-disconnect" class="gbtn hidden">Отключить</button>
+  <div id="yandex-setup" class="hidden">
+    <p class="hint">Для личных плейлистов нужен токен Яндекс Музыки. Он хранится в диспетчере учётных данных Windows.</p>
+    <ol class="hint">
+      <li><a id="yandex-guide" href="https://ym.marshal.dev/token/#implicit-oauth" rel="noopener noreferrer" target="_blank">Откройте раздел «Через браузер»</a> <span>и нажмите ссылку oauth.yandex.ru.</span></li>
+      <li>Войдите в Яндекс. Сразу скопируйте весь адрес с #access_token и вставьте ниже.</li>
+    </ol>
+    <div class="field">
+      <input id="yandex-token" class="inp" type="password" spellcheck="false" autocomplete="off" aria-label="Токен Яндекс Музыки" placeholder="Токен или адрес после входа" maxlength="4096">
+      <button id="yandex-connect" class="pbtn">Подключить</button>
+    </div>
+    <span class="hint">Храните токен как пароль. Не отправляйте его другим людям.</span>
+  </div>
+  <div id="import-account" class="between">
+    <span class="bridge-ok hidden" id="import-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span>
+    <div id="spotify-status" class="status" role="status"></div>
+    <button id="spotify-disconnect" class="gbtn hidden">Отключить</button>
+  </div>
+  <div id="import-library" class="hidden">
+    <button id="spotify-upgrade" class="gbtn tint hidden">Разрешить доступ к «Мне нравится»</button>
+    <label class="catalog-check"><input type="checkbox" id="import-all">Выбрать все</label>
+    <label id="import-liked" class="catalog-list"><input type="checkbox" id="liked-check"><svg class="liked" aria-hidden="true"><use href="#i-heart"/></svg><span>Мне нравится</span></label>
+    <div id="import-lists"></div>
+    <div id="library-feedback" class="status" role="status"></div>
+    <button id="lists-more" class="gbtn hidden">Повторить</button>
+    <div id="import-actions">
+      <label class="catalog-check"><input type="checkbox" id="import-merge">В один плейлист</label>
+      <button id="import-selected" class="pbtn" disabled>Импортировать</button>
+    </div>
+  </div>
 </dialog>
 <dialog id="menu" aria-labelledby="menu-title">
   <div class="dhead between"><h2 id="menu-title"></h2><button id="dismiss" class="icon tiny" title="Закрыть" aria-label="Закрыть"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></div>
@@ -3341,11 +3438,11 @@ function finishPlaylistAdd(input,target,instance,r,skipped=0) {
     if (target === viewPl && $("pl-url").value.trim() === input) $("pl-url").value = "";
     const into = () => r.pid !== target ? tr("Новая подборка «{0}». ",r.name) : target !== viewPl ? tr("Плейлист «{0}». ",r.name) : "";
     if (r.pid && here) showPlaylist(r.pid,true);
-    const message = () => into() + (r.truncated ? tr("Обработаны только первые 500 треков. ") : "")
+    const message = () => into() + (r.truncated ? (r.merged ? tr("Обработано до 500 треков из каждого плейлиста. ") : tr("Обработаны только первые 500 треков. ")) : "")
       + (r.public_card ? tr("В открытой карточке может быть только часть списка. ") : "")
       + tr("Добавлено {0} из {1}",r.added,r.found+skipped) + (r.found - r.added - r.banned > 0 ? tr(", {0} уже были",r.found-r.added-r.banned) : "")
       + (r.banned ? tr(", {0} в чёрном списке",r.banned) : "") + (r.filling ? tr(". Названия {0} треков подтянутся в фоне",r.filling) : "")
-      + (skipped ? tr(". Пропущено при подборе из Spotify — {0}",skipped) : "");
+      + (skipped ? tr(". Пропущено при подборе — {0}",skipped) : "");
     if (!here || r.pid !== target) return toast(message());
     st.className = "status ok";
     statusText(st,message);
@@ -3721,6 +3818,7 @@ async function loadSettings() {
   $("s-youtube").checked = s.music_sites.includes("youtube.com") || s.music_sites.includes("youtu.be");
   $("s-soundcloud").checked = s.music_sites.includes("soundcloud.com");
   sourceHint();
+  Spotify.connections(s);
   $("s-proxy").value = s.music_proxy || "";
   if (s.donation_rules) fillPaid(s.donation_rules);
   $("open-donations").disabled = !s.donation_rules;
@@ -4146,8 +4244,8 @@ function sourceHint() {
   const youtube = $("s-youtube").checked, cloud = $("s-soundcloud").checked;
   text("source-hint", youtube
     ? cloud ? tr("Luma подбирает аудио на YouTube. Если трек недоступен, плеер ищет его на SoundCloud.")
-      : tr("Поиск Spotify и заказы используют аудио с YouTube.")
-    : cloud ? tr("Принимаются только ссылки на SoundCloud. Для поиска по названию включите YouTube.")
+      : tr("Импорт и заказы используют аудио с YouTube.")
+    : cloud ? tr("Импорт использует SoundCloud. Для поиска на YouTube включите его в источниках.")
       : tr("Новые заказы и добавление по ссылке отключены. Включите хотя бы один источник."));
 }
 for (const field of [$("s-youtube"), $("s-soundcloud")]) field.onchange = () => {

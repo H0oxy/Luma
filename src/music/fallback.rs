@@ -111,7 +111,7 @@ fn playable(
     Some(track)
 }
 
-async fn search(original: &Value, settings: &Value, order: bool) -> Result<Track> {
+async fn search(original: &Value, settings: &Value, order: bool) -> Result<Option<Track>> {
     let proxy = string(settings, "music_proxy");
     let wanted = terms(original);
     ensure!(
@@ -143,16 +143,22 @@ async fn search(original: &Value, settings: &Value, order: bool) -> Result<Track
             continue;
         };
         if let Some(track) = playable(&info, &wanted, seconds, settings, order) {
-            return Ok(track);
+            return Ok(Some(track));
         }
     }
-    bail!(crate::i18n::text(
-        "На SoundCloud нет подходящей записи",
-        "No matching recording is available on SoundCloud"
-    ))
+    Ok(None)
 }
 
 pub async fn find(original: &Value, settings: &Value, order: bool) -> Result<Track> {
+    lookup(original, settings, order)
+        .await?
+        .context(crate::i18n::text(
+            "На SoundCloud нет подходящей записи",
+            "No matching recording is available on SoundCloud",
+        ))
+}
+
+pub async fn lookup(original: &Value, settings: &Value, order: bool) -> Result<Option<Track>> {
     ensure!(
         enabled(settings),
         crate::i18n::text("SoundCloud отключён", "SoundCloud is disabled")

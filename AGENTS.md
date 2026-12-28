@@ -21,6 +21,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
 - [Playlist transition monitor](docs/crossfade-preview.md) covers pair previews, live graphs and queue lookahead.
+- [Playlist imports](docs/playlist-imports.md) covers the Spotify and Yandex Music picker, batch saves and recording sources.
 - [Spotify](docs/spotify.md) covers public links, native sign-in and recording selection.
 - [Harmonic ordering](docs/harmonic.md) covers playlist measurements, caching and pair selection.
 - [Tempo checks](docs/harmonic-tempo.md) explains pulse verification and upgrades of saved measurements.

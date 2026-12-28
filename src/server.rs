@@ -669,11 +669,13 @@ async fn get_settings(State(server): State<Server>) -> Json<Value> {
     })
     .await
     .unwrap_or_default();
+    let (spotify_connected, yandex_connected) = server.spotify.connections(&server);
     let e = server.app.inner.lock();
     let base = format!("http://127.0.0.1:{}", e.s["port"]);
     let mut out = json!({
         "lang":crate::i18n::language(&e.s), "language":e.s["language"],
         "input_devices":inputs, "ducking_status":e.ducker().status(),
+        "spotify_connected":spotify_connected, "yandex_connected":yandex_connected,
         "instance":e.instance, "devices":devices,"bridge_present":bridge_file || e.s["obs_bridge"] == true,"panel_url":format!("{base}/panel"),"widget_url":format!("{base}/widget")
     });
     for k in store::MIX_KEYS {
@@ -1079,7 +1081,7 @@ async fn youtube(State(server): State<Server>, Json(d): Json<Value>) -> Json<Val
 async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
     let cmd = d["cmd"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
     let app = &server.app;
-    if cmd.starts_with("spotify_") {
+    if cmd.starts_with("spotify_") || cmd.starts_with("yandex_") {
         return Ok(spotify::command(&server, &d).await);
     }
     if matches!(cmd, "mix_preview" | "play_transition") {
@@ -1584,7 +1586,10 @@ fn apply_listing(
 ) -> Json<Value> {
     let found = tracks.len();
     let mut e = app.inner.lock();
-    if source.starts_with("https://open.spotify.com/") && Server::route(&e) != settings {
+    if (source.starts_with("https://open.spotify.com/")
+        || source.starts_with("https://music.yandex.ru/"))
+        && Server::route(&e) != settings
+    {
         return error(crate::i18n::text(
             "Источники музыки изменились. Повторите импорт",
             "Music sources changed. Import again.",

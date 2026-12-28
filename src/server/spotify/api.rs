@@ -3,7 +3,7 @@ use super::valid_id;
 use crate::i18n::text;
 use reqwest::StatusCode;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 mod authorization;
 #[cfg(test)]
@@ -155,6 +155,42 @@ fn song(item: &Value) -> Option<Song> {
 pub(super) const MAX_ITEMS: usize = 500;
 
 impl Api {
+    pub(in crate::server::spotify) async fn library(
+        &self,
+        offset: u64,
+    ) -> Result<Value, CatalogError> {
+        let page = self
+            .get(
+                self.session(),
+                "me/playlists",
+                &[("limit", "50"), ("offset", &offset.to_string())],
+            )
+            .await?;
+        let items = page["items"].as_array().ok_or_else(malformed)?;
+        let total = page["total"].as_u64().ok_or_else(malformed)?;
+        if page["offset"].as_u64() != Some(offset) || (items.is_empty() && offset < total) {
+            return Err(malformed().into());
+        }
+        let lists: Vec<_> = items.iter().filter_map(|row| {
+            let id = row["id"].as_str().filter(|s|valid_id(s))?;
+            Some(json!({"title":name(row)?, "url":format!("https://open.spotify.com/playlist/{id}"),
+                "count":row["items"]["total"].as_u64().or_else(||row["tracks"]["total"].as_u64())}))
+        }).collect();
+        let next = offset.saturating_add(items.len() as u64);
+        Ok(json!({"lists":lists, "next":(next < total).then_some(next)}))
+    }
+    pub(in crate::server::spotify) async fn liked(&self) -> Result<Playlist, String> {
+        self.pages(
+            self.session(),
+            text("Мне нравится", "Liked Songs").into(),
+            "me/tracks",
+            Value::Null,
+            false,
+        )
+        .await
+        .map_err(|e| e.reason)
+    }
+
     pub(in crate::server::spotify) async fn search(
         &self,
         query: &str,
@@ -224,7 +260,24 @@ impl Api {
         let subpath = if album { "tracks" } else { "items" };
         // Reuse a complete first page when present. Construct every subsequent URL
         // locally so the bearer token never follows a link from an API response.
-        let mut page = metadata[subpath].take();
+        self.pages(
+            generation,
+            title,
+            &format!("{path}/{subpath}"),
+            metadata[subpath].take(),
+            album,
+        )
+        .await
+    }
+
+    async fn pages(
+        &self,
+        generation: u64,
+        title: String,
+        path: &str,
+        mut page: Value,
+        album: bool,
+    ) -> Result<Playlist, CatalogError> {
         let mut songs = Vec::new();
         let mut offset = 0;
         loop {
@@ -232,7 +285,7 @@ impl Api {
                 page = self
                     .get(
                         generation,
-                        &format!("{path}/{subpath}"),
+                        path,
                         &[("limit", "50"), ("offset", &offset.to_string())],
                     )
                     .await?;

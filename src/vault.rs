@@ -22,6 +22,11 @@ mod backend {
             "CP Player/Donations/"
         } else if path.file_name().is_some_and(|s| s == "spotify-account") {
             "CP Player/Spotify/"
+        } else if path
+            .file_name()
+            .is_some_and(|s| s == "yandex-music-account")
+        {
+            "Luma/YandexMusic/"
         } else {
             "CP Player/Twitch/"
         };

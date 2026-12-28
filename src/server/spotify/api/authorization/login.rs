@@ -56,7 +56,8 @@ impl Api {
         }
         let generation = {
             let state = self.0.state.lock();
-            if state.pending.is_some() || !state.refresh.is_empty() {
+            let upgrade = !state.library_access && state.client_id == client_id;
+            if state.pending.is_some() || (!state.refresh.is_empty() && !upgrade) {
                 return Err(text(
                     "Вход в Spotify уже выполнен или ожидает подтверждения.",
                     "Spotify is already connected or awaiting authorization.",
@@ -87,7 +88,10 @@ impl Api {
             ("response_type", "code"),
             ("client_id", client_id),
             ("redirect_uri", &redirect),
-            ("scope", "playlist-read-private"),
+            (
+                "scope",
+                "playlist-read-private playlist-read-collaborative user-library-read",
+            ),
             ("state", &nonce),
             ("code_challenge_method", "S256"),
             ("code_challenge", &challenge),
@@ -149,6 +153,9 @@ impl Api {
         match result {
             Ok(tokens) => {
                 state.generation += 1;
+                state.library_access = tokens.scope.as_deref().is_none_or(|scopes| {
+                    scopes.split_whitespace().any(|s| s == "user-library-read")
+                });
                 state.set_tokens(tokens, &self.0.path);
                 if state.dirty {
                     return Err(state.error.clone());

@@ -28,14 +28,17 @@ an app. Copy the desired link back into Luma.
 Register a [Spotify Web API app](https://developer.spotify.com/dashboard)
 with the exact redirect URI `http://127.0.0.1:48937/callback`. In the
 music settings, open Spotify and enter the app Client ID. The browser
-asks for permission to read private playlists. See the [access tiers](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
+asks for read access to private and collaborative playlists and the library.
+Use [the playlist picker](playlist-imports.md) to import playlists or Liked Songs.
+Older grants can request the extra scope with the saved Client ID. Cancelling
+that request keeps the existing grant. See the [access tiers](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
 for account requirements and [playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
 for availability. Some Spotify playlists are visible in the public player
 even when the API does not return their contents.
 
 Authorization code with PKCE uses a temporary IPv4 loopback listener.
 Check the callback host and a single-use random state. Keep the access
-token and verifier in memory. Store the client ID and refresh token in
+token and verifier in memory. Store the client ID, library scope flag and refresh token in
 Windows Credential Manager scoped to this installation. A single refresh
 serves concurrent lookups. A transient failure leaves the login intact.
 Disconnect cancels an active import and invalidates the session.
@@ -62,10 +65,11 @@ that opening a browser search requires an explicit click.
 
 ## Matching and limitations
 
-Each import has an ID, progress and cancellation. The two concurrent
-YouTube searches yield results in playlist order. Check the primary
+Each import has an ID, progress and cancellation. Up to two concurrent
+lookups yield results in playlist order. Check the primary
 artist, title, version markers and duration. Prefer a matching channel,
-official audio and closer timing. Only matched YouTube recordings go into
+official audio and closer timing. When YouTube is disabled or has no match, try SoundCloud if enabled.
+Only matched YouTube or SoundCloud recordings go into
 the normal library or queue. Audio analysis and playback use that actual
 recording, which can differ from the Spotify edition. Recheck the target,
 source settings and block list at commit. A nonempty destination gets a

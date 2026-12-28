@@ -1,4 +1,4 @@
-//! Match public YouTube search results without using Spotify as an audio source.
+//! Match catalogue credits against enabled recording sources.
 use super::{api::Song, text};
 use crate::{music, store};
 use serde_json::Value;
@@ -163,7 +163,35 @@ pub(super) fn best(song: &Song, hits: Vec<Value>, route: &Value) -> Option<Value
         .map(|(_, hit)| hit)
 }
 
-pub(super) async fn lookup(song: Song, route: &Value) -> Result<Option<Value>, String> {
+pub(super) async fn lookup(
+    song: Song,
+    route: &Value,
+    current: impl Fn() -> bool,
+) -> Result<Option<Value>, String> {
+    if !current() {
+        return Ok(None);
+    }
+    let youtube = music::allow("https://youtube.com", route).is_ok();
+    let soundcloud = music::fallback::enabled(route);
+    let primary = if youtube {
+        search_youtube(&song, route).await
+    } else {
+        Ok(None)
+    };
+    if !soundcloud || matches!(primary, Ok(Some(_))) || !current() {
+        return primary;
+    }
+    let wanted =
+        serde_json::json!({"artist":song.artists[0],"title":song.title,"duration":song.seconds});
+    match music::fallback::lookup(&wanted, route, false).await {
+        Ok(Some(track)) => Ok(Some(track.meta)),
+        Ok(None) => Ok(None),
+        Err(e) if !youtube => Err(e.to_string()),
+        Err(_) => primary,
+    }
+}
+
+async fn search_youtube(song: &Song, route: &Value) -> Result<Option<Value>, String> {
     let artists = song
         .artists
         .iter()
@@ -182,5 +210,5 @@ pub(super) async fn lookup(song: Song, route: &Value) -> Result<Option<Value>, S
             )
         })?
         .map_err(|err| err.to_string())?;
-    Ok(best(&song, hits, route))
+    Ok(best(song, hits, route))
 }

@@ -34,6 +34,7 @@ struct State {
     active: Option<(String, Instant)>,
     dirty: bool,
     pending: Option<login::Pending>,
+    library_access: bool,
     error: String,
 }
 
@@ -42,6 +43,7 @@ struct Tokens {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 
 fn storage_error() -> String {
@@ -59,7 +61,7 @@ fn sign_in() -> String {
 impl State {
     fn persist(&mut self, path: &Path) -> Result<(), String> {
         if self.dirty {
-            let saved = json!({"client_id":self.client_id, "refresh_token":self.refresh});
+            let saved = json!({"client_id":self.client_id, "refresh_token":self.refresh,"library_access":self.library_access});
             vault::write(path, &saved).map_err(|_| storage_error())?;
             self.dirty = false;
             self.error.clear();
@@ -103,6 +105,7 @@ impl Api {
                 {
                     state.client_id = id.to_owned();
                     state.refresh = refresh.to_owned();
+                    state.library_access = value["library_access"] == true;
                 } else {
                     state.error = storage_error();
                 }
@@ -144,6 +147,7 @@ impl Api {
         let _ = state.persist(&self.0.path);
         json!({
             "connected": !state.refresh.is_empty(),
+            "library_access":!state.refresh.is_empty() && state.library_access,
             "client_id":state.client_id,
             "redirect_uri": login::REDIRECT,
             "pending":state.pending.is_some(),
@@ -153,6 +157,11 @@ impl Api {
 
     pub fn logout(&self) -> Result<(), String> {
         let mut state = self.0.state.lock();
+        if state.pending.is_some() && !state.refresh.is_empty() {
+            // Cancelling a permission upgrade keeps the previously granted session.
+            state.pending = None;
+            return Ok(());
+        }
         vault::delete(&self.0.path).map_err(|_| storage_error())?;
         *state = State {
             generation: state.generation + 1,

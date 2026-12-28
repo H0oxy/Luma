@@ -131,7 +131,10 @@ async fn pkce_nonce_challenge_consent_restart_and_logout() {
     let auth = Url::parse(&api.login(ID).await.unwrap()).unwrap();
     assert_eq!(auth.host_str(), Some("accounts.spotify.com"));
     let fields = auth.query_pairs().into_owned().collect::<Fields>();
-    assert_eq!(fields["scope"], "playlist-read-private");
+    assert_eq!(
+        fields["scope"],
+        "playlist-read-private playlist-read-collaborative user-library-read"
+    );
     assert_eq!(fields["code_challenge_method"], "S256");
     assert!(!fields.contains_key("code_verifier"));
     let client = reqwest::Client::builder().no_proxy().build().unwrap();
@@ -152,7 +155,7 @@ async fn pkce_nonce_challenge_consent_restart_and_logout() {
     assert_eq!(result.headers()["cache-control"], "no-store");
     assert_eq!(
         saved(&dir),
-        json!({"client_id":ID,"refresh_token":"replacement"})
+        json!({"client_id":ID,"refresh_token":"replacement","library_access":true})
     );
     assert!(!api.status().to_string().contains("replacement"));
     let restarted = Api::for_test(dir.path(), &root);
@@ -211,6 +214,53 @@ async fn search_and_import_share_a_refresh_and_preserve_order_and_skips() {
     assert_eq!(refreshes.load(Ordering::Relaxed), 1);
     assert_eq!(saved(&dir)["refresh_token"], "fake-refresh");
     assert!(api.track("../tracks").await.is_err());
+}
+
+#[tokio::test]
+async fn library_and_saved_tracks_keep_offsets_and_ignore_foreign_urls() {
+    let (dir, root) = fixture(Router::new()
+        .route("/api/token",post(||async{tokens(Value::Null)}))
+        .route("/v1/me/playlists",get(|Query(fields): Query<Fields>|async move{
+            assert_eq!(fields["limit"],"50");
+            let offset=fields["offset"].parse::<usize>().unwrap();
+            Json(json!({"offset":offset,"total":4,"next":"https://untrusted.invalid/",
+                "items":[null,{"id":SONG,"name":"Night","items":{"total":12},"external_urls":{"spotify":"https://untrusted.invalid/"}}]}))
+        }))
+        .route("/v1/me/tracks",get(|Query(fields): Query<Fields>|async move{
+            let offset=fields["offset"].parse::<usize>().unwrap();
+            let mut item=track();
+            item["name"]=json!(format!("Entry {offset}"));
+            Json(json!({"offset":offset,"total":4,"items":[{"track":item},{"track":null}]}))
+        }))).await;
+    let api = connected(&dir, &root);
+    let first = api.library(0).await.unwrap();
+    assert_eq!(first["next"], 2);
+    assert_eq!(first["lists"][0]["count"], 12);
+    assert_eq!(
+        first["lists"][0]["url"],
+        format!("https://open.spotify.com/playlist/{SONG}")
+    );
+    assert!(api.library(2).await.unwrap()["next"].is_null());
+    let list = api.liked().await.unwrap();
+    assert_eq!(list.skipped, 2);
+    assert_eq!(list.songs[0].title, "Entry 0");
+    assert_eq!(list.songs[1].title, "Entry 2");
+}
+
+#[tokio::test]
+async fn cancelling_scope_upgrade_keeps_the_old_grant() {
+    let (dir, root) = fixture(Router::new()).await;
+    let api = connected(&dir, &root);
+    assert_eq!(api.status()["library_access"], false);
+    assert!(api.login("12345678901234567890123456789012").await.is_err());
+    let url = Url::parse(&api.login(ID).await.unwrap()).unwrap();
+    let fields = url.query_pairs().into_owned().collect::<Fields>();
+    assert!(fields["scope"].contains("user-library-read"));
+    assert_eq!(api.status()["pending"], true);
+    api.logout().unwrap();
+    assert_eq!(api.status()["pending"], false);
+    assert_eq!(api.status()["connected"], true);
+    assert_eq!(saved(&dir)["refresh_token"], "fake-refresh");
 }
 
 #[tokio::test]
