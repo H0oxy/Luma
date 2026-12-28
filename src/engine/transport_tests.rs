@@ -1,5 +1,8 @@
 use super::*;
 
+#[path = "transport_tests/loopback.rs"]
+mod loopback;
+
 fn playing(e: &mut Engine, origin: Origin) -> Playback {
     let item = e.entry(origin, track(1), "viewer".into());
     e.paused = false;

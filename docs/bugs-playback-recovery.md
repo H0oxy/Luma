@@ -30,6 +30,24 @@
   direction. The same fixture now parks at 10.110 s with a maximum step
   of 5 on each ramp. This measures a discontinuity on the fixture only.
 
+### Play/Pause integration checks
+
+- The web test `both Play buttons follow the paused state and the final
+  device cursor` checks the icons, the timer crossing a second boundary,
+  the displayed entry ID and both volume settings. A separate headless
+  Chrome run used the actual `/panel` in a temporary profile. A second
+  click after 20 ms kept the same playback session in the mini player.
+- Run `cargo test --locked panel_transport_keeps_one_decoder_and_one_request_credit -- --ignored --test-threads=1 --nocapture`
+  on Windows with FFmpeg and an output device. The test starts its own
+  HTTP server on loopback, uses silent WAVs and sets both player gains to
+  zero. In the three-second fixture, pausing at 2.600 s resumed at 2.700 s.
+  The viewer request received exactly 0.330 s of confirmed mirror credit
+  before resuming and completing once. The test uses a local reply channel.
+- Muted output tests kept the active Smart and ordinary overlap cursors
+  stable after the tail and resumed both mixes. The OBS test uses the real
+  sender against a private in-memory receiver. A live OBS scene and
+  subjective listening were outside these checks.
+
 ## Repeated sections could settle a partly skipped short request
 
 - **Symptom** Playing the first three seconds of a six-second request twice,

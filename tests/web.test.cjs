@@ -1336,6 +1336,36 @@ test("seek gestures never retarget the next song and ban uses the displayed iden
   assert.deepEqual(posts,[{cmd:"ban",instance:3,eid:9},{cmd:"back",instance:3,eid:9}]);
 });
 
+test("both Play buttons follow the paused state and the final device cursor",async()=>{
+  const state={instance:7,rev:0,queue:[],notices:[],paused:false,volume_self:.34,volume_stream:.89,
+    now:{eid:42,title:"Song",duration:20,elapsed:10.95,playing:true,session:3}};
+  let ms=0;
+  const {get,run,tick,posts}=await page("panel",{"/api/state":state,"/api/cmd":{ok:true}},
+    {performance:{now:()=>ms}});
+  const icon=()=>get("play-ico").firstChild.getAttribute("href");
+  assert.equal(icon(),"#i-pause");
+  await get("b-play").onclick();
+  state.paused=true;state.now.playing=false;
+  await tick();
+  assert.equal(icon(),"#i-play");
+  assert.equal(get("b-play")["aria-label"],get("mini-play")["aria-label"]);
+  // The tail crosses a second boundary after the button has changed.
+  state.now.elapsed=11.05;
+  await tick();
+  ms=2200;
+  run("go('lists');frame()");
+  assert.equal(get("np-el").textContent,"0:11");
+  await get("mini-play").onclick();
+  state.paused=false;state.now.playing=true;
+  await tick();
+  assert.equal(icon(),"#i-pause");
+  assert.equal(get("b-play")["aria-label"],get("mini-play")["aria-label"]);
+  await Promise.all([get("mini-play").onclick(),get("b-play").onclick()]);
+  assert.deepEqual(posts,Array.from({length:4},()=>({cmd:"pause",instance:7,eid:42})));
+  assert.equal(get("v-self").value,34);
+  assert.equal(get("v-stream").value,89);
+});
+
 test("the bottom player shares the timeline and monitor with Now and follows the current entry",async()=>{
   const state={instance:7,rev:0,queue:[],notices:[],volume_self:.34,volume_stream:.89,stream_device:true,
     now:{eid:42,title:"Song",artist:"Artist",url:"https://example.test/1",elapsed:75,duration:200,
