@@ -18,6 +18,35 @@ pub(in crate::engine) struct AutoMix {
 }
 
 impl AutoSource {
+    const END_LIMIT: u32 = 48;
+
+    fn ending_seek(expected: f64) -> f64 {
+        (expected - 46.).max(0.)
+    }
+
+    fn ending_duration(seek: f64, span: f64, expected: f64) -> Option<f64> {
+        if span >= f64::from(Self::END_LIMIT) {
+            return None;
+        }
+        crate::media::check_duration(seek + span, expected).ok()?;
+        Some(seek + span)
+    }
+
+    // Two adjacent planned edges can share the very same local decoder
+    // only when the ending would also have been opened at frame zero.
+    // The caller preserves the original head length for the first plan.
+    pub(super) async fn shared_ending(&mut self, expected: f64) -> Option<f64> {
+        if self.seek != 0. || expected <= 0. || Self::ending_seek(expected) != 0. {
+            return None;
+        }
+        let bytes = self.pcm.mix_window(Self::END_LIMIT).await?;
+        let (span, aligned) = crate::audio::pcm_time(bytes.len());
+        if !aligned || span <= 0. {
+            return None;
+        }
+        Self::ending_duration(self.seek, span, expected)
+    }
+
     // Background analysis and an explicit click must decode the same window.
     pub(crate) async fn window(
         mut source: Source,
@@ -29,7 +58,7 @@ impl AutoSource {
         // Two seconds of margin for rounded catalogue durations. Never
         // present a truncated download or an arbitrary middle as the end.
         let (seek, limit) = if outgoing {
-            ((expected - 46.).max(0.), 48)
+            (Self::ending_seek(expected), Self::END_LIMIT)
         } else {
             (0., 41)
         };
@@ -40,11 +69,7 @@ impl AutoSource {
             return None;
         }
         let duration = if outgoing {
-            if span >= f64::from(limit) {
-                return None;
-            }
-            check_duration(seek + span, expected).ok()?;
-            seek + span
+            Self::ending_duration(seek, span, expected)?
         } else {
             if expected > 0. {
                 check_duration(span, expected.min(f64::from(limit))).ok()?;

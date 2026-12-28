@@ -1,5 +1,6 @@
 use super::*;
 
+mod horizon;
 mod interval_queue;
 
 #[tokio::test]
@@ -108,7 +109,11 @@ async fn live_pair_priority_suppresses_only_its_pending_edge_and_generation() {
 }
 
 fn tone(hz: f32) -> Vec<u8> {
-    let count = 8000u32 * 16;
+    tone_for(hz, 16)
+}
+
+fn tone_for(hz: f32, seconds: u32) -> Vec<u8> {
+    let count = 8000u32 * seconds;
     let mut wav = b"RIFF".to_vec();
     wav.extend((36 + 2 * count).to_le_bytes());
     wav.extend(b"WAVEfmt \x10\0\0\0\x01\0\x01\0");
@@ -121,6 +126,99 @@ fn tone(hz: f32) -> Vec<u8> {
         wav.extend(((phase.sin() * 6000.) as i16).to_le_bytes());
     }
     wav
+}
+
+#[tokio::test]
+#[ignore = "Uses FFmpeg and loopback to compare shared and independent analysis windows"]
+async fn shared_short_window_preserves_both_edge_clocks() {
+    use axum::{Router, routing::get};
+    let files = Router::new()
+        .route("/one.wav", get(async || tone_for(315., 43)))
+        .route("/two.wav", get(async || tone_for(630., 43)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, files).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let cache = app.inner.lock().cache.clone();
+    let mut copies = Vec::new();
+    for name in ["one", "two"] {
+        let url = format!("http://{host}/{name}.wav");
+        let key = url_key(&url);
+        let track = music::direct::probe(&url, "").await.unwrap();
+        cache.fetch(key.clone(), Arc::new(track), 43., false);
+        copies.push(
+            tokio::time::timeout(Duration::from_secs(8), cache.wait_for_file(&key))
+                .await
+                .unwrap(),
+        );
+    }
+    serving.abort();
+    let file = &copies[0];
+    let lane = Arc::new(lane::Lane::default());
+    let [a, b] = [Arc::new(()), Arc::new(())];
+    let first = lane.register(&a, "a", || true);
+    let next = lane.register(&b, "b", || true);
+    first.acquire().await;
+    let gain = -2.0;
+    let deadline = || tokio::time::Instant::now() + Duration::from_secs(8);
+    let opening = || edge::Opening::read(file.clone(), gain);
+    let head = opening()
+        .await
+        .unwrap()
+        .finish(&first, "b", deadline())
+        .await;
+    assert_eq!(head.bytes().len(), crate::audio::pcm_bytes(41.));
+    assert_eq!(head.span, file.seconds);
+    let ordinary = opening()
+        .await
+        .unwrap()
+        .finish(&first, "absent", deadline())
+        .await;
+    assert!(head.bytes() == ordinary.bytes());
+    ordinary.pass(&first);
+    assert!(first.take(file, gain).is_none());
+    // A verified prefix acquired just before the common deadline
+    // remains usable even with a ready neighbor requesting the tail.
+    let late = opening()
+        .await
+        .unwrap()
+        .finish(&first, "b", tokio::time::Instant::now())
+        .await;
+    assert!(late.bytes() == head.bytes());
+    late.pass(&first);
+    assert!(first.take(file, gain).is_none());
+    head.pass(&first);
+    drop(first);
+    next.acquire().await;
+    let tail = next.take(file, gain).unwrap();
+    let mut changed = file.clone();
+    changed.seconds += 0.1;
+    assert!(!tail.matches(&changed, gain));
+    assert!(!tail.matches(file, gain + 0.1));
+    assert!(!tail.matches(&copies[1], gain));
+    next.share(tail);
+    let (shared, end) = edge::outgoing(&next, file.clone(), gain).await.unwrap();
+    assert!(next.take(file, gain).is_none());
+    let (separate, reference) = edge::outgoing(&next, file.clone(), gain).await.unwrap();
+    assert_eq!(end, reference);
+    assert_eq!(shared.len(), crate::audio::pcm_bytes(43.));
+    assert!(shared == separate);
+    // A valid 41 s prefix is still usable if the recording ends too
+    // early for the declared tail or if that tail has a nonzero seek.
+    let c = Arc::new(());
+    let _last = lane.register(&c, "c", || true);
+    for expected in [46., 47.] {
+        changed.seconds = expected;
+        let head = edge::Opening::read(changed.clone(), gain)
+            .await
+            .unwrap()
+            .finish(&next, "c", deadline())
+            .await;
+        assert_eq!(head.bytes().len(), crate::audio::pcm_bytes(41.));
+        head.pass(&next);
+        assert!(next.take(&changed, gain).is_none());
+    }
 }
 
 #[tokio::test]
@@ -158,7 +256,7 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.s["normalize"] = json!(false);
         let next = e.lookahead();
         e.prepare_pairs(&next[..1]);
-        // Both files exist, but the worker still has its debounce. Serving
+        // Both files exist, but the worker has not run yet. Serving
         // the passive graph must not start another task or decode a file.
         let job = e.endings.1.jobs[0].task.id();
         let pending = e.active_transition(true);
@@ -297,8 +395,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         e.orders.pop_back();
     }
     let read_side = |r: &Value| cache.file(&url_key(string(r, "url"))).unwrap();
-    let (a, t) = read(read_side(&rows[0]), 0., true).await.unwrap();
-    let (b, u) = read(read_side(&rows[1]), 0., false).await.unwrap();
+    let (a, t) = edge::read(read_side(&rows[0]), 0., true).await.unwrap();
+    let (b, u) = edge::read(read_side(&rows[1]), 0., false).await.unwrap();
     assert_eq!(ready.for_click(&a, &b, t, u).unwrap().info, ready.plan.info);
     let left = read_side(&rows[0]);
     let right = read_side(&rows[1]);
@@ -541,6 +639,12 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
     .await
     .unwrap();
     serving.abort();
+    // Hold every analysis permit until B has delivered audio. This
+    // cannot pass if opening B waits for the A→B analysis result.
+    let mut held = Vec::new();
+    for _ in 0..*crate::media::ANALYSIS_SLOTS {
+        held.push(cache.analysis_slot().await);
+    }
     {
         let mut e = app.inner.lock();
         let pid = e.lib.active.clone();
@@ -553,6 +657,7 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
         let next = e.lookahead();
         e.prepare_pairs(&next);
         assert_eq!(e.endings.1.jobs.len(), 5);
+        horizon::check_cached(&e, false);
     }
     let warm = |e: &Engine, i: usize| {
         e.prepared_mix(
@@ -564,6 +669,29 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
             },
         )
     };
+    let key = url_key(string(&rows[1], "url"));
+    let b = cache.file(&key).unwrap();
+    let source = Source {
+        track: b.track,
+        local: Some(b.path),
+        expected: b.seconds,
+        gain: 0.,
+    };
+    cache.prime(vec![crate::media::Next {
+        key: key.clone(),
+        position: 0.,
+        gain: None,
+        remote: None,
+        draining: false,
+    }]);
+    let start = tokio::time::timeout(Duration::from_secs(8), cache.prepare(&key, &source, 0.))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!start.buffered_head().is_empty());
+    assert!(warm(&app.inner.lock(), 0).is_none());
+    drop(start);
+    drop(held);
     let started = std::time::Instant::now();
     let prepared = tokio::time::timeout(Duration::from_secs(40), async {
         loop {
@@ -582,6 +710,16 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
     println!("Five cached pairs ready offline in {:?}", started.elapsed());
     {
         let mut e = app.inner.lock();
+        horizon::check_cached(&e, true);
+        assert_eq!(
+            e.endings
+                .1
+                .lane
+                .reused
+                .load(std::sync::atomic::Ordering::Relaxed),
+            4,
+            "B through E should each need just one analysis decoder"
+        );
         e.finish(true);
         e.take_next();
         assert_eq!(e.current.as_ref().unwrap().url(), string(&rows[1], "url"));
@@ -608,6 +746,7 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
     cache.invalidate(&url_key(string(&rows[2], "url")));
     {
         let e = app.inner.lock();
+        horizon::check_invalidated(&e);
         assert!(warm(&e, 1).is_none());
         assert!(warm(&e, 2).is_none());
         assert!(Arc::ptr_eq(&warm(&e, 0).unwrap(), &prepared[0]));
