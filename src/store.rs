@@ -13,6 +13,7 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
 
+mod imports;
 mod playlists;
 
 pub fn read_json(path: &Path, default: Value) -> Value {
@@ -606,6 +607,10 @@ pub struct Playlist {
     // An edit or a saved-only reorder can leave new inputs unscanned.
     #[serde(default, skip_serializing)]
     mix_pending: bool,
+    // Private recovery data belongs to the exact playlist revision on disk.
+    // Never include catalogue rows or job state in the client library view.
+    #[serde(default, skip_serializing)]
+    pub(crate) import: Option<Arc<Value>>,
 }
 
 fn mix_flag<S: serde::Serializer>(
@@ -613,6 +618,13 @@ fn mix_flag<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_bool(order.is_some())
+}
+
+pub(crate) fn row_key(track: &Value) -> &str {
+    track["row_id"]
+        .as_str()
+        .or_else(|| track["url"].as_str())
+        .unwrap_or_default()
 }
 
 pub fn track_keys(tracks: &[Value]) -> Vec<String> {
@@ -638,6 +650,24 @@ impl Playlist {
 
     pub fn smart_mix(&self) -> bool {
         self.original_order.is_some()
+    }
+
+    fn playing_slot(&self, url: &str) -> Option<usize> {
+        if url.is_empty() {
+            return None;
+        }
+        self.pos
+            .checked_sub(1)
+            .filter(|&i| self.tracks.get(i).is_some_and(|t| t["url"] == url))
+            .or_else(|| self.tracks.iter().position(|t| t["url"] == url))
+    }
+
+    pub(crate) fn preserve_mix_order(&mut self) {
+        if self.original_order.is_none() {
+            self.original_order = Some(Arc::new((0..self.tracks.len()).collect()));
+            self.mix_pending = true;
+        }
+        self.mix_version = Self::MIX_VERSION;
     }
 
     pub(crate) fn original_slots(&self) -> Option<Arc<Vec<usize>>> {
@@ -860,6 +890,7 @@ impl Library {
             pos: 0,
             source: source.into(),
             tracks: Arc::default(),
+            import: None,
             original_order: None,
             mix_version: 0,
             mix_pending: false,
@@ -877,9 +908,9 @@ impl Library {
     ) {
         let Some(p) = self.get_mut(pid) else { return };
         debug_assert_eq!(order.len(), p.tracks.len());
-        p.pos = tracks
-            .iter()
-            .position(|t| t["url"] == playing)
+        p.pos = p
+            .playing_slot(playing)
+            .and_then(|slot| order.iter().position(|&old| old == slot))
             .map(|i| i + 1)
             .or_else(|| {
                 if p.pos == 0 {
@@ -912,9 +943,7 @@ impl Library {
         };
         p.mix_pending = false;
         p.pos = p
-            .tracks
-            .iter()
-            .position(|t| t["url"] == playing)
+            .playing_slot(playing)
             .map(|i| order[i] + 1)
             .unwrap_or_else(|| {
                 if p.pos == 0 {
@@ -950,6 +979,7 @@ impl Library {
             pos: 0,
             source: String::new(),
             tracks: Arc::new(tracks),
+            import: None,
             original_order: None,
             mix_version: 0,
             mix_pending: false,
@@ -1012,6 +1042,17 @@ impl Library {
             self.active = pid.to_owned();
             self.save();
         }
+    }
+
+    pub(crate) fn find_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
+        if row.is_null() {
+            return self.find(pid, url);
+        }
+        let id = row.as_str()?;
+        self.get(pid)?
+            .tracks
+            .iter()
+            .position(|t| t["row_id"] == id && t["url"] == url)
     }
 
     pub fn find(&self, pid: &str, url: &str) -> Option<usize> {
@@ -1081,7 +1122,11 @@ impl Library {
     }
 
     pub fn remove(&mut self, pid: &str, url: &str) {
-        if let Some(i) = self.find(pid, url) {
+        self.remove_row(pid, url, &Value::Null);
+    }
+
+    pub(crate) fn remove_row(&mut self, pid: &str, url: &str, row: &Value) {
+        if let Some(i) = self.find_row(pid, url, row) {
             let p = self.get_mut(pid).unwrap();
             Arc::make_mut(&mut p.tracks).remove(i);
             if p.tracks.len() < 2 {
@@ -1110,17 +1155,18 @@ impl Library {
         if from == to || from >= n || to >= n {
             return;
         }
-        let next = p.tracks[p.pos % n]["url"].clone();
+        let next = row_key(&p.tracks[p.pos % n]).to_owned();
+        let playing = p
+            .playing_slot(playing_url)
+            .map(|i| row_key(&p.tracks[i]).to_owned());
         let tracks = Arc::make_mut(&mut p.tracks);
         let item = tracks.remove(from);
         tracks.insert(to, item);
         // Follow the playing track in the new order, otherwise preserve the previous next item.
-        p.pos = p
-            .tracks
-            .iter()
-            .position(|t| t["url"] == playing_url)
+        p.pos = playing
+            .and_then(|key| p.tracks.iter().position(|t| row_key(t) == key))
             .map(|i| i + 1)
-            .or_else(|| p.tracks.iter().position(|t| t["url"] == next))
+            .or_else(|| p.tracks.iter().position(|t| row_key(t) == next))
             .unwrap_or(0);
         self.changed.insert(pid.to_owned());
         self.save();

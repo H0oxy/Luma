@@ -296,7 +296,8 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
         processed: 5,
         matched: 4,
         result: None,
-        task: task.abort_handle(),
+        task: Some(task.abort_handle()),
+        progress: Default::default(),
     });
     let current = state.progress(&json!({"cmd":"spotify_progress"})).0;
     assert_eq!(current["job"], "job1");

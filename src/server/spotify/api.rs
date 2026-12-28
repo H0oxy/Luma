@@ -2,7 +2,7 @@
 use super::valid_id;
 use crate::i18n::text;
 use reqwest::StatusCode;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod authorization;
@@ -11,7 +11,7 @@ mod tests;
 
 pub(super) use authorization::Api;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Song {
     pub id: String,
     pub title: String,
@@ -19,7 +19,7 @@ pub(super) struct Song {
     pub seconds: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Playlist {
     pub title: String,
     pub songs: Vec<Song>,

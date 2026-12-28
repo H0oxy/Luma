@@ -78,8 +78,8 @@ and a repeated click. Service fixtures verify the count and empty rows.
 The picker reused the normal add action and opened the current playlist
 to display progress. An empty destination could then inherit the imported
 name and source. The dialog now owns progress and passes an explicit
-destination. Creating a collection and adding its first tracks share one
-save. Tests cover a previously empty library, separate and merged selections,
+destination. The destination is now visible before the first track arrives.
+Tests cover a previously empty library, separate and merged selections,
 appending without renaming, cancellation and opening a result by choice.
 
 ## The import picker overflowed the dock or lost its progress
@@ -102,3 +102,26 @@ pending attempt and recheck the session after reading the liked count.
 Reject malformed Yandex Music likes without panicking. Refresh destinations
 when the local library changes and require a new choice after deletion.
 Local API fixtures and panel tests cover these races and damaged credentials.
+
+## A slow lookup or a restart could hide the entire import
+
+Previously an ordered stream held later matches behind an earlier slow one.
+The final write ran only after every lookup finished. An application exit
+lost all unfinished work, and two occurrences of the same recording were
+collapsed. The [import worker](playlist-imports.md#checkpoints) now saves
+finished slots independently in source order. The player and panel use a
+row ID alongside the URL when handling an imported occurrence.
+
+An isolated A/B/C fixture holds B, verifies A and C on disk and reopens the
+same profile. Retrying twice keeps one C and fills the gap with B. Other
+tests cover a failed index write, a deleted target, route changes, repeated
+Mix cues, partial batch failures, stop-list filtering and cancellation.
+Panel tests browse away during a pending import and move a repeated entry.
+
+## Restarting during a catalogue read could replace a manual name
+
+The recovery path initially treated the current playlist name as the
+automatic placeholder. Persist the original placeholder independently
+and replace it only if the name still matches. Leave an existing empty
+playlist unchanged until a row is ready. A regression test renames the
+destination, reopens the profile and delivers a different source title.

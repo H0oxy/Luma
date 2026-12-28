@@ -67,8 +67,9 @@ async fn public_metadata_skips_sign_in_and_rejects_mismatched_lists() {
     .await;
     assert!(api.read(&Source::Likes).await.is_err());
     let list = api.read(&Source::Shared("lk.123".into())).await.unwrap();
-    assert_eq!(list.songs.len(), 1);
-    assert_eq!(list.skipped, 2);
+    assert_eq!(list.songs.len(), 2);
+    assert_eq!(list.songs[0].id, list.songs[1].id);
+    assert_eq!(list.skipped, 1);
     assert_eq!(list.songs[0].title, "Test (Live)");
     assert_eq!(list.songs[0].seconds, 152.35);
     assert!(
@@ -167,7 +168,7 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
         App,
         server::{
             Server,
-            spotify::{Destination, Import, Job, run},
+            spotify::{Destination, Import, Job, progressive::run},
         },
     };
     let api = fixture(
@@ -210,7 +211,8 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
             processed: 0,
             matched: 0,
             result: None,
-            task: task.abort_handle(),
+            task: Some(task.abort_handle()),
+            progress: Default::default(),
         };
         let items = |s: &str| Import::Yandex(api.clone(), Source::Shared(s.to_owned()));
         let groups = if merge {
@@ -239,9 +241,9 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
                 .get("import_job")
                 .is_none()
         );
-        for group in groups {
-            run(&server, "batch", &route, group, lookup).await;
-        }
+        run(&server, "batch", &route, Some(groups), lookup)
+            .await
+            .unwrap();
         let status = server.spotify.progress(&json!({"job":"batch"})).0;
         assert_eq!(status["done"], true);
         assert!(status["current"].is_null());

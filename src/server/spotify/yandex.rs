@@ -338,9 +338,10 @@ impl Api {
             }
             order.push(key);
         }
+        let mut seen = std::collections::HashSet::new();
         let pending: Vec<_> = order
             .iter()
-            .filter(|k| !tracks.contains_key(*k))
+            .filter(|k| !tracks.contains_key(*k) && seen.insert(*k))
             .cloned()
             .collect();
         for batch in pending.chunks(100) {
@@ -359,7 +360,7 @@ impl Api {
         }
         let songs: Vec<_> = order
             .into_iter()
-            .filter_map(|k| tracks.remove(&k))
+            .filter_map(|k| tracks.get(&k).cloned())
             .collect();
         Ok(Playlist {
             title: title.into(),

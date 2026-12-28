@@ -132,7 +132,7 @@ struct Server {
 impl Server {
     fn new(app: App) -> Self {
         Self {
-            spotify: spotify::State::default(),
+            spotify: spotify::State::restore(&app),
             previews: Default::default(),
             app,
             save_scheduled: Arc::default(),
@@ -1407,7 +1407,7 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
             )));
         }
         "pl_shuffle" => e.lib.shuffle(&pid),
-        "pl_remove" => e.lib.remove(&pid, text(&d["url"])),
+        "pl_remove" => e.lib.remove_row(&pid, text(&d["url"]), &d["row_id"]),
         "bl_add" | "bl_remove" => {
             if !e.s["blacklist"].is_array() {
                 return Err(StatusCode::BAD_REQUEST);
@@ -1509,7 +1509,11 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         let Some(meta) = e
             .lib
             .get(text(id))
-            .and_then(|p| p.tracks.iter().find(|t| t["url"] == source))
+            .and_then(|p| {
+                p.tracks.iter().find(|t| {
+                    t["url"] == source && (d["row_id"].is_null() || d["row_id"] == t["row_id"])
+                })
+            })
             .cloned()
         else {
             return error(crate::i18n::text(
@@ -1530,6 +1534,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
             "Плейлист не найден",
             "Playlist not found.",
         ));
+    }
+    if !queue && d.get("search_id").is_none() && spotify::playlist_link(source) {
+        return spotify::start_link(server, pid, source, settings);
     }
     let track = match server.selected_track(&d["search_id"], source, &settings) {
         Some(track) => Some(track),
@@ -1574,6 +1581,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
             return error(reason);
         }
         return response(e.enqueue_manual(tracks.pop().unwrap()));
+    }
+    if items.2 && !items.1.is_empty() {
+        return spotify::direct(server, pid, source, current, items);
     }
     apply_listing(app, pid, source, settings, items)
 }

@@ -67,14 +67,16 @@ that opening a browser search requires an explicit click.
 ## Matching and limitations
 
 Each import has an ID, progress and cancellation. Up to two concurrent
-lookups yield results in playlist order. Check the primary
+lookups can finish out of order. Check the primary
 artist, title, version markers and duration. Prefer a matching channel,
 official audio and closer timing. When YouTube is disabled or has no match, try SoundCloud if enabled.
 Only matched YouTube or SoundCloud recordings go into
 the normal library or queue. Audio analysis and playback use that actual
 recording, which can differ from the Spotify edition. Recheck the target,
-source settings and block list at commit. A nonempty destination gets a
-new collection. Repeated recordings follow normal deduplication.
+source settings and block list at commit. An explicit append keeps the
+destination name and source. [Progressive imports](playlist-imports.md)
+preserve original slots and repeated recordings while sharing each
+catalogue lookup. Ordinary single-track adds keep their duplicate check.
 
 No Spotify stream is downloaded or processed. Review [Spotify developer
 terms](https://developer.spotify.com/terms) and [platform policy](https://developer.spotify.com/policy)
@@ -112,8 +114,8 @@ The export contains track credits, IDs, durations, overlap times, row
 speeds, beat matching and an optional preset identifier. Try saved timing
 first and automatic timing when unavailable. Never export credentials,
 audio, stream links or the raw client response. An unsupported row breaks
-the pair. Preserve order and match IDs and adjacent original slots after
-deduplication and missing recordings. Toggling Smart mix restores this
+the pair. Preserve repeated slots and match IDs only for adjacent original
+slots, even if a recording was unavailable. Toggling Smart mix restores this
 order without a second scan.
 
 A reference is an optional candidate. Compare it to the local render at

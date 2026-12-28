@@ -819,7 +819,11 @@ impl Engine {
 
     fn next_playlist_entry(&mut self, pid: &str, index: usize) -> Option<Entry> {
         let mut item = self.playlist_entry(pid, index)?;
-        if let Some(point) = self.earlier.get(item.url()).filter(|p| p.pid == pid) {
+        if let Some(point) = self
+            .earlier
+            .get(store::row_key(&item.meta))
+            .filter(|p| p.pid == pid)
+        {
             item.resume_at = point.at;
             item.heard = point.heard;
             item.gain = point.gain;
@@ -831,7 +835,7 @@ impl Engine {
 
     fn select_entry(&mut self, e: Entry, pos: f64) {
         if let Origin::Playlist(id) = &e.origin
-            && let Some(i) = self.lib.find(id, e.url())
+            && let Some(i) = self.lib.find_row(id, e.url(), &e.meta["row_id"])
         {
             self.lib.set_pos(id, i + 1);
         }
@@ -933,12 +937,15 @@ impl Engine {
         };
         if let Some((song, _)) = &self.resume
             && (!matches!(&song.origin, Origin::Playlist(id) if id == &p.id)
-                || !p.tracks.iter().any(|t| t["url"] == song.url()))
+                || !p
+                    .tracks
+                    .iter()
+                    .any(|t| store::row_key(t) == store::row_key(&song.meta)))
         {
             self.resume = None;
         }
         if !self.earlier.is_empty() {
-            let urls: HashSet<_> = p.tracks.iter().map(|t| string(t, "url")).collect();
+            let urls: HashSet<_> = p.tracks.iter().map(store::row_key).collect();
             self.earlier
                 .retain(|url, point| point.pid == p.id && urls.contains(url.as_str()));
         }
@@ -952,13 +959,14 @@ impl Engine {
             self.select_entry(o, at);
         } else if let Some((pl, i)) = self.lib.peek() {
             let pid = pl.id.clone();
-            let url = string(&pl.tracks[i], "url");
+            let row = store::row_key(&pl.tracks[i]);
             if let Some((e, at)) = self.resume.take_if(|(e, _)| {
-                e.url() == url && matches!(&e.origin, Origin::Playlist(id) if id == &pid)
+                store::row_key(&e.meta) == row
+                    && matches!(&e.origin, Origin::Playlist(id) if id == &pid)
             }) {
                 self.select_entry(e, at);
             } else if let Some(e) = self.next_playlist_entry(&pid, i) {
-                self.earlier.remove(e.url());
+                self.earlier.remove(store::row_key(&e.meta));
                 let at = e.resume_at;
                 self.select_entry(e, at);
             }
@@ -984,7 +992,7 @@ impl Engine {
     fn predict_song(&mut self, pid: &str, index: usize) -> Option<Entry> {
         if let Some((song, at)) = &self.resume
             && matches!(&song.origin, Origin::Playlist(id) if id == pid)
-            && song.url() == string(self.lib.get(pid)?.tracks.get(index)?, "url")
+            && store::row_key(&song.meta) == store::row_key(self.lib.get(pid)?.tracks.get(index)?)
         {
             let mut item = song.clone();
             item.resume_at = *at;
@@ -1402,7 +1410,7 @@ impl Engine {
                     if restart_personal
                         && (self.personal_start() < self.orders.len()
                             || *pid != self.lib.active
-                            || self.lib.find(pid, e.url()).is_none()) =>
+                            || self.lib.find_row(pid, e.url(), &e.meta["row_id"]).is_none()) =>
                 {
                     // A playlist resume would run after every manual addition
                     // or disappear altogether if the playlist had changed.
@@ -1410,7 +1418,7 @@ impl Engine {
                 }
                 Origin::Playlist(pid) => {
                     if *pid == self.lib.active
-                        && let Some(index) = self.lib.find(pid, e.url())
+                        && let Some(index) = self.lib.find_row(pid, e.url(), &e.meta["row_id"])
                     {
                         self.lib.set_pos(pid, index);
                         let at = if at > 3. { at - 1. } else { 0. };
@@ -1420,7 +1428,7 @@ impl Engine {
                             && *pid == self.lib.active
                         {
                             self.earlier.insert(
-                                prior.url().to_owned(),
+                                store::row_key(&prior.meta).to_owned(),
                                 PlaylistPosition {
                                     pid: pid.clone(),
                                     at,
@@ -1595,7 +1603,7 @@ impl Engine {
         let mut result = json!({});
         // Keep old clients working, but never play a stale row index if a URL was supplied.
         let track_index = |field: &str| match d["url"].as_str() {
-            Some(url) => self.lib.find(&pid, url),
+            Some(url) => self.lib.find_row(&pid, url, &d["row_id"]),
             None => d[field].as_u64().map(|n| n as usize),
         };
         match cmd {
@@ -1750,8 +1758,14 @@ impl Engine {
                         "The playlist queue has changed",
                     ));
                 };
-                let index = |field: &str| urls.iter().position(|u| *u == d[field]);
-                let (Some(from), Some(target)) = (index("url"), index("target")) else {
+                let index = |field: &str, id: &str| {
+                    self.lib.upcoming().zip(urls).position(|(t, u)| {
+                        *u == d[field] && (d[id].is_null() || d[id] == t["row_id"])
+                    })
+                };
+                let (Some(from), Some(target)) =
+                    (index("url", "row_id"), index("target", "target_row"))
+                else {
                     return Some(error(
                         "Трека нет в очереди плейлиста",
                         "The track is not in the playlist queue",
@@ -1774,7 +1788,10 @@ impl Engine {
                     .map(Entry::url)
                     .unwrap_or_default();
                 let to = if let Some(target) = d.get("target") {
-                    let Some(j) = target.as_str().and_then(|u| self.lib.find(&pid, u)) else {
+                    let Some(j) = target
+                        .as_str()
+                        .and_then(|u| self.lib.find_row(&pid, u, &d["target_row"]))
+                    else {
                         return Some(error("Плейлист уже изменился", "The playlist has changed"));
                     };
                     move_to(from, j, d["after"] == true)
@@ -1856,6 +1873,9 @@ impl Engine {
             }
             if let Origin::Playlist(pid) = &e.origin {
                 view["playlist_id"] = json!(pid);
+                if let Some(id) = e.meta.get("row_id") {
+                    view["row_id"] = id.clone();
+                }
                 // The cursor follows the playing song even when Smart mix
                 // is toggled mid-track. Never scan the list on each tick.
                 if let Some(p) = playlist.filter(|p| p.smart_mix())
@@ -1990,8 +2010,12 @@ impl Engine {
             .lib
             .upcoming()
             .map(|t| {
-                json!({"url":t["url"], "title":t["title"], "artist":t["artist"],
-                "thumbnail":t["thumbnail"], "duration":t["duration"]})
+                let mut row = json!({"url":t["url"], "title":t["title"], "artist":t["artist"],
+                "thumbnail":t["thumbnail"], "duration":t["duration"]});
+                if let Some(id) = t.get("row_id") {
+                    row["row_id"] = id.clone();
+                }
+                row
             })
             .collect();
         let next = upcoming

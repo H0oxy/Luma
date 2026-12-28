@@ -7,7 +7,6 @@ use super::{
 use crate::i18n::text;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::collections::HashMap;
 
 const MAX_ITEMS: usize = 2000;
 
@@ -45,7 +44,7 @@ struct Transition {
 pub(super) struct Import {
     pub id: String,
     pub list: Playlist,
-    pub rows: HashMap<String, Value>,
+    pub rows: Vec<Value>,
 }
 
 fn invalid() -> String {
@@ -74,7 +73,7 @@ pub(super) fn parse(data: &Value) -> Result<Import, String> {
     {
         return Err(invalid());
     }
-    let mut rows = HashMap::new();
+    let mut rows = Vec::with_capacity(tracks.len());
     let mut transitions = 0;
     for (i, row) in tracks.iter().enumerate() {
         if !valid_id(&row.id)
@@ -103,9 +102,8 @@ pub(super) fn parse(data: &Value) -> Result<Import, String> {
                 "speed_a":t.item_speed_a,"speed_b":t.item_speed_b});
             transitions += 1;
         }
-        // The library keeps the first occurrence of each recording. Slot numbers
-        // prevent the later occurrence's join from moving to the first one.
-        rows.entry(row.id.clone()).or_insert(attrs);
+        // A repeated recording can have different cues on each occurrence.
+        rows.push(attrs);
     }
     if transitions == 0 {
         return Err(invalid());
@@ -151,7 +149,8 @@ mod tests {
     #[test]
     fn only_the_original_neighbor_gets_a_reference() {
         let mix = parse(&export()).unwrap();
-        let row = |id: &str| json!({"spotify_mix":mix.rows[id]});
+        let row =
+            |id: &str| json!({"spotify_mix":mix.rows.iter().find(|r| r["id"] == id).unwrap()});
         assert!(Reference::pair(&row(A), &row(B)).is_some());
         assert!(Reference::pair(&row(A), &row(C)).is_none());
         assert!(Reference::pair(&row(B), &row(A)).is_none());
@@ -183,11 +182,8 @@ mod tests {
         data["tracks"] = json!(tracks);
         let mix = parse(&data).unwrap();
         assert_eq!(mix.list.songs.len(), 840);
-        assert_eq!(
-            mix.rows[&format!("{:022}", 499)]["next"]["to"],
-            format!("{:022}", 500)
-        );
-        assert_eq!(mix.rows[&format!("{:022}", 839)]["slot"], 839);
+        assert_eq!(mix.rows[499]["next"]["to"], format!("{:022}", 500));
+        assert_eq!(mix.rows[839]["slot"], 839);
     }
 
     #[tokio::test]
@@ -197,8 +193,9 @@ mod tests {
         let bytes = std::fs::read(path).unwrap();
         let data = serde_json::from_slice(&bytes).unwrap();
         let mixed = parse(&data).unwrap();
-        let mut rows: Vec<_> = mixed.rows.into_values().collect();
-        rows.sort_by_key(|r| r["slot"].as_u64());
+        let mut rows = mixed.rows;
+        let mut ids = std::collections::HashSet::new();
+        rows.retain(|row| ids.insert(row["id"].clone()));
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = App::new(dir.path());
         let mut e = app.inner.lock();
@@ -233,7 +230,7 @@ mod tests {
             let tracks = [A, B, C].map(|id| {
                 json!({
                     "url":format!("https://example.test/{id}"),"duration":180,"title":"Track",
-                    "spotify_mix":mix.rows[id]
+                    "spotify_mix":mix.rows.iter().find(|r| r["id"] == id).unwrap()
                 })
             });
             assert_eq!(e.lib.add(&pid, tracks.into()), 3);

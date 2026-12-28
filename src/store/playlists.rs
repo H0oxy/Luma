@@ -55,6 +55,8 @@ struct Contents<'a> {
     mix_version: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     mix_pending: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    import: Option<&'a Value>,
 }
 
 fn check_order(list: &Playlist) -> Result<()> {
@@ -218,6 +220,10 @@ pub(super) struct Pending {
 }
 
 pub(super) fn prepare(lib: &Library, path: &Path) -> Result<Pending> {
+    prepare_snapshot(lib, path, false)
+}
+
+pub(super) fn prepare_snapshot(lib: &Library, path: &Path, sync: bool) -> Result<Pending> {
     let dir = folder(path);
     if path.try_exists()? {
         check_path(path, false)?;
@@ -264,10 +270,11 @@ pub(super) fn prepare(lib: &Library, path: &Path) -> Result<Pending> {
                 original_order: p.original_order.as_deref().map(Vec::as_slice),
                 mix_version: p.smart_mix().then_some(p.mix_version),
                 mix_pending: (p.smart_mix() && p.mix_pending).then_some(true),
+                import: p.import.as_deref(),
             };
             let temp = prepare_json(&dir.join(&file), &data, CompactFormatter)?;
             // The very first index replaces the original monolithic library.
-            if lib.files.is_empty() {
+            if sync || lib.files.is_empty() {
                 temp.as_file().sync_all()?;
             }
             // Windows finalizes the write timestamp when the writer closes.
@@ -290,8 +297,12 @@ pub(super) fn prepare(lib: &Library, path: &Path) -> Result<Pending> {
             },
         );
     }
+    let index = prepare_json(path, &index, CompactFormatter)?;
+    if sync {
+        index.as_file().sync_all()?;
+    }
     Ok(Pending {
-        index: prepare_json(path, &index, CompactFormatter)?,
+        index,
         writes,
         files,
     })

@@ -754,3 +754,84 @@ test("A read-only 840-track Mix exports every available pair including page boun
   await p.submit(d.copied[0],false,null);
   assert.equal(p.calls[0].mix.tracks.length,840);
 });
+
+test("the saved counter, preview and live destination follow disk publications, never lookup counts",async()=>{
+  let end = false;
+  const p=panel(r=>{
+    if (r.cmd==="spotify_progress") return end
+      ? {ok:true,done:true,result:{ok:true,pid:"target",added:3,found:3,name:"Set"}}
+      : {ok:true,done:false,pid:"target",name:"Set",saved:2,processed:3,matched:3,total:4,failed:1,
+        current:"Artist — B",preview:[{title:"A"},{artist:"Artist",title:"<C>"}]};
+    throw new Error(r.cmd);
+  });
+  await p.run('Spotify.restore({job:"durable",service:"spotify"})');
+  assert.equal(p.get("import-strip-count").textContent,"2 / 4");
+  assert.equal(p.get("import-strip-meter").value,2);
+  assert.equal(p.get("import-progress").children[0].children[1].value,2);
+  assert.match(p.get("import-progress").children[0].children[0].textContent,/Сохранено 2 из 4.*Ошибок.*1/);
+  assert.equal(p.get("import-saved").children[1].children[1].text,"Artist — <C>");
+  assert.deepEqual(p.opened,[]);
+  p.get("import-strip").onclick();
+  await p.get("import-open").onclick();
+  assert.deepEqual(p.opened,["target"]);
+  p.ctx.viewPl="two";
+  end=true;
+  assert.deepEqual([...p.timers.keys()],[250]);
+  await p.timers.get(250)();
+  assert.deepEqual(p.opened,["target"]);
+  assert.deepEqual(p.commits,[]);
+  assert.equal(p.ctx.viewPl,"two");
+  assert.equal(p.get("import-strip").classList.hidden,true);
+});
+
+test("reopening a stopped import waits for a click and retries only the same job once",async()=>{
+  let running=false, resolve;
+  const p=panel(r=>{
+    if(r.cmd==="spotify_resume") return new Promise(done=>{resolve=done;});
+    if(r.cmd==="spotify_progress") return running
+      ? {ok:true,done:true,job:r.job,result:{ok:true,pid:"target",name:"ABC",added:3,found:3}}
+      : {ok:true,done:true,job:r.job,resumable:true,pid:"target",name:"ABC",saved:2,total:3,
+        preview:[{title:"A"},{title:"C"}],result:{ok:false,error:"Interrupted"}};
+    throw new Error(r.cmd);
+  });
+  for(let i=0;i<3;i++)await p.run('Spotify.restore({job:"stable",service:"yandex",paused:true})');
+  assert.equal(p.calls.length,1);
+  assert.equal(p.timers.size,0);
+  assert.ok(!p.get("spotify-login").open);
+  assert.equal(p.get("import-strip-count").textContent,"2 / 3");
+  p.get("import-strip").onclick();
+  assert.equal(p.get("import-recovery").classList.hidden,false);
+  assert.match(p.get("import-summary").textContent,/Interrupted.*2.*3/);
+  const retry=p.get("import-resume").onclick();
+  await p.get("import-resume").onclick();
+  assert.deepEqual(p.calls.at(-1),{cmd:"spotify_resume",instance:39,job:"stable"});
+  assert.equal(p.calls.length,2);
+  running=true;
+  resolve({ok:true,job:"stable"});
+  await retry;
+  assert.equal(p.get("import-recovery").classList.hidden,true);
+  assert.equal(p.get("import-summary").textContent,"Импорт завершён");
+  assert.deepEqual(p.opened,[]);
+});
+
+test("cancel keeps the saved preview and finishing without pending rows does not import again",async()=>{
+  let kept=false;
+  const p=panel(r=>{
+    if(r.cmd==="spotify_cancel") return {ok:true,done:true,resumable:true,pid:"p",saved:1,total:8,
+      result:{ok:false,error:"Stopped"},preview:[{title:"First"}]};
+    if(r.cmd==="spotify_keep") {kept=true;return {ok:true,job:"s"};}
+    if(r.cmd==="spotify_progress")return kept ? {ok:true,done:true,result:{ok:true,kept:true}} :
+      {ok:true,done:false,pid:"p",name:"A",saved:1,total:8};
+    throw new Error(r.cmd);
+  });
+  await p.run('Spotify.watch({job:"s",service:"link"},"link","mix",39)');
+  p.get("import-strip").onclick();
+  await p.get("import-progress").children[1].onclick();
+  assert.equal(p.get("import-saved").children.length,1);
+  assert.equal(p.get("import-recovery").classList.hidden,false);
+  await p.get("import-keep").onclick();
+  assert.match(p.get("import-summary").textContent,/остались/);
+  assert.equal(p.get("import-recovery").classList.hidden,true);
+  assert.deepEqual(p.calls.map(c=>c.cmd),["spotify_progress","spotify_cancel","spotify_keep","spotify_progress"]);
+  assert.deepEqual(p.opened,[]);
+});

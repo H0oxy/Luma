@@ -7,7 +7,7 @@ const Spotify = (() => {
   const lanes = [];
   const L = (ru,en) => PanelI18n.lang==="en" ? en : ru;
   const mixLimit = 1024*1024;
-  let authRevision = 0, authTimer, retryHint, task, finishedJob;
+  let authRevision = 0, authTimer, retryHint, task, parked, finishedJob;
   const visible = (el, yes) => el.classList.toggle("hidden", !yes);
   function message(el, format, tone = "") {
     el.className = "status " + tone;
@@ -28,9 +28,12 @@ const Spotify = (() => {
     if (dialogOpen()) destinations();
     translatePicker?.();
     task?.translate?.();
+    parked?.translate?.();
   }
 
-  const serviceName = service => service === "yandex" ? tr("Яндекс Музыка") : "Spotify";
+  const serviceName = service => service === "link" ? L("Плейлист по ссылке","Playlist link") :
+    service === "yandex" ? tr("Яндекс Музыка") : "Spotify";
+  const serviceIcon = service => service === "link" ? "note" : service === "yandex" ? "yandex-music" : "spotify";
 
   function destinations(reset = false) {
     const lists = lib?.lists || [];
@@ -118,7 +121,7 @@ const Spotify = (() => {
       visible($("import-retry"),true);
       return message(status,() => r.error || tr("Не получилось"),"err");
     }
-    if (!task && r.import_job && r.import_job.job !== finishedJob) return restore(r.import_job);
+    if (!task && r.import_job && !r.import_job.paused && r.import_job.job !== finishedJob) return restore(r.import_job);
     if (!$("import-url").value) $("import-by-link").open = !r.connected && !r.pending;
     visible($(provider+"-ready"),r.connected);
     visible($("import-ready"),r.connected && !r.pending && !r.error);
@@ -235,16 +238,19 @@ const Spotify = (() => {
 
   function compact(entry, data = {}) {
     const strip = $("import-strip");
-    const page = data.collections > 1 ? " · "+(data.finished + 1)+"/"+data.collections : "";
+    const page = data.collections > 1 ? " · "+Math.min(data.finished + 1,data.collections)+"/"+data.collections : "";
     const song = data.error || data.current || (data.total ? data.title : "") || tr("Загружаю список треков…");
-    text("import-strip-label",tr("Импорт")+" · "+serviceName(entry.service)+page);
-    text("import-strip-song",song);
-    $("import-strip-song").title = song;
-    text("import-strip-count",data.total ? data.processed+" / "+data.total : "");
+    const heading = data.resumable ? L("Продолжить импорт","Resume import") : tr("Импорт");
+    const now = data.resumable ? data.name || data.result?.error || song : song;
+    text("import-strip-label",heading+" · "+serviceName(entry.service)+page);
+    text("import-strip-song",now);
+    $("import-strip-song").title = now;
+    const count = data.saved ?? data.processed;
+    text("import-strip-count",data.total ? count+" / "+data.total : "");
     const bar = $("import-strip-meter");
     if (data.total) {
       bar.max = data.total;
-      bar.value = data.processed;
+      bar.value = count;
     } else {
       bar.removeAttribute?.("value");
     }
@@ -254,9 +260,21 @@ const Spotify = (() => {
   // Player snapshots only advertise an active picker job. Reuse its polling
   // loop after a dock reload without opening a dialog or repeating the import.
   function restore(job) {
+    if (parked && !job?.job && !task) {
+      parked = null;
+      visible($("import-strip"),false);
+    }
     if (!job?.job || task || finishedJob === job.job || S?.instance == null) return;
+    if (job.paused && (parked?.job === job.job || dialogOpen())) return;
     const entry = {instance:S.instance,service:job.service,job:job.job,dialog:true};
     beginDialog(entry,dialogOpen());
+    return follow(entry);
+  }
+
+  function watch(reply,input,origin,instance) {
+    if (instance !== S?.instance || task?.job === reply.job) return;
+    const entry = {instance,input,origin,service:reply.service,job:reply.job,dialog:true,collection:true};
+    beginDialog(entry,false);
     return follow(entry);
   }
 
@@ -274,12 +292,15 @@ const Spotify = (() => {
     clearTimeout(authTimer);
     $("yandex-token").value = "";
     task = entry;
+    parked = null;
+    visible($("import-live"),false);
+    visible($("import-recovery"),false);
     message($("import-summary"),() => "");
     $("import-results").replaceChildren();
     visible($("import-again"),false);
     $("import-progress").replaceChildren(h("progress",{"aria-label":tr("Импорт плейлиста")}));
     visible($("import-progress"),true);
-    const mark = entry.service === "yandex" ? "yandex-music" : "spotify";
+    const mark = serviceIcon(entry.service);
     $("import-job-title").replaceChildren(icon(mark),serviceName(entry.service));
     $("import-strip-mark").replaceChildren(icon(mark));
     if (open) showJob();
@@ -288,11 +309,13 @@ const Spotify = (() => {
 
   function finishDialog(entry,reply,result) {
     visible($("import-strip"),false);
+    visible($("import-live"),false);
+    visible($("import-recovery"),false);
     if (reply.done) finishedJob = entry.job;
     const rows = reply.reports || [{...result,skipped:reply.skipped || 0}];
     const saved = rows.filter(row => row.ok && row.added > 0).length;
-    const complete = result.ok && (saved === rows.length || !!entry.destination);
-    const summary = () => reply.reports
+    const complete = result.ok && (result.kept || saved === rows.length || !!entry.destination);
+    const summary = () => result.kept ? L("Сохранённые треки остались в плейлисте.","Saved tracks are still in the playlist.") : reply.reports
       ? (result.error ? result.error+" " : "") + tr("Сохранено плейлистов — {0} из {1}",saved,reply.collections)
       : result.error || (saved ? tr("Импорт завершён") : tr("Новых треков нет"));
     if (saved) {
@@ -301,12 +324,21 @@ const Spotify = (() => {
     }
     if (!dialogOpen()) {
       const name = !reply.reports && saved && result.name ? " · "+result.name : "";
-      return toast(summary()+name);
+      const count = reply.saved != null && !reply.reports && !result.kept ? " · "+savedCount(reply) : "";
+      const extra = (result.truncated ? " · "+tr("Обработаны только первые 500 треков. ") : "")
+        + (result.filling ? tr(". Названия {0} треков подтянутся в фоне",result.filling) : "");
+      return toast(summary()+name+count+extra);
     }
     message($("import-summary"),summary,complete ? "ok" : "err");
+    renderReports(entry,reply,rows);
+    visible($("import-again"),true);
+  }
+
+  function renderReports(entry,reply,rows) {
     const results = $("import-results");
+    results.replaceChildren();
     for (const [index,row] of rows.entries()) {
-      if (!reply.reports && !row.ok) continue;
+      if ((!reply.reports && !row.ok) || row.kept) continue;
       const title = row.name || row.title || tr("Плейлист {0} из {1}",index+1,rows.length);
       const open = () => {
         if (S?.instance !== entry.instance) return;
@@ -317,11 +349,13 @@ const Spotify = (() => {
       const detail = row.error || tr("Добавлено {0} из {1}",row.added,(row.found ?? row.added) + (row.skipped || 0))
         + (duplicates > 0 ? tr(", {0} уже были",duplicates) : "")
         + (row.banned ? tr(", {0} в чёрном списке",row.banned) : "")
+        + (row.truncated ? " · "+tr("Обработаны только первые 500 треков. ") : "")
+        + (row.filling ? tr(". Названия {0} треков подтянутся в фоне",row.filling) : "")
+        + (row.mix_pairs != null ? " · "+L("Пар с разметкой Mix — ","Pairs with Mix timing — ")+row.mix_pairs : "")
         + (row.public_card ? " · "+tr("В открытой карточке может быть только часть списка. ") : "");
-      results.append(h("li",{},row.ok && row.pid ? h("button",{onclick:open},title,icon("right")) : title,
+      results.append(h("li",{},row.pid ? h("button",{onclick:open},title,icon("right")) : title,
         h("small",{class:row.ok ? "" : "err",text:detail})));
     }
-    visible($("import-again"),true);
   }
 
   async function importFromDialog(raw,urls,merge = false) {
@@ -348,7 +382,7 @@ const Spotify = (() => {
       ? await request(instance,"batch",{urls,merge},service)
       : await request(instance,"import",{url,destination,merge},service);
     if (task !== entry || instance !== S?.instance) return;
-    if (r.ok && r.job) return follow({...entry,job:r.job});
+    if (r.ok && r.job) return follow({...entry,job:r.job,collection:r.collection});
     task = null;
     visible($("import-progress"),false);
     if (r.login_required && dialogOpen()) {
@@ -468,11 +502,11 @@ const Spotify = (() => {
     $("import-link").onclick = () => importFromDialog($("import-url").value);
     $("import-url").onkeydown = e => { if (e.key === "Enter") $("import-link").click(); };
     $("spotify-close").onclick = () => $("spotify-login").close();
-    $("import-strip").onclick = () => { if (task?.dialog) showJob(); };
+    $("import-strip").onclick = () => { if (task?.dialog || parked) showJob(); };
     $("spotify-login").addEventListener("close",() => {
       if (dialogOpen()) return;
       clearAccount();
-      visible($("import-strip"),!!task?.dialog);
+      visible($("import-strip"),!!task?.dialog || !!parked);
     });
     // Open setup links in the system browser, including from the OBS dock.
     for (const [service,action] of [["spotify","dashboard"],["yandex","guide"],["yandex","authorize"]]) {
@@ -519,6 +553,7 @@ const Spotify = (() => {
     connections({});
     clearTimeout(task?.timer);
     task = null;
+    parked = null;
     finishedJob = null;
     visible($("import-strip"),false);
     for (const area of lanes) {
@@ -584,6 +619,10 @@ const Spotify = (() => {
     if (instance !== S?.instance) return;
     area.submit.disabled = false;
     if (button) button.disabled = false;
+    if (r.ok && r.job && r.collection) {
+      message(status,() => "");
+      return watch(r,input,pid,instance);
+    }
     if (r.ok && r.job) return follow({instance,area,pid,job:r.job,input,button});
     if (!area.active || (!queue && pid !== viewPl)) return;
     if (input!=null && area.input.value.trim() !== input) return message(status,() => "");
@@ -629,6 +668,71 @@ const Spotify = (() => {
     }),h("li",{class:"next"},h("button",{class:"gbtn",onclick:() => visible(found,false)},icon("x"),tr("Скрыть"))));
   }
 
+  function savedCount(r) {
+    let label = L("Сохранено ","Saved ")+r.saved+(r.total ? L(" из "," of ")+r.total : "");
+    if (r.failed) label += L(" · Ошибок — "," · Errors — ")+r.failed;
+    if (r.blocked) label += tr(", {0} в чёрном списке",r.blocked);
+    return label;
+  }
+
+  function showSaved(entry,r) {
+    const show = !!r.pid && r.saved != null;
+    visible($("import-live"),show);
+    if (!show) return;
+    const open = $("import-open"), rows = $("import-saved");
+    const name = r.name || r.title || tr("Плейлист");
+    const title = L("Открыть «"+name+"»","Open “"+name+"”");
+    if (open.title !== title) {
+      open.title = title;
+      open.replaceChildren(icon("note"),h("span",{class:"cut",text:title}),icon("right"));
+    }
+    open.onclick = () => {
+      if (S?.instance !== entry.instance || (entry !== task && entry !== parked)) return;
+      $("spotify-login").close();
+      return openPlaylist(r.pid);
+    };
+    const last = r.preview || [];
+    rows.replaceChildren(...last.map((row,i) => {
+      const song = [row.artist,row.title].filter(Boolean).join(" — ");
+      return h("li",{},h("small",{text:String(r.saved-last.length+i+1)}),h("span",{class:"cut",title:song,text:song}));
+    }));
+  }
+
+  function pauseDialog(entry,r) {
+    parked = entry;
+    const resume = $("import-resume"), keep = $("import-keep");
+    visible($("import-recovery"),true);
+    visible($("import-again"),true);
+    const summary = $("import-summary");
+    if (r.reports) renderReports(entry,r,r.reports);
+    const describe = () => {
+      const problem = r.result?.error || r.reports?.find(row => row.error)?.error;
+      return [problem,r.saved != null && savedCount(r)].filter(Boolean).join(" · ");
+    };
+    entry.translate = () => {
+      message(summary,describe,"err");
+      resume.textContent = L("Продолжить импорт","Resume import");
+      keep.textContent = L("Завершить без оставшихся треков","Finish without the remaining tracks");
+      compact(entry,r);
+      showSaved(entry,r);
+    };
+    resume.disabled = keep.disabled = false;
+    const control = async action => {
+      if (parked !== entry || task || S?.instance !== entry.instance || resume.disabled) return;
+      resume.disabled = keep.disabled = true;
+      const reply = await request(entry.instance,action,{job:entry.job});
+      if (parked !== entry || task || S?.instance !== entry.instance) return;
+      resume.disabled = keep.disabled = false;
+      if (!reply.ok) return message(summary,() => reply.error || tr("Плеер не отвечает"),"err");
+      const next = {...entry,dialog:true};
+      beginDialog(next,dialogOpen());
+      return follow(next);
+    };
+    resume.onclick = () => control("resume");
+    keep.onclick = () => control("keep");
+    entry.translate();
+  }
+
   async function follow(entry) {
     task = entry;
     const {instance,area,job,input,pid,button} = entry;
@@ -640,7 +744,7 @@ const Spotify = (() => {
       cancel.textContent = tr("Отменить импорт");
       minimize.textContent = tr("Свернуть");
       if (entry.dialog) {
-        $("import-job-title").replaceChildren(icon(entry.service === "yandex" ? "yandex-music" : "spotify"),
+        $("import-job-title").replaceChildren(icon(serviceIcon(entry.service)),
           serviceName(entry.service));
       }
     };
@@ -663,7 +767,7 @@ const Spotify = (() => {
     }
     visible(progress,true);
     if (button) button.disabled = true;
-    let failures = 0;
+    let failures = 0, polls = 0;
     async function poll() {
       if (!active()) return;
       const r = await request(instance,"progress",{job});
@@ -682,11 +786,12 @@ const Spotify = (() => {
         if (entry.dialog) {
           if (song.textContent !== (r.current || "")) song.title = song.textContent = r.current || "";
           compact(entry,r);
+          showSaved(entry,r);
         }
         if (r.total) {
           bar.max = r.total;
-          bar.value = r.processed;
-          label.textContent = tr("Проверено {0} из {1}, найдено — {2}",r.processed,r.total,r.matched);
+          bar.value = r.saved ?? r.processed;
+          label.textContent = r.saved != null ? savedCount(r) : tr("Проверено {0} из {1}, найдено — {2}",r.processed,r.total,r.matched);
         } else {
           bar.removeAttribute?.("value");
           label.textContent = tr("Загружаю список треков…");
@@ -694,7 +799,8 @@ const Spotify = (() => {
         if (r.collections > 1) label.textContent = tr("Плейлист {0} из {1}",r.finished+1,r.collections)
           + (r.title ? " · "+r.title : "") + " · "+label.textContent;
         else if (entry.dialog && r.title) label.textContent = r.title+" · "+label.textContent;
-        entry.timer = setTimeout(poll,900);
+        const early = (entry.collection || r.saved != null) && polls++ < 4;
+        entry.timer = setTimeout(poll,early ? (r.pid ? 250 : 120) : 900);
         return;
       }
       return finish(r);
@@ -707,6 +813,7 @@ const Spotify = (() => {
       const result = r.result || (r.done ? r : {ok:false,error:L(
         "Не удалось проверить статус импорта. Проверьте результат перед повтором.",
         "Could not check the import status. Check the result before importing again.") + (r.error ? " "+r.error : "")});
+      if (r.resumable) return pauseDialog(entry,r);
       if (entry.dialog) return finishDialog(entry,r,result);
       if (result.ok) tick();
       if (button) {
@@ -726,5 +833,5 @@ const Spotify = (() => {
     }
     return poll();
   }
-  return {init,submit,reset,connections,restore,searchOption,libraryChanged,language};
+  return {init,submit,reset,connections,restore,watch,searchOption,libraryChanged,language};
 })();

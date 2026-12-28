@@ -448,6 +448,33 @@ test("reorder and play use the same track even before the list refreshes", async
   assert.equal(posts[1].url, "A");
 });
 
+test("repeated imported recordings keep independent controls as earlier slots arrive", async () => {
+  const first={url:"https://example.test/a",title:"A",row_id:"first"};
+  const second={...first,row_id:"second"};
+  const tracks=[first,second];
+  const state={instance:4,rev:1,notices:[],queue:[],active:"p",upcoming:[first,second],
+    now:{kind:"playlist",playlist_id:"p",eid:8,playing:true,...second}};
+  const library={rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Set",tracks}]};
+  const {get,posts,run}=await page("panel",{"/api/state":state,"/api/library":library,"/api/cmd":{ok:true}});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks"),a=list.firstChild,b=list.lastChild;
+  assert.ok(!a.classList.contains("cur"));
+  assert.ok(b.classList.contains("cur"));
+  await a.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:4,id:"p",url:first.url,row_id:"first"});
+  await b.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pause",instance:4,eid:8});
+  tracks.splice(1,0,{url:"https://example.test/b",title:"B",row_id:"late"});
+  library.rev++;
+  await run("loadLibrary()");
+  assert.equal(list.firstChild,a);
+  assert.equal(list.lastChild,b);
+  assert.equal(list.children.length,3);
+  await run('moveRow($("pl-tracks"),$("pl-tracks").lastChild,$("pl-tracks").firstChild,false)');
+  assert.deepEqual(posts.at(-1),{cmd:"pl_move",instance:4,id:"p",url:first.url,
+    target:first.url,row_id:"second",target_row:"first",after:false});
+});
+
 test("playlist covers pause and resume only the current playlist entry", async () => {
   const song = {url:"https://example.test/a", title:"A"};
   const other = {url:"https://example.test/b", title:"B"};
