@@ -343,6 +343,35 @@ fn pending_decision_survives_history_rotation() {
 }
 
 #[test]
+fn restoring_the_playing_last_row_keeps_the_wraparound_cursor() {
+    for duplicate in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        let mut last = track(3);
+        let mut rows = vec![track(1), track(2)];
+        if duplicate {
+            rows.push(last.clone());
+            last["row_id"] = json!("last-copy");
+        }
+        rows.push(last.clone());
+        e.lib.save_broadcast("p", "Personal", rows.clone());
+        e.command(&json!({"cmd":"pl_play","id":"p","url":last["url"],"row_id":last["row_id"]}))
+            .unwrap();
+        for _ in 0..2 {
+            e.command(&json!({"cmd":"like"})).unwrap();
+        }
+        let saved = Library::load(dir.path());
+        assert_eq!(*saved.get("p").unwrap().tracks, rows);
+        assert_eq!(saved.peek().unwrap().1, 0);
+        assert_eq!(e.snapshot()["upcoming"][0]["title"], "Song 1");
+        e.finish(true);
+        e.take_next();
+        assert_eq!(e.current.as_ref().unwrap().meta["title"], "Song 1");
+    }
+}
+
+#[test]
 fn removing_the_playing_copy_does_not_redirect_a_drag_or_the_heart() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());

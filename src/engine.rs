@@ -660,8 +660,8 @@ impl Engine {
         };
         row["status"] = json!(status);
         if let Some(map) = row.as_object_mut() {
+            // Only the redemption ID is needed to reject a replay after restart.
             map.remove("decision");
-            map.remove("oid");
             map.remove("broadcaster_id");
             map.remove("reward_id");
         }
@@ -1046,20 +1046,25 @@ impl Engine {
         next
     }
 
-    fn can_interrupt(&self) -> bool {
-        !self.paused
-            && self.s["orders_first"] == true
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|e| matches!(e.origin, Origin::Playlist(_) | Origin::Replay(_)))
-    }
-
-    fn immediate(&self) -> Option<&Entry> {
-        if !self.can_interrupt() {
+    // A paused forecast predicts the next Play without starting a handoff.
+    fn priority_request(&self) -> Option<&Entry> {
+        if self.s["orders_first"] != true
+            || !matches!(
+                self.current.as_ref()?.origin,
+                Origin::Playlist(_) | Origin::Replay(_)
+            )
+        {
             return None;
         }
         self.orders.iter().find(|e| e.is_request())
+    }
+
+    fn immediate(&self) -> Option<&Entry> {
+        if self.paused {
+            None
+        } else {
+            self.priority_request()
+        }
     }
 
     fn refresh_route(&mut self) {
@@ -2028,7 +2033,10 @@ impl Engine {
             }
             json!({"thumbnail":url,"request":request})
         };
-        let first = self.immediate();
+        // An explicitly played pair keeps its second song ahead of the
+        // personal queue. That same row is also the playlist cursor.
+        let pair = self.auto_successor();
+        let first = pair.or_else(|| self.priority_request());
         first
             .into_iter()
             .chain(
@@ -2037,7 +2045,12 @@ impl Engine {
                     .filter(|e| first.is_none_or(|f| f.id != e.id)),
             )
             .map(|e| card(&e.meta, e.is_request()))
-            .chain(self.lib.upcoming().map(|meta| card(meta, false)))
+            .chain(
+                self.lib
+                    .upcoming()
+                    .skip(usize::from(pair.is_some()))
+                    .map(|meta| card(meta, false)),
+            )
             .take(2)
             .collect()
     }

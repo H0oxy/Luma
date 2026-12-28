@@ -48,3 +48,18 @@ from opening. An invalid follower duration or vote minimum could still
 block saving after switching the control off. Fill missing sections from
 defaults, keep saved commands and clear invalid hidden values. Web fixtures
 exercise the old profile format and the resulting save request.
+
+## Old results and hidden controls
+
+Deleting the open playlist from another panel left search controls for
+the old ID. Switching during a pending text lookup could also disable the
+new list's add button. Reset the editor, cancel only its text lookup and
+ignore a late response. A pending Jam start similarly checks that its
+original dialog still owns the button.
+
+The expansion slider could jump to the last saved value during a second
+drag. Release only the current gesture. The Pulse Glass preview now
+follows the drawing state and paused cards take queue changes immediately.
+Opening broadcast history skips hidden order rows until the user returns.
+The [browser checks](audit-integrated-playback.md) cover stale responses,
+timing, both queue positions and the number of hidden history reads.

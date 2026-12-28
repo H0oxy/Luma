@@ -38,6 +38,8 @@ struct Target {
     // Verify the visible imported range before inserting into it. A user edit
     // must not redirect a late slot to an unrelated row.
     order: Vec<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    first_saved: Option<String>,
     #[serde(skip)]
     preview: Vec<Value>,
 }
@@ -55,10 +57,12 @@ impl Target {
 
     fn preview(&mut self, list: &crate::store::Playlist) {
         let end = self.base.saturating_add(self.count(Mark::Saved));
-        self.preview = list
-            .tracks
-            .get(self.base..end)
-            .unwrap_or_default()
+        let rows = &list.tracks[self.base..end];
+        self.first_saved = rows
+            .first()
+            .and_then(|r| r["row_id"].as_str())
+            .map(str::to_owned);
+        self.preview = rows
             .iter()
             .rev()
             .take(3)
@@ -184,7 +188,10 @@ impl State {
             {
                 continue;
             }
-            target.preview(&list);
+            if let Some(base) = target.saved_start(&list) {
+                target.base = base;
+                target.preview(&list);
+            }
             target.name = list.name;
             let index = jobs
                 .iter()
@@ -494,6 +501,7 @@ where
                 rename_from: None,
                 base: 0,
                 order: vec![],
+                first_saved: None,
                 preview: vec![],
                 marks,
             });

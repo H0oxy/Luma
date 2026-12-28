@@ -23,6 +23,7 @@ fn amounts_commands_and_currency_bounds_are_independent() {
             .unwrap()
             .select(&payment, &settings)
             .ok()
+            .map(|(query, _)| query)
     };
     for (amount, currency, accept) in [
         ("99.9999", "RUB", false),
@@ -86,7 +87,7 @@ fn new_payments_only_and_native_moderation() {
             .unwrap()
             .select(&payment, &json!({"music_sites":["youtu.be"]}))
             .unwrap(),
-        "https://youtu.be/abcdef12345"
+        ("https://youtu.be/abcdef12345".into(), false)
     );
     dx["arguments"][0]["isTest"] = json!(true);
     let test = dx_event(&dx).unwrap();

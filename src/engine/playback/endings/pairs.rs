@@ -487,6 +487,11 @@ async fn prepare_pair(
         // for cached successors; the single planner and analysis lane bound work.
         ticket.acquire().await;
         let slot = cache.analysis_slot().await;
+        // A loudness pass can hold every slot while the queue changes.
+        if !ticket.claim() {
+            ticket.defer();
+            continue;
+        }
         // A copy can have been evicted while awaiting the other file or
         // decoder slot. Release both permits and wait for the new copy.
         if let (Some(gains), Some(a), Some(b)) = (

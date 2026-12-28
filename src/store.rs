@@ -783,7 +783,16 @@ impl Library {
     }
 
     fn publish(&mut self, prepared: Result<playlists::Pending>) {
-        let result = prepared.and_then(|batch| batch.commit(self));
+        let result = prepared.and_then(|batch| {
+            if !batch.commit(self)? {
+                let retry = playlists::prepare(self, self.path.as_ref().unwrap())?;
+                anyhow::ensure!(
+                    retry.commit(self)?,
+                    "Playlist files changed during publication"
+                );
+            }
+            Ok(())
+        });
         if result.is_ok() {
             self.changed.clear();
         }
@@ -826,10 +835,19 @@ impl Library {
         }
     }
 
-    pub fn flush_on_exit(&mut self) {
+    pub fn flush_on_exit(&mut self) -> Result<()> {
         if self.dirty || self.can_retry() {
             self.persist();
         }
+        // A protected library is deliberately read-only after a failed load.
+        anyhow::ensure!(
+            !self.can_retry(),
+            crate::i18n::text(
+                "Не удалось сохранить плейлисты при выходе. Проверьте доступ к playlists.json и папке Playlists.",
+                "Could not save playlists on exit. Check access to playlists.json and the Playlists folder."
+            )
+        );
+        Ok(())
     }
 
     pub fn save_error(&self) -> Option<&str> {
@@ -1268,7 +1286,13 @@ impl Library {
                 // the same recording. Restoring it keeps its own ID and cues.
                 let result = json!({"added": p.name});
                 let p = self.get_mut(&pid).unwrap();
+                // Restoring the playing last row must still wrap to the
+                // first song. A late new import at this cursor is different.
+                let at_end = p.pos == p.tracks.len();
                 p.insert_import(p.tracks.len(), track.clone());
+                if at_end {
+                    p.pos = p.tracks.len();
+                }
                 self.liked.clone_from(&pid);
                 self.changed.insert(pid);
                 self.save();
@@ -1490,7 +1514,7 @@ mod tests {
         lib.commit_pending(stale.rev, temp);
         assert_eq!(Library::load(dir.path()).lists[0].name, "Other");
         assert_eq!(saved(), 2);
-        lib.flush_on_exit();
+        lib.flush_on_exit().unwrap();
         assert_eq!(saved(), 3);
     }
 
@@ -1772,7 +1796,7 @@ mod tests {
             .map(|(i, url)| (i, url.to_string(), json!({"duration":i+1})))
             .collect();
         lib.update_tracks(&pid, rows);
-        lib.flush_on_exit();
+        lib.flush_on_exit().unwrap();
         let saved = Library::load(dir.path());
         let tracks = &saved.get(&pid).unwrap().tracks;
         assert_eq!(tracks.len(), 2);

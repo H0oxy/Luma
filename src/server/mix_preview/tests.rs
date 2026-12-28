@@ -207,13 +207,42 @@ async fn graphs_are_read_only_and_an_explicit_click_consumes_the_warmed_pair() {
     eprintln!("warm click {:?}", now.elapsed());
     assert_eq!(played["ok"], true, "{}", played["error"]);
     assert_eq!(played["preview"], auto["preview"]);
-    let e = server.app.inner.lock();
+    let mut e = server.app.inner.lock();
     assert_eq!(
         e.current_track(played["eid"].as_u64().unwrap()).unwrap()["url"],
         req["from"]
     );
     assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
     assert!(server.previews.last.lock().is_none());
+    e.s["orders_first"] = true.into();
+    e.s["widget_theme"] = json!("deck");
+    let thumb = "https://example.test/manual.jpg";
+    let manual = json!({"title":"M","url":text(&req["from"]).replace("0.wav","manual.wav"),"duration":120,"thumbnail":thumb});
+    assert!(e.enqueue_manual(manual)["error"].is_null());
+    let pair = json!([{"request":false,"thumbnail":""},{"request":false,"thumbnail":thumb}]);
+    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+    e.command(&json!({"cmd":"pause"}));
+    let prior = e.active_transition(true);
+    assert_eq!(prior["title_in"], "Song 1");
+    let url = text(&req["from"]).replace("0.wav", "request.wav");
+    let request = json!({"title":"R","url":url,"duration":120});
+    e.received("r", "Viewer", &url);
+    e.commit_order("r".into(), url, Ok((request, None)));
+    assert_eq!(e.order_count(), 1);
+    let after = e.active_transition(true);
+    assert_eq!(e.snapshot()["paused"], true);
+    assert_eq!(after["title_in"], "R");
+    assert_ne!(after["key"], prior["key"]);
+    assert!(after.get("preview").is_none());
+    assert_eq!(e.widget_snapshot()["poster_cards"][0]["request"], true);
+    assert_eq!(e.widget_snapshot()["poster_cards"][1]["thumbnail"], thumb);
+    assert!(e.pending_answers().is_empty());
+    e.external_status("r", false);
+    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+    assert_eq!(e.snapshot()["personal_queue"][0]["title"], "M");
+    assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
 }
 
 #[tokio::test]

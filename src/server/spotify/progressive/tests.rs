@@ -255,6 +255,131 @@ async fn repeats_are_distinct_slots_but_share_a_lookup_and_keep_queue_cursor() {
 }
 
 #[tokio::test]
+async fn deleting_an_unrelated_prefix_keeps_the_same_resumable_block() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fresh(dir.path());
+    let pid = server.app.inner.lock().lib.active.clone();
+    server
+        .app
+        .inner
+        .lock()
+        .lib
+        .add(&pid, vec![hit("A"), hit("B")]);
+    insert_job(&server, Destination::Append(pid.clone()));
+    run(
+        &server,
+        "abc",
+        &server.import_settings(),
+        Some(source_rows(&["X", "Y", "X", "Z"])),
+        |song| async move {
+            if song.id == "Y" {
+                Err("temporary".to_owned())
+            } else {
+                Ok(Some(hit(&song.id)))
+            }
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress(&server)["saved"], 3);
+    let original = {
+        let mut e = server.app.inner.lock();
+        let list = e.lib.get(&pid).unwrap();
+        let original = list.tracks.clone();
+        let target = Target::deserialize(list.import.as_deref().unwrap()).unwrap();
+        let mut edited = list.clone();
+        // The two X rows carry different identities. A matching URL on
+        // its own cannot justify moving the checkpoint.
+        Arc::make_mut(&mut edited.tracks).swap(2, 3);
+        assert_eq!(target.saved_start(&edited), None);
+        let mut ambiguous = list.clone();
+        Arc::make_mut(&mut ambiguous.tracks).push(original[2].clone());
+        assert_eq!(target.saved_start(&ambiguous), None);
+        // Pre-upgrade checkpoints can still use the original verified range.
+        let mut old = list.import.as_deref().unwrap().clone();
+        old.as_object_mut().unwrap().remove("first_saved");
+        let legacy = Target::deserialize(&old).unwrap();
+        assert_eq!(legacy.saved_start(list), Some(2));
+        e.lib.set_pos(&pid, original.len());
+        e.lib.remove_row(&pid, text(&hit("A")["url"]), &Value::Null);
+        e.lib.add(&pid, vec![hit("After")]);
+        assert_eq!(legacy.saved_start(e.lib.get(&pid).unwrap()), None);
+        original
+    };
+    drop(server);
+    let restored = fresh(dir.path());
+    let frame = progress(&restored);
+    assert_eq!(frame["pid"], pid);
+    assert_eq!(frame["preview"][0]["title"], "X");
+    assert_eq!(frame["preview"][2]["title"], "Z");
+    restored.spotify.jobs.lock()[0].result = None;
+    run(
+        &restored,
+        "abc",
+        &restored.import_settings(),
+        None,
+        |song| async move {
+            assert_eq!(song.id, "Y");
+            Ok(Some(hit("Y")))
+        },
+    )
+    .await
+    .unwrap();
+    for _ in 0..2 {
+        let frame = control(&restored, &json!({"cmd":"spotify_resume","job":"abc"})).0;
+        assert_eq!(frame["saved"], 4);
+        assert_eq!(frame["resumable"], false);
+    }
+    let disk = Library::load(dir.path());
+    let p = disk.get(&pid).unwrap();
+    assert_eq!(titles(&disk, &pid), ["B", "X", "Y", "X", "Z", "After"]);
+    assert_eq!(p.tracks[1], original[2]);
+    assert_eq!(p.tracks[3], original[3]);
+    assert_eq!(p.tracks[4], original[4]);
+    assert_eq!(p.pos, 5);
+    assert!(p.import.is_none());
+}
+
+#[tokio::test]
+async fn empty_append_survives_removal_of_the_last_existing_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let server = fresh(dir.path());
+    let pid = server.app.inner.lock().lib.active.clone();
+    server.app.inner.lock().lib.add(&pid, vec![hit("Original")]);
+    insert_job(&server, Destination::Append(pid.clone()));
+    run(
+        &server,
+        "abc",
+        &server.import_settings(),
+        Some(source_rows(&["New"])),
+        |_| async { Err("temporary".to_owned()) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(progress(&server)["saved"], 0);
+    server
+        .app
+        .inner
+        .lock()
+        .lib
+        .remove_row(&pid, text(&hit("Original")["url"]), &Value::Null);
+    drop(server);
+    let restored = fresh(dir.path());
+    assert_eq!(progress(&restored)["pid"], pid);
+    restored.spotify.jobs.lock()[0].result = None;
+    run(
+        &restored,
+        "abc",
+        &restored.import_settings(),
+        None,
+        |s| async move { Ok(Some(hit(&s.id))) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(titles(&Library::load(dir.path()), &pid), ["New"]);
+}
+
+#[tokio::test]
 async fn transient_errors_remain_retryable_and_a_blocked_hit_is_not_a_saved_row() {
     let dir = tempfile::tempdir().unwrap();
     let server = fresh(dir.path());
@@ -581,6 +706,7 @@ async fn renaming_an_empty_destination_during_a_slow_read_survives_restart() {
         base: 0,
         marks: vec![],
         order: vec![],
+        first_saved: None,
         preview: vec![],
     };
     let initial = storage::seed(&server, "abc", &server.import_settings(), vec![empty])

@@ -16,8 +16,13 @@ pub(super) struct Pending {
 
 impl Twitch {
     pub(super) fn reserve(&self, oid: &str, rid: &str) -> bool {
+        // Check the durable history for both EventSub and offline recovery.
+        // Release the engine lock before entering the Twitch session.
+        if oid.is_empty() || self.engine.lock().closed_redemption(oid) {
+            return false;
+        }
         let mut state = self.state.lock();
-        if oid.is_empty() || state.pending.contains_key(oid) || state.seen.contains(oid) {
+        if state.pending.contains_key(oid) || state.seen.contains(oid) {
             return false;
         }
         state.pending.insert(

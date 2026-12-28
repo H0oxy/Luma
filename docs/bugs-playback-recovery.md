@@ -186,3 +186,18 @@ output frame grid. A late return through the queue keeps a valid saved
 cursor even inside the final half second. Explicit seeks keep their cap.
 [Review tests](review-playback-imports.md) cover the boundary on both
 sides, a stalled mirror and a muted return through the panel API.
+
+## Cached pairs and paused priority
+
+A later transition could reserve the only worker while all shared analysis
+slots were busy. When the nearer pair became ready it still had to wait.
+The worker checks its queue position again after obtaining a slot. The
+five-pair test makes A→B eligible while B→C waits and verifies that A→B
+starts first. Running renders keep their slot until they finish.
+
+An explicit A→B graph could keep B while paused with priority request R.
+Forecasts and the two upcoming widget cards now use the same priority and
+explicit row rules. Actual playback still waits for Play. The
+[integration checks](audit-integrated-playback.md) add a personal song,
+pause, add R and cancel it. The graph returns to B and the personal song
+keeps its place.

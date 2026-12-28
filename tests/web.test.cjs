@@ -2362,6 +2362,26 @@ test("Smart mix moves only visible rows in both directions on a 1000-song playli
   assert.equal(main.scrollTop,500*108+5);
 });
 
+test("broadcast updates skip hidden orders and refresh once on return", async () => {
+  const state={instance:42,rev:1,hist:2,notices:[],queue:[],airtime_rev:1};
+  const history={instance:42,rev:2,library_rev:1,items:Array.from({length:200},(_,i)=>({id:i,title:"Song "+i}))};
+  const {get,run,tick}=await page("panel",{"/api/state":state,"/api/history":history,
+    "/api/cmd":{instance:42,ok:true,sessions:[]}});
+  await run("tab='hist';loadHistory()");
+  await get("air-tab").onclick();
+  run("let count=0; const original=read; read=path=>{if(path==='/api/history')count++;return original(path)}");
+  for(let i=0;i<10;i++){
+    history.library_rev=++state.rev;
+    await tick();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(run("count"),0);
+  await get("orders-tab").onclick();
+  assert.equal(run("count"),1);
+  assert.equal(run("histLibraryRev"),state.rev);
+  assert.equal(get("hist-list").children.length,200);
+});
+
 test("history updates hearts when only the library changes and sends the displayed revision", async () => {
   const row = {id:24, title:"Song", url:"https://example.test/music", liked:true};
   const data = {"/api/state":{instance:2, rev:1, hist:8, queue:[], notices:[]},
@@ -2377,6 +2397,52 @@ test("history updates hearts when only the library changes and sends the display
   assert.ok(!heart().classList.contains("on"));
   await heart().onclick();
   assert.deepEqual(posts, [{cmd:"hist_like", hid:24, instance:2, library_rev:2}]);
+});
+
+test("removing the searched playlist clears its controls before opening its successor", async () => {
+  const lists=["a","b"].map(id=>({id,name:id,tracks:[]}));
+  const data={"/api/state":{instance:7,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"b",lists,blacklist:[]},
+    "/api/cmd":{ok:true,instance:7,search_id:"old",results:[{title:"Track",url:"old"}]}};
+  const {get,run}=await page("panel",data);
+  await run("openPlaylist('a')");
+  get("pl-url").value="Track";
+  await run("search('Track')");
+  assert.ok(get("pl-found").children.length);
+  data["/api/library"]={rev:2,active:"b",lists:lists.slice(1),blacklist:[]};
+  await run("loadLibrary()");
+  await run("openPlaylist('b')");
+  assert.equal(run("viewPl"),"b");
+  assert.equal(get("pl-found").children.length,0);
+  assert.equal(get("pl-url").value,"");
+});
+
+test("switching playlists releases a pending search and ignores its late result after returning", async () => {
+  const lists=["a","b"].map(id=>({id,name:id,tracks:[]}));
+  const {get,run}=await page("panel",{"/api/state":{instance:7,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"a",lists,blacklist:[]}});
+  await run("openPlaylist('a')");
+  run(`const pendingSearch=[], defaultFetch=fetch;
+    fetch=(url,options)=>url==="/api/cmd" ? new Promise(resolve=>pendingSearch.push({
+      signal:options.signal,finish:title=>resolve({ok:true,json:async()=>({ok:true,instance:7,search_id:title,results:[{title,url:title}]})})
+    })) : defaultFetch(url,options)`);
+  get("pl-url").value="Old";
+  const old=get("pl-add").onclick();
+  assert.equal(get("pl-add").disabled,true);
+  await run("openPlaylist('b')");
+  assert.equal(get("pl-add").disabled,false);
+  await run("openPlaylist('a')");
+  get("pl-url").value="New";
+  const current=get("pl-add").onclick();
+  run("pendingSearch[0].finish('Old')");
+  await old;
+  assert.equal(get("pl-add").disabled,true);
+  assert.equal(get("pl-found").children.length,0);
+  assert.equal(run("pendingSearch[0].signal.aborted"),true);
+  run("pendingSearch[1].finish('New')");
+  await current;
+  assert.equal(get("pl-add").disabled,false);
+  assert.ok(get("pl-found").children.length);
 });
 
 test("a playlist search result reuses the server lookup and reports newly blocked songs", async () => {
@@ -2749,6 +2815,23 @@ test("Jam keeps a separate selection for a playlist and the temporary queue acro
   assert.equal(all.disabled,false);
   target.value="p"; target.onchange();
   assert.equal(all.disabled,true);
+});
+
+test("late Endless Jam start leaves the next dialog and its pending button alone", async () => {
+  const state={instance:1,rev:0,notices:[],queue:[],now:{eid:8,title:"Seed",url:"https://youtu.be/abcdefghijk"}};
+  const {get,run}=await page("panel",{"/api/state":state,
+    "/api/cmd":{ok:true,instance:1,search_id:"new",results:[{title:"Song",url:"A"}]}});
+  await get("b-jam").onclick();
+  run("const oldFetch=fetch;let done;fetch=()=>new Promise(resolve=>{done=resolve})");
+  const first=get("jam-loop").onclick();
+  get("menu").close();get("menu").onclose();
+  run("fetch=oldFetch");
+  await get("b-jam").onclick();
+  get("jam-loop").disabled=true;
+  run("done({ok:true,json:async()=>({ok:true})})");
+  await first;
+  assert.equal(get("menu").open,true);
+  assert.equal(get("jam-loop").disabled,true);
 });
 
 test("a late Jam cannot overwrite a newer search and failed additions can be retried", async () => {
@@ -3447,6 +3530,35 @@ test("mist is independent of Bridge and keeps the existing clip when switching i
   }
 });
 
+test("a second expand slider drag owns the timer until it finishes",async()=>{
+  const state={instance:8,rev:0,notices:[],queue:[],expand:5};
+  const {get,timers,tick}=await page("panel",{"/api/state":state,"/api/cmd":{ok:true}});
+  const target=get("w-expand");
+  target.value="9";target.oninput({target});target.onchange({target});
+  target.value="12";target.oninput({target});
+  timers.get(800)?.();
+  await tick();
+  assert.equal(+target.value,12);
+  target.onchange({target});timers.get(800)();
+  await tick();
+  assert.equal(+target.value,5);
+});
+
+test("compact Pulse Glass follows the real filter status",async()=>{
+  const state={instance:8,rev:0,notices:[],queue:[],widget:"mini",widget_theme:"pulse_glass",glass_active:false};
+  const choices=[];
+  const WidgetThemes={mount:host=>({
+    select(name,glass=true){if(host.id==="theme-preview")choices.push([name,glass]);return true},
+    tint(){},render(){},progress(){},art(){},lights(){},sound(){}
+  })};
+  const {tick}=await page("panel",{"/api/state":state},{WidgetThemes});
+  for(const on of [false,true,false]){
+    state.glass_active=on;
+    await tick();
+    assert.deepEqual(choices.at(-1),["pulse_glass",on]);
+  }
+});
+
 test("glass falls back until the native filter renders",async()=>{
   const state={instance:7,widget:"mini",widget_theme:"glass",now:{eid:3,playing:true,title:"Song",duration:95}};
   const {get,tick}=await page("widget",{"/api/state":state});
@@ -3884,6 +3996,13 @@ test("deck receives both cover slots even on queue-only updates during a notice"
   assert.deepEqual(frames.at(-1),{view:"notice",cards:state.poster_cards});
   run("clearNotices();render()");
   assert.deepEqual(frames.at(-1),{view:"expanded",cards:state.poster_cards});
+  state.paused=true;state.now.playing=false;
+  state.poster_cards=[{thumbnail:"next.jpg",request:false}];
+  await tick();
+  assert.deepEqual(frames.at(-1),{view:"compact",cards:state.poster_cards});
+  state.poster_cards=[];
+  await tick();
+  assert.deepEqual(frames.at(-1).cards,[]);
 });
 
 test("island retains the cover through loading and only animates a new song once visible",async()=>{

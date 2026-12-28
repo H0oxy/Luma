@@ -654,8 +654,26 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
         e.s["crossfade_seconds"] = json!(5);
         e.s["normalize"] = json!(false);
         e.s["prefetch_count"] = json!(5);
+        // A saved resume point makes the first edge ineligible. B→C can
+        // reserve the worker but cannot start while analysis is busy.
+        let mut next = e.lookahead();
+        next[0].resume_at = 2.;
+        e.prepare_pairs(&next);
+        assert_eq!(e.endings.1.jobs.len(), 4);
+    }
+    tokio::time::timeout(Duration::from_secs(2), async {
+        while app.inner.lock().endings.1.lane.activity().1 == 0 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .unwrap();
+    {
+        let mut e = app.inner.lock();
+        let later = e.endings.1.jobs[0].task.id();
         let next = e.lookahead();
         e.prepare_pairs(&next);
+        assert_eq!(e.endings.1.jobs[1].task.id(), later);
         assert_eq!(e.endings.1.jobs.len(), 5);
         horizon::check_cached(&e, false);
     }
@@ -697,6 +715,11 @@ async fn five_cached_edges_survive_next_previous_and_pause() {
         loop {
             let ready = {
                 let e = app.inner.lock();
+                let jobs = &e.endings.1.jobs;
+                assert!(
+                    jobs[1].attempted.get().is_none() || jobs[0].attempted.get().is_some(),
+                    "B→C started before the newly ready A→B"
+                );
                 (0..5).map(|i| warm(&e, i)).collect::<Option<Vec<_>>>()
             };
             if let Some(ready) = ready {

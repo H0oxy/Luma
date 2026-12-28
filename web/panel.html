@@ -2070,7 +2070,8 @@ function connectLabel(label, status, online, limited = false) {
   $("mobile-tw").title = label + " · " + status;
 }
 /* --- состояние --- */
-let S = null, lib = null, libRev = 0, lastNotice = null, base = 0, at = 0, dur = 0, moving = false, dragging = null;
+let S = null, lib = null, libRev = 0, lastNotice = null, base = 0, at = 0, dur = 0, moving = false;
+let draggingExpand = false, expandTimer;
 let stateRequest = 0, stateApplied = 0;
 const pendingReads = new Map();
 async function read(path) {
@@ -2241,22 +2242,21 @@ function applyState(s) {
     if (galleryButton) showGallery(null);
     lib = null; libRev = 0; histRev = -1; lastNotice = null; twClientId = null;
     discardEdits();
-    resetPlaylistDelete();
+    clearTimeout(expandTimer);
+    draggingExpand = false;
     historyApplied = ++historyRequest;
     libraryApplied = ++libraryRequest;
     cancelSort();
     if (menu.open) menu.close();
-    endRename(false);
+    resetPlaylistView();
     viewPl = null;
     Spotify.reset();
     Downloads.reset();
-    MixPreview.close();
     $("like-ask").classList.add("hidden");
     queueKey = ""; upcomingKey = ""; lastTrack = null;
     $("shortcuts").replaceChildren();
     $("pl-chips").replaceChildren();
     $("pl-tracks").replaceChildren();
-    $("pl-found").replaceChildren();
     $("q-found").replaceChildren();
     setDetail(false);
     if (tab === "set") loadSettings();
@@ -2307,7 +2307,7 @@ function applyState(s) {
   renderNow(s);
   renderVol(s);
 
-  if (dragging !== "expand") { $("w-expand").value = s.expand; paintRange($("w-expand"), tr(" с")); }
+  if (!draggingExpand) { $("w-expand").value = s.expand; paintRange($("w-expand"), tr(" с")); }
   renderQueue(s);
   const maxId = Math.max(0, ...s.notices.map(n => n.id));
   if (lastNotice === null) lastNotice = maxId;  // старые сообщения при открытии панели не показываем
@@ -2506,7 +2506,7 @@ function renderNow(s) {
   if (s.widget_theme && !islandDesign(s.widget_theme) && typeof WidgetThemes !== "undefined") {
     themePreview ??= WidgetThemes.mount($("theme-preview"));
   }
-  const themed = themePreview?.select(s.widget === "off" ? "island" : s.widget_theme);
+  const themed = themePreview?.select(s.widget === "off" ? "island" : s.widget_theme, s.glass_active === true);
   if (themed) {
     themePreview.render("compact", n || {title:"Luma"}, !!n?.playing, null, s.cover_transition !== false, s.poster_cards, !!s.paused && !!n);
     themePreview.art(coverSrc);
@@ -3184,11 +3184,19 @@ for (const b of document.querySelectorAll("#wmode button")) {
   b.onkeydown = e => { if (e.key === "Escape") hideModeTip(); };
   b.onclick = () => { hideModeTip(); cmd("widget", {mode:b.dataset.mode}); };
 }
-$("w-expand").addEventListener("input", e => { dragging = "expand"; paintRange(e.target, tr(" с")); });
-$("w-expand").addEventListener("change", e => { cmd("widget_expand", {value: +e.target.value}); setTimeout(() => dragging = null, 800); });
+$("w-expand").addEventListener("input", e => {
+  clearTimeout(expandTimer);
+  draggingExpand = true;
+  paintRange(e.target, tr(" с"));
+});
+$("w-expand").addEventListener("change", e => {
+  clearTimeout(expandTimer);
+  cmd("widget_expand", {value: +e.target.value});
+  expandTimer = setTimeout(() => draggingExpand = false, 800);
+});
 
 /* --- плейлисты --- */
-let viewPl = null, confirmDel = null, libraryRequest = 0, libraryApplied = 0;
+let viewPl = null, confirmDel = null, libraryRequest = 0, libraryApplied = 0, playlistSearch;
 const movingRows = new Set();
 let motionScroll = 0;
 function stopPlaylistMotion() {
@@ -3253,17 +3261,26 @@ function playlistMotion(list) {
     }
   };
 }
-function showPlaylist(pid, refresh = false) {
-  if (pid !== viewPl) {
-    MixPreview.close();
-    endRename(false);
-    resetPlaylistDelete();
-    $("pl-import").classList.add("hidden");
-    $("pl-found").replaceChildren();
-    $("pl-status").className = "status";
-    statusText($("pl-status"),() => "");
-    $("pl-url").value = "";
+function resetPlaylistView() {
+  MixPreview.close();
+  endRename(false);
+  resetPlaylistDelete();
+  // Only the text lookup belongs to this view. A submitted import keeps running.
+  if (playlistSearch) {
+    playlistSearch.abort();
+    playlistSearch = null;
+    $("pl-add").disabled = false;
+    $("pl-add").replaceChildren(icon("plus"));
   }
+  $("pl-import").classList.add("hidden");
+  $("pl-found").replaceChildren();
+  $("pl-found").classList.add("hidden");
+  $("pl-status").className = "status";
+  statusText($("pl-status"),() => "");
+  $("pl-url").value = "";
+}
+function showPlaylist(pid, refresh = false) {
+  if (pid !== viewPl) resetPlaylistView();
   viewPl = pid;
   if (lib?.lists.some(p => p.id === pid)) {
     renderLists();
@@ -3288,7 +3305,7 @@ async function loadLibrary() {
   Spotify.libraryChanged();
   if (!lib.lists.some(p => p.id === viewPl)) {
     if (viewPl != null) {
-      endRename(false);
+      resetPlaylistView();
       setDetail(false);
     }
     viewPl = lib.active;
@@ -3488,7 +3505,7 @@ async function openJam(track, source) {
     return;
   }
   const queueOption = h("option",{value:""});
-  Studio.jam(result,instance);
+  Studio.jam(result,instance,active);
   target.replaceChildren(queueOption,...(result.playlists || []).map(p => h("option",{value:p.id,text:p.name})));
   target.value = "";
   const saved = new Map([["",new Set(result.queued || [])]]);
@@ -3554,9 +3571,16 @@ async function search(q, queue = false) {  // название — 5 вариа�
   const pid = viewPl;
   btn.disabled = true; btn.replaceChildren(h("span", {class: "spin"}));
   st.className = "status"; statusText(st,() => tr("Ищу «{0}»…",q));
-  const r = await cmd("pl_search", {q});
+  let r;
+  if (queue) r = await cmd("pl_search", {q});
+  else {
+    const request = playlistSearch = new AbortController();
+    r = await post("/api/cmd", {cmd:"pl_search",q}, false, request.signal);
+    if (playlistSearch !== request) return;
+    playlistSearch = null;
+  }
   btn.disabled = false; btn.replaceChildren(icon("plus"));
-  if (instance !== S?.instance || (!queue && pid !== viewPl)) return;
+  if (instance !== S?.instance || (r.instance != null && instance !== r.instance) || (!queue && pid !== viewPl)) return;
   const alternate = queue ? null : Spotify.searchOption(q);
   if (!r.results) {
     ul.replaceChildren();
@@ -3694,10 +3718,11 @@ function historyRow(track, source, details, ...actions) {
     ...actions);
 }
 async function loadHistory() {
+  if ($("hist-list").classList.contains("hidden")) return;
   const request = ++historyRequest;
   let r;
   try { r = await read("/api/history"); } catch (e) { return; }
-  if (request < historyApplied || (r.instance != null && S && r.instance !== S.instance)) return;
+  if ($("hist-list").classList.contains("hidden") || request < historyApplied || (r.instance != null && S && r.instance !== S.instance)) return;
   historyApplied = request;
   histRev = r.rev;
   const instance = r.instance ?? S?.instance, library_rev = r.library_rev ?? S?.rev;

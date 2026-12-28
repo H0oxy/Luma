@@ -240,6 +240,14 @@ impl Engine {
         ))
     }
 
+    pub(crate) fn closed_redemption(&self, oid: &str) -> bool {
+        self.log
+            .iter()
+            .rev()
+            .take(200)
+            .any(|row| row["status"] != "pending" && row["oid"] == oid)
+    }
+
     pub(super) fn pending_rows(&self) -> impl Iterator<Item = (&str, &Value)> {
         self.log
             .iter()

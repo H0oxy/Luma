@@ -242,7 +242,7 @@ mod tests {
         };
         let res = Engine::harmonic_enable(&app.inner, &pid).await;
         assert_eq!(res["state"], "done");
-        app.inner.lock().lib.flush_on_exit();
+        app.inner.lock().lib.flush_on_exit().unwrap();
         let (again, _) = App::new(dir.path());
         let e = again.inner.lock();
         let p = e.lib.get(&pid).unwrap();

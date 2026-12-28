@@ -179,7 +179,7 @@ impl Engine {
                 .selection
                 .as_ref()
                 .map(|s| &s.item)
-                .or_else(|| self.immediate())
+                .or_else(|| self.priority_request())
                 .or_else(|| self.auto_successor())
                 .or_else(|| self.orders.front())
             {

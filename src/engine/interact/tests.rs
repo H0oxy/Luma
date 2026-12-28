@@ -56,6 +56,45 @@ fn viewer_mutes_follow_twitch_ids_expire_and_survive_restart() {
 }
 
 #[test]
+fn localized_donation_labels_retain_the_same_service_ban() {
+    for (first, second) in [("Бот", "Bot"), ("DonateX test", "Тест DonateX")] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::App::new(dir.path());
+        let mut e = app.inner.lock();
+        let request = |e: &mut Engine, name: &str| {
+            e.entry(
+                Origin::Donation(Donation {
+                    label: format!("{name} · 100 RUB"),
+                    test: false,
+                }),
+                track(1),
+                "Ana".into(),
+            )
+        };
+        // Also cover bans saved by an earlier release with a localized label.
+        e.s["request_bans"] = json!([{"name":"Ana","source":first,"until":0,"key":"old"}]);
+        let item = request(&mut e, second);
+        assert!(e.check_viewer(&item).is_err());
+        e.record("played", &item, "");
+        let id = e.log.back().unwrap()["id"].clone();
+        e.moderate(&json!({"cmd":"user_ban","hid":id,"minutes":10}))
+            .unwrap();
+        assert_eq!(e.s["request_bans"].as_array().unwrap().len(), 1);
+        assert_eq!(e.s["request_bans"][0]["source"], service_key(first));
+        let label = if first == "Бот" {
+            text("Бот", "Bot")
+        } else {
+            text("Тест DonateX", "DonateX test")
+        };
+        assert_eq!(e.interaction_view()["bans"][0]["source"], label);
+        let original = request(&mut e, first);
+        let other = request(&mut e, "DonateX");
+        assert!(e.check_viewer(&original).is_err());
+        assert!(e.check_viewer(&other).is_ok());
+    }
+}
+
+#[test]
 fn donations_are_scoped_by_service_and_a_manual_ban_is_global() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());

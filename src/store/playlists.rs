@@ -17,7 +17,13 @@ pub(super) struct Saved {
     stamp: Stamp,
 }
 
-// Cleanup only. A path may have been replaced or edited since load.
+impl Saved {
+    fn current(&self, dir: &Path) -> bool {
+        check_path(&dir.join(&self.file), false).is_ok_and(|m| stamp(m) == self.stamp)
+    }
+}
+
+// Check before reuse or cleanup. A path may have changed since load.
 type Stamp = Option<(u64, std::time::SystemTime)>;
 
 fn stamp(meta: fs::Metadata) -> Stamp {
@@ -246,11 +252,10 @@ pub(super) fn prepare_snapshot(lib: &Library, path: &Path, sync: bool) -> Result
         // old sequence. Only unchanged lists may reuse a published name.
         // A file moved or replaced since load cannot back a new index.
         // Republish our snapshot under a free name, leaving external files alone.
-        let unchanged = lib.files.get(&p.id).filter(|s| {
-            s.name == p.name
-                && !lib.changed.contains(&p.id)
-                && check_path(&dir.join(&s.file), false).is_ok_and(|m| stamp(m) == s.stamp)
-        });
+        let unchanged = lib
+            .files
+            .get(&p.id)
+            .filter(|s| s.name == p.name && !lib.changed.contains(&p.id) && s.current(&dir));
         let (file, stamp) = if let Some(old) = unchanged {
             (old.file.clone(), old.stamp)
         } else {
@@ -318,27 +323,36 @@ fn retire(file: &Path, expected: Stamp) {
 }
 
 impl Pending {
-    pub(super) fn commit(self, lib: &mut Library) -> Result<()> {
+    // False means an unchanged playlist moved during preparation. The
+    // caller can prepare a fresh snapshot from the still intact library.
+    pub(super) fn commit(self, lib: &mut Library) -> Result<bool> {
         let path = lib.path.as_ref().unwrap();
         let dir = folder(path);
         check_path(&dir, true)?;
         // Track only files this batch actually created. A competing writer
         // can occupy a proposed name between preparation and publication.
         let mut created = Vec::with_capacity(self.writes.len());
-        let publish = || -> Result<()> {
+        let publish = || -> Result<bool> {
             for (temp, file, stamp) in self.writes {
                 let target = dir.join(file);
                 temp.persist_noclobber(&target)?;
                 created.push((target, stamp));
             }
+            // A long synced write can outlive a file this index reuses.
+            if self.files.iter().any(|(id, saved)| {
+                lib.files.get(id).is_some_and(|old| old.file == saved.file) && !saved.current(&dir)
+            }) {
+                return Ok(false);
+            }
             self.index.persist(path)?;
-            Ok(())
+            Ok(true)
         };
-        if let Err(err) = publish() {
+        let result = publish();
+        if !matches!(result, Ok(true)) {
             for (file, stamp) in created {
                 retire(&file, stamp);
             }
-            return Err(err);
+            return result;
         }
         for (id, old) in &lib.files {
             if self.files.get(id).is_none_or(|s| s.file != old.file) {
@@ -346,6 +360,6 @@ impl Pending {
             }
         }
         lib.files = self.files;
-        Ok(())
+        Ok(true)
     }
 }

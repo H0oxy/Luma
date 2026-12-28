@@ -3158,7 +3158,7 @@ mod tests {
                 .now_or_never()
                 .is_none()
         );
-        app.inner.lock().lib.flush_on_exit();
+        app.inner.lock().lib.flush_on_exit().unwrap();
         let saved = store::Library::load(dir.path());
         assert_eq!(saved.get(&pid).unwrap().tracks[0]["duration"], 12);
     }

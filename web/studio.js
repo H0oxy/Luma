@@ -663,14 +663,15 @@ const Studio = (() => {
       if(row.etaLabel.textContent!==title)row.etaLabel.textContent=title;
     });
   }
-  function jam(result,instance){
+  function jam(result,instance,active){
     const start=$("jam-loop");
     start.classList.remove("hidden");
     start.disabled=false;
     start.onclick=async()=>{
       start.disabled=true;
       const r=await cmd("mix_start",{instance,search_id:result.search_id});
-      if(r.ok && S?.instance===instance) {
+      if(!active())return;
+      if(r.ok) {
         menu.close();
         toast(L("Бесконечный джем включён","Endless Jam started"));
       }
@@ -1091,7 +1092,7 @@ const Studio = (() => {
       graphOpen=!graphOpen;graphChrome();return currentGraph(S);
     };
     $("air-tab").onclick=()=>{air=true;return history(true);};
-    $("orders-tab").onclick=()=>{air=false;history();};
+    $("orders-tab").onclick=()=>{air=false;history();return loadHistory();};
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }

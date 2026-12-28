@@ -159,7 +159,7 @@ impl Engine {
 
     // The pair is one explicit selection, even with other personal songs
     // queued. A priority request or a reordered playlist supersedes it.
-    pub(super) fn auto_successor(&self) -> Option<&Entry> {
+    pub(in crate::engine) fn auto_successor(&self) -> Option<&Entry> {
         let mix = self.auto_mix.as_ref()?;
         if mix.normalized != (self.s["normalize"] == true) || mix.proxy != self.proxy {
             return None;
@@ -172,7 +172,7 @@ impl Engine {
         (p.id == *pid
             && p.smart_mix()
             && next.matches_row(&p.tracks[i])
-            && self.immediate().is_none())
+            && self.priority_request().is_none())
         .then_some(next)
     }
 

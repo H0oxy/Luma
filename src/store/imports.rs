@@ -51,17 +51,19 @@ impl Library {
             && self.save_error == edit.library.save_error
     }
 
-    pub(crate) fn publish_import(&mut self, edit: ImportEdit) -> Result<Library> {
+    pub(crate) fn publish_import(&mut self, edit: ImportEdit) -> Result<Option<Library>> {
         debug_assert!(self.accepts_import(&edit));
         let ImportEdit {
             mut library,
             pending,
         } = edit;
-        pending.commit(&mut library)?;
+        if !pending.commit(&mut library)? {
+            return Ok(None);
+        }
         library.changed.clear();
         library.rev += 1;
         library.record_write(Ok(()));
-        Ok(std::mem::replace(self, library))
+        Ok(Some(std::mem::replace(self, library)))
     }
 }
 

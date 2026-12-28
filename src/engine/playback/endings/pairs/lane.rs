@@ -120,29 +120,38 @@ impl Ticket {
         self.lane.changed.notify_waiters();
     }
 
+    // The same ticket checks its position again when a shared analysis
+    // slot opens. A decoder or blocking render that started keeps the lane.
+    pub(super) fn claim(&self) -> bool {
+        let mut entries = self.lane.entries.lock();
+        if entries
+            .iter()
+            .any(|e| e.running && !e.job.ptr_eq(&self.job))
+        {
+            return false;
+        }
+        let index = entries
+            .iter()
+            .position(|e| e.job.ptr_eq(&self.job))
+            .unwrap();
+        if let Some(first) = entries[..index]
+            .iter()
+            .find(|e| e.job.strong_count() > 0 && (e.available)())
+        {
+            // B can unblock A→B and B→C at once. Wake the earlier waiter
+            // even if its file is evicted before the next poll.
+            first.recheck.notify_one();
+            return false;
+        }
+        entries[index].running = true;
+        true
+    }
+
     pub(super) async fn acquire(&self) {
         loop {
             let changed = self.lane.changed.notified();
-            {
-                let mut entries = self.lane.entries.lock();
-                let index = entries
-                    .iter()
-                    .position(|e| e.job.ptr_eq(&self.job))
-                    .unwrap();
-                if !entries.iter().any(|e| e.running) {
-                    if let Some(first) = entries[..index]
-                        .iter()
-                        .find(|e| e.job.strong_count() > 0 && (e.available)())
-                    {
-                        // B can unblock A→B and B→C at once. Wake the earlier
-                        // waiter explicitly, even if a copy is immediately
-                        // evicted again before its file future next polls.
-                        first.recheck.notify_one();
-                    } else {
-                        entries[index].running = true;
-                        return;
-                    }
-                }
+            if self.claim() {
+                return;
             }
             changed.await;
         }

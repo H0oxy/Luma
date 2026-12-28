@@ -124,7 +124,7 @@ impl Rules {
         Ok(rules)
     }
 
-    pub fn select(&self, payment: &Payment, settings: &Value) -> Result<String> {
+    pub fn select(&self, payment: &Payment, settings: &Value) -> Result<(String, bool)> {
         let amount = units(&payment.amount)
             .filter(|n| *n > 0)
             .context(crate::i18n::text(
@@ -146,7 +146,7 @@ impl Rules {
         );
         let text = payment.message.trim();
         if crate::engine::roulette_trigger(settings, text, "donations") {
-            return Ok(text.to_owned());
+            return Ok((text.to_owned(), true));
         }
         let (first, rest) = text.split_once(char::is_whitespace).unwrap_or((text, ""));
         let command =
@@ -192,7 +192,7 @@ impl Rules {
         if let Some(reason) = crate::store::banned(settings, &serde_json::json!({"url":page})) {
             anyhow::bail!(reason);
         }
-        Ok(query.to_owned())
+        Ok((query.to_owned(), false))
     }
 }
 
@@ -221,7 +221,10 @@ fn roulette_does_not_bypass_donation_currency_and_minimum() {
     };
     assert!(rule.select(&payment, &settings).is_err());
     payment.amount = "100".into();
-    assert_eq!(rule.select(&payment, &settings).unwrap(), "!Spin");
+    assert_eq!(
+        rule.select(&payment, &settings).unwrap(),
+        ("!Spin".into(), true)
+    );
     payment.currency = "USD".into();
     assert!(rule.select(&payment, &settings).is_err());
 }

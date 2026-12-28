@@ -197,3 +197,22 @@ later copy then showed the first join. A deleted copy could still start
 from its old plan. Both endpoints now check occurrence IDs. Resume and
 preview use the same row as playback. Tests check the actual dock buttons,
 reject a stale click and leave the surviving row in its original place.
+
+## Shifted import ranges and stale files
+
+Removing a song before an incomplete import could change the preview and
+block recovery. The checkpoint now names the first saved occurrence. A
+unique match must still pass the original full-range check. Tests remove
+an unrelated row, restart, insert a missing match between identical songs
+and resume twice. A changed or ambiguous range stays protected.
+
+An external move during a different playlist's write could leave the new
+index unreadable. Check reused files again at publication and retry once
+from the intact library. A [local test](audit-integrated-playback.md)
+replaced one file just before commit and verified both lists after reload.
+Exit now reports failures for playlists, settings and broadcast storage
+after attempting the other independent writes.
+
+Restoring the playing last song with the heart could point the cursor at
+that same row. The restore path keeps the end cursor after insertion.
+Tests check the next song and the saved IDs with and without a duplicate.

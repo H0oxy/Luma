@@ -993,6 +993,7 @@ function applyState(s, pushed) {
   }
   if (!pushed && s.orders_seq > cursor) recoverOrders();
   const n = s.now;
+  posterCards = n && mode !== "off" ? s.poster_cards || [] : [];
   I.classList.toggle("paused", !!s.paused && !!n && !n.playing);
   if (!n || mode === "off") {
     if (pendingArt) { cancelArtwork(); requestedArt = ""; }
@@ -1021,7 +1022,6 @@ function applyState(s, pushed) {
     return render();
   }
   clearTimeout(pauseTimer); pauseTimer = 0;
-  posterCards = s.poster_cards || [];
   const newTrack = n.eid !== eid;
   if (newTrack) {  // новый трек — вместе с первым звуком: название и раскрытие одновременно
     if (themed && eid !== null && s.cover_transition !== false) themes.capture?.();

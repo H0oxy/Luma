@@ -52,6 +52,9 @@ pub(crate) struct Request {
     pub label: String,
     pub user: String,
     pub query: String,
+    // Older receipts kept only the parsed query, without the original command.
+    #[serde(default)]
+    pub roulette: Option<bool>,
     pub test: bool,
 }
 
@@ -304,7 +307,7 @@ impl Hub {
                     waiting.push(r);
                     break;
                 }
-                result = engine::donation(self.inner.clone(), r.query.clone(), r.user.clone(), r.label.clone(), r.test, Some(r.id.clone())) => result,
+                result = engine::donation(self.inner.clone(), &r) => result,
             };
             let status = match result {
                 Ok(()) => crate::tr!("{name} · Трек в очереди", "{name} · Track queued"),
@@ -536,12 +539,12 @@ impl Hub {
             "Проверьте пример",
             "Check the sample donation",
         ))?;
-        let query = rules.select(&payment, &e.s)?;
+        let (query, _) = rules.select(&payment, &e.s)?;
         Ok(json!({"query":query}))
     }
 
     fn submit(&self, provider: &'static str, payment: Payment) -> Result<Value> {
-        let query = {
+        let (query, roulette) = {
             let mut e = self.inner.lock();
             let rules = Rules::parse(&e.s["donation_rules"])?;
             ensure!(
@@ -611,6 +614,7 @@ impl Hub {
             test: payment.donatex_test,
             user: payment.user,
             query,
+            roulette: Some(roulette),
         };
         // A crash after this write no longer loses the accepted request.
         ensure!(

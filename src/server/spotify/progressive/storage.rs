@@ -20,6 +20,7 @@ pub(super) async fn edit<T: Send + 'static>(
     publish: impl FnOnce(&mut Job, &T),
 ) -> Result<T, String> {
     let mut prepare = prepare;
+    let mut rebuilt = false;
     loop {
         let (mut snapshot, rules) = {
             let jobs = server.spotify.jobs.lock();
@@ -58,7 +59,14 @@ pub(super) async fn edit<T: Send + 'static>(
         // Release both locks before dropping stale temporary files or the
         // previous revision's track arrays.
         if rules == e.s["blacklist"] && e.lib.accepts_import(&batch) {
-            let old = e.lib.publish_import(batch).map_err(write_error)?;
+            let Some(old) = e.lib.publish_import(batch).map_err(write_error)? else {
+                if rebuilt {
+                    return Err(changed());
+                }
+                rebuilt = true;
+                prepare = retry;
+                continue;
+            };
             publish(job, &output);
             e.wake();
             drop(e);
@@ -214,7 +222,7 @@ pub(super) fn check_conflict(
             .cloned();
         (target, list)
     };
-    if list.as_ref().is_some_and(|p| target.intact(p)) {
+    if list.as_ref().and_then(|p| target.saved_start(p)).is_some() {
         return Err(reason);
     }
     let mut jobs = server.spotify.jobs.lock();

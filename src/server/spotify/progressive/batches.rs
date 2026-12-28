@@ -210,11 +210,29 @@ struct Saved {
 }
 
 impl Target {
-    pub(super) fn intact(&self, list: &LocalList) -> bool {
-        self.base
-            .checked_add(self.count(Mark::Saved))
-            .and_then(|end| list.tracks.get(self.base..end))
-            .is_some_and(|rows| signature(rows) == self.order)
+    pub(super) fn saved_start(&self, list: &LocalList) -> Option<usize> {
+        let count = self.count(Mark::Saved);
+        // Deleting an earlier song can move an intact block. Never infer
+        // ownership from a URL, even if a recording appears only once.
+        let start = if count == 0 {
+            self.base.min(list.tracks.len())
+        } else if let Some(first) = &self.first_saved {
+            let mut matches = list
+                .tracks
+                .iter()
+                .enumerate()
+                .filter(|(_, row)| row["row_id"].as_str() == Some(first));
+            let start = matches.next()?.0;
+            if matches.next().is_some() {
+                return None;
+            }
+            start
+        } else {
+            // Older checkpoints have only the signed range.
+            self.base
+        };
+        let rows = list.tracks.get(start..start.checked_add(count)?)?;
+        (signature(rows) == self.order).then_some(start)
     }
 
     fn apply(
@@ -224,9 +242,7 @@ impl Target {
         route: &Value,
         rules: &Value,
     ) -> Result<(), String> {
-        if !self.intact(list) {
-            return Err(changed());
-        }
+        self.base = self.saved_start(list).ok_or_else(changed)?;
         let source = self.data.as_ref().unwrap();
         if self.flat && music::allow(&source.link, route).is_err() {
             return Err(changed());

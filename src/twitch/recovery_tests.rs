@@ -645,6 +645,69 @@ async fn restarted_decision_checks_only_its_own_reward_and_retries_missing_statu
 }
 
 #[tokio::test]
+async fn closed_redemptions_stay_closed_after_restart() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let event = |id: &str, status: &str| {
+        json!({
+            "id":id,"status":status,"broadcaster_user_id":"account","reward":{"id":"mine"},
+            "user_name":"Ada","user_input":"Song"
+        })
+    };
+    write_json(
+        &dir.path().join("history.json"),
+        &json!([
+            {"id":1,"status":"pending","decision":"played","oid":"played","broadcaster_id":"account","reward_id":"mine"},
+            {"id":2,"status":"pending","decision":"refund","oid":"refund","broadcaster_id":"account","reward_id":"mine"},
+            {"id":3,"status":"pending","decision":"refused","oid":"refused","broadcaster_id":"account","reward_id":"mine"}
+        ]),
+    )?;
+    {
+        let (tw, _) = mock_twitch(dir.path(), Router::new()).await?;
+        for id in ["played", "refund", "refused"] {
+            tw.confirm(id, id == "played");
+        }
+        assert!(tw.redeem(&event("auto", "fulfilled")).is_some());
+        tw.engine.lock().reject_order("auto", "unavailable");
+        assert!(tw.engine.lock().pending_answers().is_empty());
+    }
+    let saved: Value = serde_json::from_slice(&std::fs::read(dir.path().join("history.json"))?)?;
+    assert!(
+        saved
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| row["oid"].is_string()
+                && row.get("reward_id").is_none()
+                && row.get("broadcaster_id").is_none())
+    );
+    let (tw, _) = mock_twitch(dir.path(), Router::new()).await?;
+    let (tx, mut rx) = tokio::sync::mpsc::channel(10);
+    let mut inbox = eventsub::Inbox::new(&tx);
+    for id in ["played", "refund", "refused", "auto"] {
+        tw.notification(
+            &json!({
+                "subscription":{"type":"channel.channel_points_custom_reward_redemption.add"},
+                "event":event(id,"unfulfilled")
+            }),
+            &mut inbox,
+        );
+        assert!(rx.try_recv().is_err(), "reopened {id}");
+        assert!(!tw.reserve(id, "mine"));
+    }
+    assert!(tw.state.lock().pending.is_empty());
+    let history = tw.engine.lock().history();
+    let rows = history["items"].as_array().unwrap();
+    assert_eq!(rows.len(), 4);
+    assert!(rows.iter().all(|r| {
+        ["oid", "broadcaster_id", "reward_id"]
+            .iter()
+            .all(|k| r.get(k).is_none())
+    }));
+    assert!(tw.redeem(&event("new", "unfulfilled")).is_some());
+    Ok(())
+}
+
+#[tokio::test]
 async fn eventsub_redelivery_before_scan_does_not_play_a_saved_decision_again() -> Result<()> {
     let dir = tempfile::tempdir()?;
     write_json(

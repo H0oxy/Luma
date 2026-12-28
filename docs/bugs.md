@@ -4,6 +4,8 @@
 
 [Luma reliability checks and import measurements](audit-fixes-luma.md)
 
+[Integrated player, queue, storage and panel checks](audit-integrated-playback.md)
+
 [Paid requests, reconnects and duplicates](donations.md)
 
 [Playback recovery and transition state](bugs-playback-recovery.md)
