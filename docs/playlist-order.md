@@ -85,3 +85,83 @@ A separate headless browser exercised the real panel on loopback. A
 playlist row opened the picker, a single addition stayed in the queue
 through both start and stop paths, and the same lookup served all three
 actions. The picker fit widths of 320, 420 and 1130 CSS pixels.
+Another run started Jam directly on a cold cache and previewed a different
+playlist row during that session. The session ID and its 20 queue entries
+stayed intact. A one-off addition survived Stop. Each seed used one
+sequential lookup.
+
+## Explicit shuffle
+
+Luma applies this permutation only on an explicit **Shuffle** command.
+Browsing, playing or importing does not trigger it. During Smart Mix
+or an unfinished import the server rejects a shuffle of that list. A saved
+occurrence includes the URL, row ID and all of its metadata.
+
+Luma draws a random permutation of row indices and groups known credits
+in that order. The most frequent artist separates the other groups.
+Dealing each group around the separators puts at most one row from that
+group in a gap. Gap order, the songs in each gap and the start of the
+cycle are randomized.
+
+If one artist outnumbers all others together, spread that artist around
+the whole cycle. Split a run across the ends so playing the list on repeat
+keeps the spacing. Within that artist use recording URLs to space copies.
+Apply the same artist spacing to the smaller set of remaining songs.
+Missing credits stay independent except for copies of the same recording.
+A single-artist list still gets a real shuffle.
+
+For the active playlist the last queued item, or the current song when
+the queue is empty, can rotate the start to a different artist and URL.
+Viewing and shuffling another playlist leaves playback and the current
+queue alone. The shuffle never calls the catalogue or a decoder.
+
+## Local shuffle comparison
+
+The ten personal lists use the first 32 eligible songs of the corresponding
+Jam fixture plus an extra occurrence of rows 1, 8, 13 and 17. Each copy
+has its own row ID. Both test builds start from the same original order for
+each of 32 random seeds (38127 through 38158, using `StdRng` in the
+measurement harness). Half the commands target the active list. Each
+case includes a current entry, a viewer request and a manual addition.
+The reference is the uniform shuffle in `eb54527`.
+
+The table counts adjacent pairs with the same known artist across the 32
+permutations. **First ten** counts just the nine internal pairs in the first
+ten positions. Unknown credits do not count as a matching pair.
+
+| Fixture | Full before | Full after | First ten before | First ten after |
+| --- | ---: | ---: | ---: | ---: |
+| Ten A first | 295 | 0 | 76 | 0 |
+| A and B | 531 | 0 | 145 | 0 |
+| Artist blocks | 134 | 0 | 36 | 0 |
+| Already varied | 21 | 0 | 7 | 0 |
+| A only | 1120 | 1120 | 288 | 288 |
+| Missing credits | 35 | 0 | 12 | 0 |
+| Artist aliases | 593 | 480 | 146 | 108 |
+| Alternate uploads | 398 | 32 | 95 | 17 |
+| First alternative at 25 | 673 | 608 | 164 | 157 |
+| Short and filtered | 288 | 0 | 72 | 0 |
+| Total | 4088 | 2240 | 1041 | 570 |
+
+With M songs by the most frequent artist among N rows, at most N − M
+other songs can separate them. The linear lower bound is
+`max(0, 2M − N − 1)`. The 320 new draws reached that bound on these
+fixtures. A real queue ending in that artist may shift the starting point.
+The mean number of distinct known artists in the first ten rose from
+4.10 to 4.34. In the 28-to-8 case the worst run across a loop fell from
+19 songs to 4. The number of adjacent identical URLs fell from 40 to 0.
+These results are specific to the tested distributions.
+
+Both builds made zero catalogue calls for shuffle. All 11,520 rows per
+build, including 1,280 intentional copies, matched after loading the saved
+library. Each fixture produced 32 distinct permutations. Playlist focus,
+the current entry and the two queued entries stayed intact. The browser
+also shuffled an inactive playlist via the panel using the production
+random generator and showed the same order as the reopened file.
+
+Median local command time including the file write was 1.02 to 1.13 ms
+for 36 rows. A separate 4,096-row list with 119 recurring artist labels
+took 10.40 to 12.47 ms across five draws per build. Caching cleaned artist
+labels for one shuffle reduced that new large-list time from 19.78 ms in
+an earlier trial. Peak job commit was 38.9 and 39.3 MiB. These unoptimized
+measurements include local persistence and exclude audio rendering.

@@ -4458,3 +4458,21 @@ test("a playlist row can preview related songs and add a single batch without st
   assert.deepEqual(posts[1],{cmd:"jam_add",instance:7,search_id:"one",urls});
   assert.equal(posts.length,2);
 });
+
+test("shuffle only targets the opened playlist on explicit click and keeps repeated import rows",async()=>{
+  const tracks=["a","a","b","b"].map((url,i)=>({url,title:url,row_id:"row"+i}));
+  const data={"/api/state":{instance:32,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"x",blacklist:[],lists:[{id:"x",name:"Playing",tracks:[]},{id:"y",name:"Imported",tracks}]},
+    "/api/cmd":{ok:true}};
+  const {get,posts,run}=await page("panel",data);
+  await run("openPlaylist('y')");
+  const list=get("pl-tracks");
+  assert.deepEqual(list.children.map(row=>row.dataset.url),["a","a","b","b"]);
+  assert.equal(posts.length,0);
+  await get("pl-shuffle").onclick();
+  assert.deepEqual(posts,[{cmd:"pl_shuffle",instance:32,id:"y"}]);
+  run("lib.lists[1].tracks = [0,2,1,3].map(i=>lib.lists[1].tracks[i]);renderLists()");
+  assert.deepEqual(list.children.map(row=>row.dataset.url),["a","b","a","b"]);
+  assert.equal(new Set(list.children).size,4);
+  assert.equal(posts.length,1);
+});

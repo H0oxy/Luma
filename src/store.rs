@@ -7,7 +7,6 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rand::seq::SliceRandom;
 use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -15,6 +14,7 @@ use url::Url;
 
 mod imports;
 mod playlists;
+mod shuffle;
 
 pub fn read_json(path: &Path, default: Value) -> Value {
     fs::read(path)
@@ -1199,9 +1199,9 @@ impl Library {
         self.save();
     }
 
-    pub fn shuffle(&mut self, pid: &str) {
+    pub(crate) fn shuffle(&mut self, pid: &str, previous: Option<&Value>) {
         if let Some(p) = self.get_mut(pid) {
-            Arc::make_mut(&mut p.tracks).shuffle(&mut rand::rng());
+            shuffle::apply(Arc::make_mut(&mut p.tracks), previous, &mut rand::rng());
             p.pos = 0;
             self.changed.insert(pid.to_owned());
             self.save();

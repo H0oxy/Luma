@@ -1825,6 +1825,16 @@ impl Engine {
             .map(|e| &e.meta)
     }
 
+    pub(crate) fn shuffle_playlist(&mut self, pid: &str) {
+        let previous = self.orders.back().or(self.current.as_ref());
+        self.lib.shuffle(
+            pid,
+            previous
+                .filter(|_| pid == self.lib.active)
+                .map(|row| &row.meta),
+        );
+    }
+
     pub fn queued_keys(&self) -> HashSet<String> {
         self.orders
             .iter()

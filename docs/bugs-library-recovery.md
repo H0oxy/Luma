@@ -139,3 +139,16 @@ The same update used to rebuild both the sidebar and the playlist grid.
 A keyboard user could lose focus on an unrelated playlist even though its
 view stayed open. Keep the buttons for unchanged playlist IDs and redraw
 only the labels, artwork and current state that changed.
+
+## Shuffle could invalidate a pending import
+
+A late match needs the saved rows in source order. The server now checks
+the destination's private import checkpoint before shuffling it. Finish the
+import or keep the saved rows using **Finish without the remaining tracks**
+before reordering that list. Other playlists remain available.
+
+The [shuffle test](playlist-order.md#explicit-shuffle) checks the stored
+row IDs and metadata after reopening the library, including several rows
+for the same recording. The server test rejects stale and unfinished
+actions. The panel test opens an inactive playlist without reordering it,
+then sends one shuffle command for that exact playlist.

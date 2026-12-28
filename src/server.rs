@@ -1406,7 +1406,13 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 "Turn off Smart mix first",
             )));
         }
-        "pl_shuffle" => e.lib.shuffle(&pid),
+        "pl_shuffle" if e.lib.get(&pid).is_some_and(|p| p.import.is_some()) => {
+            return Ok(error(crate::i18n::text(
+                "Сначала завершите импорт этого плейлиста, чтобы сохранить порядок треков",
+                "Finish importing this playlist before shuffling it to preserve the incoming order.",
+            )));
+        }
+        "pl_shuffle" => e.shuffle_playlist(&pid),
         "pl_remove" => e.lib.remove_row(&pid, text(&d["url"]), &d["row_id"]),
         "bl_add" | "bl_remove" => {
             if !e.s["blacklist"].is_array() {
@@ -2466,6 +2472,62 @@ mod tests {
             std::fs::read(saved["path"].as_str().unwrap()).unwrap(),
             bytes
         );
+    }
+
+    #[tokio::test]
+    async fn shuffle_leaves_checkpoints_alone_and_persists_every_completed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let rows: Vec<_> = (0..8)
+            .map(|i| {
+                let key = i / 4;
+                let artist = if key == 0 { "A" } else { "B" };
+                json!({
+                    "row_id": format!("row{i}"),
+                    "url": format!("https://example.test/{key}"),
+                    "title": format!("Song {key}"),
+                    "artist": artist
+                })
+            })
+            .collect();
+        let (instance, active) = {
+            let mut e = app.inner.lock();
+            e.lib.save_broadcast("target", "Test", rows.clone());
+            e.lib.import_list("target").unwrap().import =
+                Some(std::sync::Arc::new(json!({"pending":[1]})));
+            (e.instance, e.lib.active.clone())
+        };
+        let request = |instance| {
+            post_request(
+                "/api/cmd",
+                json!({"cmd":"pl_shuffle","instance":instance,"id":"target"}),
+            )
+        };
+        assert_eq!(json_response(&router, request(instance)).await["ok"], false);
+        {
+            let mut e = app.inner.lock();
+            let p = e.lib.import_list("target").unwrap();
+            assert_eq!(p.tracks.as_slice(), rows);
+            assert!(p.import.take().is_some());
+        }
+        assert_eq!(
+            json_response(&router, request(instance.wrapping_add(1))).await["ok"],
+            false
+        );
+        assert_eq!(json_response(&router, request(instance)).await["ok"], true);
+        let disk = store::Library::load(dir.path());
+        assert_eq!(disk.active, active);
+        let p = disk.get("target").unwrap();
+        assert_eq!(p.pos, 0);
+        assert!(
+            p.tracks
+                .windows(2)
+                .all(|pair| pair[0]["artist"] != pair[1]["artist"])
+        );
+        let mut saved = p.tracks.to_vec();
+        saved.sort_by(|a, b| text(&a["row_id"]).cmp(text(&b["row_id"])));
+        assert_eq!(saved, rows);
     }
 
     #[tokio::test]
