@@ -25,6 +25,7 @@ mod devices;
 pub(crate) mod duck;
 mod normalize;
 mod spectrum;
+mod transport;
 use devices::Devices;
 pub use normalize::LiveGain;
 
@@ -103,6 +104,7 @@ struct Buffers {
     planned_graph: Option<crossfade::TransitionGraph>,
     planned_pair: Option<(Arc<crossfade::PreparedPair>, crossfade::CueHints)>,
     edges: crossfade::Edges,
+    transport: transport::Transport,
     mirror: Option<VecDeque<[i16; 2]>>,
     bridge: Option<crate::bridge::Sender>,
     reconnect_bridge: bool,
@@ -140,6 +142,7 @@ impl Default for Buffers {
             planned_graph: None,
             planned_pair: None,
             edges: Default::default(),
+            transport: Default::default(),
             mirror: None,
             bridge: None,
             reconnect_bridge: false,
@@ -171,7 +174,9 @@ impl Buffers {
     // Обработчик устройства не читает ffmpeg. Незавершённый кадр останется
     // в очереди до следующей порции, тишина не сдвигает позицию трека.
     fn render(&mut self, out: &mut [i16]) -> usize {
-        let n = (self.pcm.len() / FRAME).min(out.len() / 2);
+        let n = self
+            .transport
+            .limit((self.pcm.len() / FRAME).min(out.len() / 2));
         if !out.is_empty() {
             self.padded = n * 2 < out.len();
         }
@@ -210,7 +215,7 @@ impl Buffers {
             }
             self.tail.push_back(meter);
             let frame = self.edges.apply(frame, self.frames + i as u64);
-            let (own, frame) = duck.split(frame);
+            let (own, frame) = duck.split(self.transport.apply(frame));
             if let Some(copy) = &mut self.mirror {
                 if copy.len() == MAX_LAG {
                     copy.drain(..MAX_LAG - KEEP);
@@ -275,7 +280,12 @@ impl Playback {
             planner: self.planner.clone(),
             ..Self::new()
         };
-        next.buffers.lock().duck = self.ducker();
+        {
+            let old = self.buffers.lock();
+            let mut new = next.buffers.lock();
+            new.duck = old.duck.clone();
+            new.transport = old.transport.successor();
+        }
         next
     }
 
@@ -336,10 +346,8 @@ impl Playback {
     }
 
     pub fn live(&self) -> bool {
-        self.buffers
-            .lock()
-            .last_frame
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        let b = self.buffers.lock();
+        !b.transport.pausing() && b.recent_output()
     }
 
     pub fn volume(&self, own: f64, stream: f64) {
@@ -433,7 +441,7 @@ impl Playback {
         }
         let copied = mirror
             && n > 0
-            && b.pcm.is_empty()
+            && (b.pcm.is_empty() || b.transport.pausing())
             && b.mirror.as_ref().is_some_and(VecDeque::is_empty);
         let end = &mut b.pending[usize::from(mirror)];
         let drained = n == 0 && end.is_some_and(|t| timestamp.callback >= t);
@@ -550,16 +558,9 @@ impl Output {
                     buf.pcm.is_empty(),
                     crate::i18n::text("Неполный кадр PCM", "Incomplete PCM frame")
                 );
-                let mirror_done = if buf.bridge.is_some() {
-                    buf.stream_position == buf.frames
-                } else {
-                    buf.mirror
-                        .as_ref()
-                        .map_or(!buf.stream_required, VecDeque::is_empty)
-                };
                 // Reused devices keep playing already-submitted frames during
                 // the handoff. A one-shot output must wait before closing.
-                if mirror_done && (keep_open || buf.pending == [None; 2]) {
+                if buf.stream_drained() && (keep_open || buf.pending == [None; 2]) {
                     return Ok(());
                 }
                 if time::Instant::now() >= deadline {

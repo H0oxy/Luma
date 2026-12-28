@@ -711,6 +711,7 @@ impl Plan {
             || new.stream_required && (old.bridge.is_none() && old.mirror.is_none())
             || old.failure.is_some()
             || old.warning.is_some()
+            || old.transport.pausing()
             || old.edges.release_started(old.frames)
             || old.fade.as_ref().is_some_and(|f| !f.done())
             || old
@@ -826,6 +827,9 @@ impl Plan {
         // A standby release is only a fallback, never an extra contour on a successful blend.
         old.edges.clear_release();
         head.drain(..self.leading * FRAME);
+        // The output may have advanced since successor() allocated the
+        // incoming buffers. Take the exact Play phase under the device lock.
+        new.transport = old.transport.successor();
         new.broadcast_stream = old.broadcast_stream;
         new.reconnect_bridge = old.reconnect_bridge;
         new.mirror = old.mirror.take();

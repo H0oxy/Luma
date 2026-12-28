@@ -268,8 +268,18 @@ async fn auto_on_main_output_hands_off_and_continues_beyond_the_graph() {
                 eprintln!("cold click to A {:?}, source {elapsed:.3}s", now.elapsed());
                 assert!(elapsed > 5.);
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                let before = inner.lock().snapshot()["now"]["elapsed"].as_f64().unwrap();
                 inner.lock().command(&json!({"cmd":"pause"}));
+                assert_eq!(inner.lock().snapshot()["paused"], true);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while inner.lock().meter().pausing() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
                 let at = inner.lock().snapshot()["now"]["elapsed"].clone();
+                assert!((at.as_f64().unwrap() - before - 0.1).abs() < 0.04);
                 tokio::time::sleep(Duration::from_millis(180)).await;
                 assert_eq!(inner.lock().snapshot()["now"]["elapsed"], at);
                 inner.lock().command(&json!({"cmd":"pause"}));

@@ -60,7 +60,7 @@ async fn prepare(
     requested: f64,
     last_try: bool,
 ) -> Result<Start, Failure> {
-    let (cache, settings, login) = {
+    let (cache, settings, login, resuming) = {
         let e = inner.lock();
         // Only the active personal track can use a previously approved session.
         // Pending orders and speculative preloads always stay anonymous.
@@ -76,7 +76,9 @@ async fn prepare(
             })
             .map(Arc::downgrade)
             .unwrap_or_default();
-        (e.cache.clone(), e.s.clone(), login)
+        let resuming =
+            e.current.as_ref().is_some_and(|cur| cur.id == item.id) && e.playback.starting();
+        (e.cache.clone(), e.s.clone(), login, resuming)
     };
     let original_key = item.audio_key();
     let cached = cache.file(&original_key);
@@ -127,8 +129,11 @@ async fn prepare(
         let local = cached.is_some();
         let expected = cached.as_ref().map_or(known, |c| c.seconds);
         policy(item, &track, expected, &settings)?;
+        // A rendered pause cursor can be closer to EOF than the seek slider
+        // allows. Keep it when it is still inside the verified recording.
         let seek = cached
             .as_ref()
+            .filter(|c| !resuming || requested >= c.seconds)
             .map_or(requested, |c| requested.min((c.seconds - 0.5).max(0.)));
         // Keep the gain mode across seeks, order interruptions and reconnects.
         // A measured zero is different from a missing measurement.
@@ -819,6 +824,10 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
         {
             let mut e = inner.lock();
             if e.generation != generation {
+                return None;
+            }
+            if e.paused {
+                e.park_playback();
                 return None;
             }
             match outcome {

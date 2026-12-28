@@ -163,7 +163,7 @@ Setup and ZIP builds still used the old filename. Cargo, Setup and Portable now 
 - The primary device paces playback and sends a copy to the second device. The mirror drops old audio above 250 ms of backlog down to 100 ms and pads silence on underrun. Only rendered source frames advance the playback clock.
 
 ## Resume after pause needs HTTP Range on the source
-- Pause stops FFmpeg. Resume reopens the cached or remote audio with `-ss <pos>`. HTTP fixtures for remote seeking must support Range requests.
+- A [completed pause](bugs-playback-recovery.md#play-and-pause-could-cut-a-waveform-abruptly) stops FFmpeg. Resume reopens the cached or remote audio with `-ss <pos>`. HTTP fixtures for remote seeking must support Range requests.
 
 ## Local server is reachable by any web page
 - Any site open in the streamer's browser can send requests to `127.0.0.1:8735`. The server rejects a foreign Host and every POST with a foreign Origin. Writes require `X-Luma: 1` or the earlier client header.

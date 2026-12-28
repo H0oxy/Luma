@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn handing_off_during_play_keeps_the_gain_of_the_last_output_frame() {
+    for mode in ["manual", "priority", "automatic"] {
+        let p = Playback::new();
+        p.volume(1., 1.);
+        p.fade_in();
+        p.feed_stereo(RATE + RATE / 20);
+        // The automatic path can allocate its successor ahead of the
+        // atomic device swap. Its initial snapshot may already be stale.
+        let standby = p.successor();
+        let last = p.callback(RATE / 20, false)[RATE / 10 - 2];
+        assert_eq!(last, 6000);
+        let next = if mode == "automatic" {
+            Plan::plain(RATE)
+                .unwrap()
+                .transfer(
+                    &mut p.buffers.lock(),
+                    &mut standby.buffers.lock(),
+                    vec![0; RATE * FRAME].into(),
+                )
+                .unwrap();
+            standby
+        } else {
+            let kind = if mode == "manual" {
+                Switch::Manual { allow_stream: true }
+            } else {
+                Switch::Priority
+            };
+            let fade = p.switch_fade(800, 30., None, kind, None).unwrap();
+            let next = p.successor();
+            next.start_priority(Some(fade));
+            next.feed_stereo(RATE);
+            next
+        };
+        next.volume(1., 1.);
+        let first = next.callback(1, false)[0];
+        assert!(last.abs_diff(first) <= 5, "{mode}: {last} to {first}");
+    }
+}
+
+#[test]
 fn pause_and_priority_keep_the_current_envelope() {
     for attack in [true, false] {
         let p = Playback::new();

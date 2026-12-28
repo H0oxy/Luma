@@ -486,6 +486,49 @@ impl Engine {
         self.position + self.playback.played()
     }
 
+    fn toggle_pause(&mut self) {
+        self.fails = 0;
+        if self.paused {
+            self.paused = false;
+            if self.playback.reverse_pause() {
+                // Still the same source, decoder, mix and device clocks.
+                self.wake();
+            } else {
+                self.park_playback();
+                self.playback.fade_in();
+            }
+        } else {
+            self.remember_live_mix();
+            self.freeze_display_mix();
+            self.paused = true;
+            self.selection = None;
+            self.youtube_prompt = None;
+            if self.current.is_some() && self.playback.begin_pause() {
+                self.wake();
+            } else {
+                self.park_playback();
+            }
+        }
+    }
+
+    fn park_playback(&mut self) {
+        // A short final tail can reach verified EOF during the release. Do
+        // not reopen the last half second or charge a second request.
+        if self.paused && self.draining && self.playback.at_end() {
+            self.finish(true);
+            return;
+        }
+        let (played, fade) = self.playback.park();
+        let auto = self.auto_mix.take();
+        let entry_mix = self.entry_mix;
+        let frozen = self.frozen_mix.take();
+        self.interrupt(self.position + played);
+        self.frozen_mix = frozen;
+        self.entry_mix = entry_mix;
+        self.auto_mix = auto;
+        self.playback.resume_fade(fade);
+    }
+
     // A previous decoder finishing after a seek or replacement must never
     // finish the new entry, even when both entries refer to the same URL.
     fn interrupt(&mut self, pos: f64) {
@@ -1556,23 +1599,7 @@ impl Engine {
             None => d[field].as_u64().map(|n| n as usize),
         };
         match cmd {
-            "pause" => {
-                if !self.paused {
-                    self.remember_live_mix();
-                    self.freeze_display_mix();
-                }
-                self.paused = !self.paused;
-                self.fails = 0;
-                let (played, fade) = self.playback.park();
-                let auto = self.auto_mix.take();
-                let entry_mix = self.entry_mix;
-                let frozen = self.frozen_mix.take();
-                self.interrupt(self.position + played);
-                self.frozen_mix = frozen;
-                self.entry_mix = entry_mix;
-                self.auto_mix = auto;
-                self.playback.resume_fade(fade);
-            }
+            "pause" => self.toggle_pause(),
             "seek" => {
                 if let Some(e) = &self.current {
                     let t = d["t"].as_f64()?.max(0.);
@@ -2131,7 +2158,7 @@ async fn run_playback(inner: Shared) {
                 e.cache.prime(Vec::new());
                 e.endings.pause();
             }
-            (!e.paused && e.current.is_some()).then_some(e.generation)
+            ((!e.paused || e.playback.pausing()) && e.current.is_some()).then_some(e.generation)
         };
         let Some(generation) = generation else {
             changed.notified().await;
@@ -2144,13 +2171,33 @@ async fn run_playback(inner: Shared) {
         let mut candidate = None;
         let mut preparing = None;
         loop {
-            let target = {
+            let (target, pausing) = {
                 let e = inner.lock();
                 if e.generation != generation {
                     break;
                 }
-                e.target().map(|id| (id, e.proxy.clone()))
+                (
+                    e.target().map(|id| (id, e.proxy.clone())),
+                    e.paused.then(|| e.playback.clone()),
+                )
             };
+            if let Some(output) = pausing {
+                // Keep the output alive for its callbacks. Don't poll a new
+                // decoder or allow a queued handoff to overtake the click.
+                preparing = None;
+                candidate = None;
+                tokio::select! {
+                    biased;
+                    _ = changed.notified() => {}
+                    _ = output.wait_for_pause() => {
+                        let mut e = inner.lock();
+                        if e.generation == generation && e.paused && e.playback.pause_ready() {
+                            e.park_playback();
+                        }
+                    }
+                }
+                continue;
+            }
             if target != candidate {
                 preparing = target
                     .as_ref()
@@ -2162,7 +2209,7 @@ async fn run_playback(inner: Shared) {
                 _=changed.notified()=>{
                     let mut e = inner.lock();
                     if e.generation != generation {break}
-                    e.prefetch_next();
+                    if !e.paused { e.prefetch_next(); }
                 },
                 ended=&mut play=>{
                     if let Some((token, next_generation)) = ended

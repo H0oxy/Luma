@@ -1030,6 +1030,8 @@ mod navigation;
 mod regression;
 #[path = "switching.rs"]
 mod switching;
+#[path = "transport_tests.rs"]
+mod transport;
 
 #[tokio::test]
 async fn evicted_prefetch_is_reopened_but_a_never_ready_lookup_is_not_retried_on_each_wake() {

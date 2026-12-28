@@ -1,5 +1,35 @@
 # Playback recovery and transition controls
 
+## Play and Pause could cut a waveform abruptly
+
+- **Symptom** Pausing an audible track could produce a click. Resuming
+  started at full level. Near the end of a cached track, Play could repeat
+  part of the last half second.
+- **Cause** Pause immediately discarded decoded audio. Play reopened the
+  source with the generic seek clamp, even for an exact device cursor.
+- **Fix** The panel acknowledges Pause immediately. The primary callback
+  applies a 100 ms smoothstep to the complete mix, before ducking and the
+  separate device gains. A short buffered tail uses only its remaining
+  whole frames. The engine waits for the mirror or Bridge acknowledgement
+  before saving the cursor. A stalled output has a 500 ms deadline. Required
+  streams still use the confirmed stream position and actual delivered time.
+  Silence added by a callback advances neither clock.
+  Play during this interval reverses the curve on the same decoder.
+  Even a pause on the first rising block gets the full window when audio
+  is available. If a track changes during the rise, the next mix inherits
+  the last gain before its first output frame.
+  After a completed pause, Play fades in over 4,410 source frames at
+  44.1 kHz. A valid cached resume cursor can lie inside the final half
+  second. Explicit seeks keep their existing limit. A verified end reached
+  during the tail leaves the successor queued until Play.
+- **Verification** The `audio::transport`, `engine::tests::transport` and
+  in-memory Bridge tests cover frame boundaries, short tails, rapid clicks,
+  position, stream lag, seek, queue ownership and credit. A constant stereo
+  fixture at +12,000 and −6,000 reached the pause command at 10.010 s.
+  On v0.10.0 the largest adjacent left-channel step was 12,000 in each
+  direction. The same fixture now parks at 10.110 s with a maximum step
+  of 5 on each ramp. This measures a discontinuity on the fixture only.
+
 ## Repeated sections could settle a partly skipped short request
 
 - **Symptom** Playing the first three seconds of a six-second request twice,

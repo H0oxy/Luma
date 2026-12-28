@@ -289,7 +289,7 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         server.abort();
         return;
     }
-    let (paused, cursor) = {
+    let (at_click, start) = {
         let mut e = app.inner.lock();
         if smart {
             assert!((e.position - 0.16).abs() < 0.011);
@@ -300,9 +300,30 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         }
         assert!(e.playback.crossfade_active());
         assert!(e.orders.is_empty());
+        let at_click = e.elapsed();
         e.command(&json!({"cmd":"pause"}));
         let graph = e.active_transition(false);
         assert_eq!(graph["status"], "mixing_paused");
+        assert!(e.playback.pausing());
+        (at_click, e.position)
+    };
+    timeout(Duration::from_secs(2), async {
+        while app.inner.lock().playback.pausing() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (paused, cursor) = {
+        let e = app.inner.lock();
+        let graph = e.active_transition(false);
+        assert_eq!(graph["status"], "mixing_paused");
+        assert_eq!(e.position, start + after.resume_position());
+        assert!((e.position - at_click - 0.1).abs() < 0.04);
+        eprintln!(
+            "pause during mix: at {at_click:.4}, parked at {:.4}",
+            e.position
+        );
         (e.position, graph["cursor"]["elapsed"].clone())
     };
     sleep(Duration::from_millis(160)).await;
