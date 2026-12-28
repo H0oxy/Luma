@@ -24,11 +24,12 @@ function panel(handle) {
       ...props
     };
   }
-  const ids = {}, calls = [], timers = new Map(), commits = [], notices = [];
+  const ids = {}, calls = [], timers = new Map(), commits = [], notices = [], opened = [];
   const get = id => ids[id] ??= h("div");
   const ctx = vm.createContext({
     S:{instance:39}, viewPl:"mix", importHelp:"help", h, $:get, icon:name=>name,
-    URL, URLSearchParams, trackUrl:s=>s, openPlaylist:async()=>{},
+    URL, URLSearchParams, trackUrl:s=>s, openPlaylist:async id=>{opened.push(id);},
+    lib:{lists:[{id:"mix",name:"Live"},{id:"two",name:"Rock"}]},
     document:{documentElement:{}},
     statusText:(el,render) => el.textContent = render(), text:(id,v)=>get(id).textContent = v,
     resultRow:(track,btn,source) => h("li",{track},null,h("div",{},source),btn),
@@ -48,7 +49,7 @@ function panel(handle) {
     get(queue ? "q-url" : "pl-url").value = value;
     return run("Spotify.submit")(value,url,queue);
   };
-  return {ctx,get,calls,timers,commits,notices,run,submit};
+  return {ctx,get,calls,timers,commits,notices,opened,run,submit};
 }
 
 const id = "6rqhFgbbKwnb9MLmUQDhG6";
@@ -86,13 +87,21 @@ test("Spotify track, album, playlist and URI work from the default input and lea
     assert.equal(p.submit("title",false,null),undefined);
     assert.equal(p.submit("https://open.spotify.com.example.org/playlist/"+id),undefined);
     await p.submit(url,false,url.startsWith("spotify:") ? null : url);
-    assert.deepEqual(p.calls,[
-      {cmd:"spotify_import",instance:39,url,id:"mix",queue:false},
-      {cmd:"spotify_progress",instance:39,job:"job1"}
-    ]);
-    assert.deepEqual(p.commits,[[url,"mix",39,{ok:true,pid:"mix",added:2},1]]);
+    if (url === track) {
+      assert.deepEqual(p.calls[0],{cmd:"spotify_import",instance:39,url,id:"mix",queue:false});
+      assert.deepEqual(p.commits,[[url,"mix",39,{ok:true,pid:"mix",added:2},1]]);
+    } else {
+      assert.equal(p.get("spotify-login").open,true);
+      assert.equal(p.get("import-url").value,url);
+      assert.equal(p.get("import-link-target").children[2].text,"Rock");
+      p.get("import-link-target").value="two";
+      await p.get("import-link").onclick();
+      assert.deepEqual(p.calls.at(-2),{cmd:"spotify_import",instance:39,url,destination:"two",merge:false});
+      assert.equal(p.opened.length,0);
+    }
+    assert.deepEqual(p.calls.at(-1),{cmd:"spotify_progress",instance:39,job:"job1"});
     assert.equal(p.submit("https://soundcloud.com/artist/title"),undefined);
-    assert.equal(p.calls.length,2);
+    assert.equal(p.calls.length,url===track?2:3);
   }
 });
 
@@ -255,14 +264,18 @@ test("Yandex links and one-click clipboard imports share progress without Spotif
       await p.get("lists-import").onclick();
       p.ctx.navigator={clipboard:{readText:async()=>"  "+url+"  "}};
       await p.get("import-paste").onclick();
-      assert.equal(p.get("spotify-login").open,false);
-    } else await p.submit(url);
+    } else {
+      await p.submit(url);
+      await p.get("import-link").onclick();
+    }
+    assert.equal(p.get("spotify-login").open,true);
     assert.deepEqual(p.calls.slice(-2),[
-      {cmd:"yandex_import",instance:39,url,queue:false,id:"mix"},
+      {cmd:"yandex_import",instance:39,url,destination:null,merge:false},
       {cmd:"spotify_progress",instance:39,job:"job"}
     ]);
-    assert.equal(p.commits.length,1);
-    assert.equal(p.commits[0][4],1);
+    assert.equal(p.commits.length,0);
+    assert.equal(p.opened.length,0);
+    assert.equal(p.get("import-results").children.length,1);
   }
 });
 
@@ -284,7 +297,7 @@ test("Settings show the two independent connection badges before opening the cho
 
 test("setup hyperlinks open fixed browser destinations from the dock",async()=>{
   const p=panel(()=>({ok:true}));
-  for (const id of ["spotify-dashboard","yandex-guide"]) {
+  for (const id of ["spotify-dashboard","yandex-guide","yandex-authorize"]) {
     let prevented=false;
     await p.get(id).onclick({preventDefault(){prevented=true;}});
     assert.ok(prevented);
@@ -313,7 +326,7 @@ test("Yandex setup accepts a redirect, clears the secret and imports Liked Songs
   p.get("liked-check").onchange();
   await p.get("import-selected").onclick();
   assert.equal(p.calls.at(-2).url,"https://music.yandex.ru/collection/tracks");
-  assert.equal(p.commits.length,1);
+  assert.equal(p.get("import-results").children.length,1);
   assert.ok(p.calls.slice(2).every(c=>!JSON.stringify(c).includes("synthetic-token")));
 });
 
@@ -398,14 +411,102 @@ test("multi-select defaults to separate playlists and can merge them in displaye
     assert.equal(p.get("import-lists").children[0].children[0].checked,true);
     p.get("import-merge").checked=merge;
     await run.onclick();
-    assert.deepEqual(p.calls.at(-2),{cmd:"yandex_batch",instance:39,id:"mix",merge,
+    assert.deepEqual(p.calls.at(-2),{cmd:"yandex_batch",instance:39,merge,
       urls:["https://music.yandex.ru/collection/tracks",yaList]});
-    if (merge) assert.equal(p.commits.length,1);
-    else {
-      assert.match(p.get("pl-status").textContent,/1 из 2/);
-      assert.equal(p.get("pl-found").children.length,2);
+    assert.equal(p.opened.length,0);
+    assert.equal(p.get("spotify-login").open,true);
+    if (!merge) {
+      assert.match(p.get("import-summary").textContent,/1 из 2/);
+      assert.equal(p.get("import-results").children.length,2);
     }
   }
+});
+
+test("tabs isolate account rows, skip empty Yandex placeholders and preserve selection on a repeated click",async()=>{
+  const p=panel(r=>{
+    if(r.cmd==="spotify_library")return {ok:true,service:"spotify",liked_count:81,lists:[{url:track,title:"Other"}]};
+    if(r.cmd==="yandex_library")return {ok:true,service:"yandex",liked_count:840,lists:[
+      {url:track,title:"Wrong service",count:9},{url:yaList+"0",title:"Old transfer",count:0},
+      {url:yaList,title:"Own",count:15}
+    ]};
+    return {ok:true,connected:true};
+  });
+  await p.get("lists-import").onclick();
+  assert.equal(p.get("liked-count").textContent,"81 тр.");
+  await p.get("import-yandex").onclick();
+  assert.equal(p.get("liked-count").textContent,"840 тр.");
+  const list=p.get("import-lists").children;
+  assert.equal(list.length,1);
+  assert.equal(list[0].children[2].text,"Own");
+  const check=list[0].children[0];
+  check.checked=true;
+  check.onchange();
+  const calls=p.calls.length;
+  await p.get("import-yandex").onclick();
+  assert.equal(p.calls.length,calls);
+  assert.equal(check.checked,true);
+  assert.equal(p.get("import-lists").children[0].children[0],check);
+});
+
+test("one choice can append to a named destination or create a new service playlist",async()=>{
+  for (const merge of [false,true]) {
+    const p=panel(r=>{
+      if(r.cmd==="spotify_import") return {ok:true,job:"job"};
+      if(r.cmd==="spotify_progress") return {ok:true,done:true,result:{ok:true,name:"Rock",added:2,found:2,pid:"two"}};
+      return {ok:true,connected:true,lists:[]};
+    });
+    await p.get("lists-import").onclick();
+    const box=p.get("liked-check");
+    box.checked=true;
+    box.onchange();
+    assert.equal(p.get("import-single").classList.hidden,false);
+    p.get("import-target").value="two";
+    p.get("import-merge").checked=merge;
+    p.get("import-merge").onchange();
+    assert.equal(p.get("import-single").classList.hidden,merge);
+    await p.get("import-selected").onclick();
+    assert.deepEqual(p.calls.at(-2),{cmd:"spotify_import",instance:39,url:liked,destination:merge?null:"two",merge});
+    assert.equal(p.opened.length,0);
+    await p.get("import-results").children[0].children[0].onclick();
+    assert.deepEqual(p.opened,["two"]);
+  }
+});
+
+test("after a dock reload an active dialog import resumes without starting another job",async()=>{
+  const p=panel(r=>r.cmd==="spotify_status"
+    ? {ok:true,connected:false,import_job:{job:"job",service:"yandex"}}
+    : {ok:true,done:false,job:"job",processed:17,total:55,matched:17});
+  await p.get("lists-import").onclick();
+  assert.deepEqual(p.calls.map(c=>c.cmd),["spotify_status","spotify_progress"]);
+  assert.equal(p.get("import-progress").children[0].children[1].value,17);
+  assert.equal(p.get("import-job-title").children[1],"Яндекс Музыка");
+  assert.equal(p.opened.length,0);
+});
+
+test("progress stays inside the import dialog across closing, reopening and cancellation",async()=>{
+  const p=panel(r=>{
+    if(r.cmd==="yandex_import") return {ok:true,job:"job"};
+    if(r.cmd==="spotify_progress")return {ok:true,done:false,total:830,processed:519,matched:500};
+    if(r.cmd==="spotify_cancel")return {ok:true,done:true,result:{ok:false,error:"cancelled"}};
+    return {ok:true,connected:false};
+  });
+  await p.get("lists-import").onclick();
+  p.get("import-url").value=yaList;
+  await p.get("import-link").onclick();
+  const progress=p.get("import-progress");
+  assert.equal(progress.children[0].children[1].value,519);
+  assert.equal(p.get("pl-progress").children.length,0);
+  assert.equal(p.get("import-job").classList.hidden,false);
+  assert.equal(p.get("import-picker").classList.hidden,true);
+  p.get("spotify-close").onclick();
+  const calls=p.calls.length;
+  await p.get("lists-import").onclick();
+  assert.equal(p.calls.length,calls);
+  await progress.children[1].onclick();
+  assert.equal(p.get("import-summary").textContent,"cancelled");
+  assert.equal(p.opened.length,0);
+  await p.get("import-again").onclick();
+  assert.equal(p.get("import-picker").classList.hidden,false);
 });
 
 function desktop(overrides={}) {

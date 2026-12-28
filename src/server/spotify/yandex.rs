@@ -1,5 +1,5 @@
 //! Yandex Music catalogue metadata only. Never follow URLs supplied by a playlist.
-use super::api::{MAX_ITEMS, Playlist, Song};
+use super::api::{Playlist, Song};
 use crate::{i18n::text, vault};
 use reqwest::{Client, StatusCode, header};
 use serde_json::{Value, json};
@@ -212,6 +212,15 @@ impl Api {
         Ok(body["result"].take())
     }
 
+    async fn likes(&self, uid: &str) -> Result<Value, String> {
+        let mut result = self.get(&format!("users/{uid}/likes/tracks")).await?;
+        let library = result["library"].take();
+        if id(&library["uid"]).is_some_and(|owner| owner != uid) || !library["tracks"].is_array() {
+            return Err(invalid());
+        }
+        Ok(library)
+    }
+
     pub async fn library(&self) -> Result<Value, String> {
         let uid = self
             .uid
@@ -222,6 +231,7 @@ impl Api {
         let saved = saved.as_ref().ok().and_then(Value::as_array);
         let mut seen = HashSet::new();
         let mut lists = Vec::new();
+        let mut liked_count = None;
         for row in own
             .as_array()
             .ok_or_else(invalid)?
@@ -238,13 +248,34 @@ impl Api {
             let Some(kind) = id(&item["kind"]) else {
                 continue;
             };
-            if (owner == uid && kind == "3") || !seen.insert((owner.clone(), kind.clone())) {
+            let count = item["trackCount"].as_u64().or_else(|| {
+                item["tracks"]
+                    .as_array()
+                    .filter(|v| !v.is_empty())
+                    .map(|v| v.len() as u64)
+            });
+            if owner == uid && kind == "3" {
+                liked_count = count;
+                continue;
+            }
+            // Empty playlists cannot contribute any tracks to an import.
+            if count == Some(0) || !seen.insert((owner.clone(), kind.clone())) {
                 continue;
             }
             let url = Source::User(owner, kind).link();
-            lists.push(json!({"url":url,"title":title,"count":item["trackCount"].as_u64()}));
+            lists.push(json!({"url":url,"title":title,"count":count}));
         }
-        Ok(json!({"lists":lists, "partial":saved.is_none()}))
+        // The special playlist may not appear in the ordinary list at all.
+        // Count its short IDs without resolving the recordings.
+        if let Ok(library) = self.likes(uid).await {
+            liked_count = library["tracks"]
+                .as_array()
+                .map(|tracks| tracks.len() as u64);
+        }
+        Ok(json!({
+            "service":"yandex","lists":lists,"liked_count":liked_count,
+            "partial":saved.is_none() || liked_count.is_none(),
+        }))
     }
 
     pub async fn read(&self, source: &Source) -> Result<Playlist, String> {
@@ -254,8 +285,7 @@ impl Api {
                     .uid
                     .as_deref()
                     .ok_or_else(|| failed(StatusCode::UNAUTHORIZED))?;
-                let mut result = self.get(&format!("users/{uid}/likes/tracks")).await?;
-                (result["library"].take(), true)
+                (self.likes(uid).await?, true)
             }
             Source::Shared(uuid) => {
                 let data = self.get(&format!("playlist/{uuid}")).await?;
@@ -289,14 +319,14 @@ impl Api {
         let total = rows
             .len()
             .max(data["trackCount"].as_u64().unwrap_or_default() as usize);
-        if rows.len() < total.min(MAX_ITEMS) {
+        if rows.len() < total {
             return Err(invalid());
         }
         // Short playlist rows and likes carry IDs only. Batch lookups need not
         // preserve order, so join them back onto the original slots by ID.
         let mut order = Vec::new();
         let mut tracks = HashMap::new();
-        for row in rows.iter().take(MAX_ITEMS) {
+        for row in rows {
             let track = row.get("track").unwrap_or(row);
             let Some(key) = id(&row["id"]).or_else(|| id(&track["id"])) else {
                 continue;

@@ -152,16 +152,15 @@ fn song(item: &Value) -> Option<Song> {
     })
 }
 
-pub(super) const MAX_ITEMS: usize = 500;
-
 impl Api {
     pub(in crate::server::spotify) async fn library(
         &self,
         offset: u64,
     ) -> Result<Value, CatalogError> {
+        let generation = self.session();
         let page = self
             .get(
-                self.session(),
+                generation,
                 "me/playlists",
                 &[("limit", "50"), ("offset", &offset.to_string())],
             )
@@ -177,7 +176,15 @@ impl Api {
                 "count":row["items"]["total"].as_u64().or_else(||row["tracks"]["total"].as_u64())}))
         }).collect();
         let next = offset.saturating_add(items.len() as u64);
-        Ok(json!({"lists":lists, "next":(next < total).then_some(next)}))
+        let mut result =
+            json!({"service":"spotify","lists":lists, "next":(next < total).then_some(next)});
+        if offset == 0
+            && self.status()["library_access"] == true
+            && let Ok(liked) = self.get(generation, "me/tracks", &[("limit", "1")]).await
+        {
+            result["liked_count"] = liked["total"].as_u64().into();
+        }
+        Ok(result)
     }
     pub(in crate::server::spotify) async fn liked(&self) -> Result<Playlist, String> {
         self.pages(
@@ -280,6 +287,7 @@ impl Api {
     ) -> Result<Playlist, CatalogError> {
         let mut songs = Vec::new();
         let mut offset = 0;
+        let mut expected = None;
         loop {
             if !page["items"].is_array() {
                 page = self
@@ -295,10 +303,14 @@ impl Api {
             }
             let items = page["items"].as_array().ok_or_else(malformed)?;
             let total = page["total"].as_u64().ok_or_else(malformed)? as usize;
-            if items.is_empty() && offset < total {
+            // A changing total can otherwise keep pagination running forever.
+            if expected.get_or_insert(total) != &total
+                || offset + items.len() > total
+                || (items.is_empty() && offset < total)
+            {
                 return Err(malformed().into());
             }
-            for item in items.iter().take(MAX_ITEMS - offset) {
+            for item in items {
                 if item["is_local"] == true {
                     continue;
                 }
@@ -312,7 +324,7 @@ impl Api {
                 }
             }
             offset += items.len();
-            if offset >= total || offset >= MAX_ITEMS {
+            if offset >= total {
                 return Ok(Playlist {
                     title,
                     skipped: total.saturating_sub(songs.len()),

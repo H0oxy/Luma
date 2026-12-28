@@ -248,6 +248,42 @@ async fn library_and_saved_tracks_keep_offsets_and_ignore_foreign_urls() {
 }
 
 #[tokio::test]
+async fn saved_tracks_and_playlists_continue_after_five_hundred_items() {
+    async fn page(Query(fields): Query<Fields>) -> Json<Value> {
+        let start = fields["offset"].parse::<usize>().unwrap();
+        let limit = fields["limit"].parse::<usize>().unwrap();
+        let items: Vec<_> = (start..(start + limit).min(523))
+            .map(|index| {
+                let mut row = track();
+                row["id"] = json!(format!("{index:022}"));
+                json!({"track":row})
+            })
+            .collect();
+        Json(json!({"offset":start,"total":523,"items":items}))
+    }
+    let (dir, root) = fixture(
+        Router::new()
+            .route("/api/token", post(|| async { tokens(Value::Null) }))
+            .route("/v1/me/tracks", get(page))
+            .route(
+                "/v1/playlists/{id}",
+                get(|| async { Json(json!({"name":"Long"})) }),
+            )
+            .route("/v1/playlists/{id}/items", get(page)),
+    )
+    .await;
+    let api = connected(&dir, &root);
+    for list in [
+        api.playlist(SONG).await.unwrap(),
+        api.liked().await.unwrap(),
+    ] {
+        assert_eq!(list.songs.len(), 523);
+        assert_eq!(list.skipped, 0);
+        assert_eq!(list.songs[522].id, format!("{:022}", 522));
+    }
+}
+
+#[tokio::test]
 async fn cancelling_scope_upgrade_keeps_the_old_grant() {
     let (dir, root) = fixture(Router::new()).await;
     let api = connected(&dir, &root);

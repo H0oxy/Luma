@@ -1582,6 +1582,16 @@ fn apply_listing(
     pid: &str,
     source: &str,
     settings: Value,
+    items: (String, Vec<Value>, bool, bool),
+) -> Json<Value> {
+    save_listing(app, Some(pid), source, settings, items)
+}
+
+fn save_listing(
+    app: &App,
+    pid: Option<&str>,
+    source: &str,
+    settings: Value,
     (title, mut tracks, many, truncated): (String, Vec<Value>, bool, bool),
 ) -> Json<Value> {
     let found = tracks.len();
@@ -1598,6 +1608,12 @@ fn apply_listing(
     let blacklist = store::Blacklist::new(&e.s);
     tracks.retain(|t| blacklist.reason(t).is_none());
     if tracks.is_empty() {
+        let Some(pid) = pid else {
+            return error(crate::i18n::text(
+                "Все найденные треки в стоп-листе.",
+                "All matched tracks are blocked.",
+            ));
+        };
         let Some(p) = e.lib.get(pid) else {
             return error(crate::i18n::text(
                 "Плейлист не найден",
@@ -1617,6 +1633,9 @@ fn apply_listing(
         };
         result
     } else {
+        let Some(pid) = pid else {
+            return error(restarted());
+        };
         (pid.to_owned(), e.lib.add(pid, tracks))
     };
     // The target may have been deleted while the network request was pending.

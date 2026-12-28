@@ -8,7 +8,7 @@ mod public;
 mod tests;
 mod yandex;
 
-use super::{Server, apply_listing, clean, error, response, restarted, text};
+use super::{Server, clean, error, response, restarted, save_listing, text};
 use crate::{i18n, music};
 use api::{Api, Playlist};
 use axum::Json;
@@ -139,7 +139,7 @@ async fn yandex_command(server: &Server, d: &Value, cmd: &str) -> Json<Value> {
         Err(reason) => return error(reason),
     };
     match cmd {
-        "yandex_status" => response(json!({"connected":api.connected()})),
+        "yandex_status" => state.status(json!({"connected":api.connected()})),
         "yandex_library" => {
             drop(guard);
             match api.library().await {
@@ -183,6 +183,14 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
     }
     let state = &server.spotify;
     let cmd = text(&d["cmd"]);
+    if cmd == "yandex_authorize" {
+        // Public browser sign-in link from the Yandex Music token guide.
+        // The redirect remains on music.yandex.ru, outside the dock.
+        crate::open_url(
+            "https://oauth.yandex.ru/authorize?response_type=token&client_id=23cabbbdc6cd418abb4b39c32c41195d",
+        );
+        return response(json!({}));
+    }
     if cmd == "yandex_guide" {
         crate::open_url("https://ym.marshal.dev/token/#implicit-oauth");
         return response(json!({}));
@@ -218,11 +226,7 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
     }
     let api = state.api(server);
     match cmd {
-        "spotify_status" => {
-            let mut status = api.status();
-            status["ok"] = json!(true);
-            Json(status)
-        }
+        "spotify_status" => state.status(api.status()),
         "spotify_login" => match api.login(text(&d["client_id"]).trim()).await {
             Ok(url) => {
                 crate::open_url(&url);
@@ -332,13 +336,54 @@ fn login_required() -> Json<Value> {
     )}))
 }
 
+#[derive(Clone, Debug, PartialEq)]
+enum Destination {
+    Queue,
+    // Preserve the ordinary + button and Mix behaviour outside the picker.
+    Playlist(String),
+    Append(String),
+    New,
+    Merged,
+}
+
+impl Destination {
+    fn parse(d: &Value, count: usize) -> Option<Self> {
+        if d["queue"] == true {
+            return Some(Self::Queue);
+        }
+        if d["merge"] == true {
+            return Some(Self::Merged);
+        }
+        if count > 1 {
+            return Some(Self::New);
+        }
+        match d.get("destination") {
+            Some(Value::Null) => Some(Self::New),
+            Some(Value::String(id)) => Some(Self::Append(id.clone())),
+            Some(_) => None,
+            None => Some(Self::Playlist(d["id"].as_str()?.to_owned())),
+        }
+    }
+
+    fn id(&self) -> Option<&str> {
+        match self {
+            Self::Playlist(id) | Self::Append(id) => Some(id),
+            _ => None,
+        }
+    }
+
+    fn dialog(&self) -> bool {
+        matches!(self, Self::Append(_) | Self::New | Self::Merged)
+    }
+}
+
 struct Job {
     key: String,
     yandex: bool,
     collections: usize,
     completed: Vec<Value>,
     title: String,
-    pid: Option<String>,
+    destination: Destination,
     total: usize,
     processed: usize,
     matched: usize,
@@ -370,7 +415,9 @@ impl Job {
 
     fn view(&self) -> Json<Value> {
         response(json!({
-            "job": self.key, "id":self.pid.as_deref().unwrap_or_default(), "queue":self.pid.is_none(),
+            "job": self.key, "id":self.destination.id().unwrap_or_default(),
+            "queue":self.destination == Destination::Queue, "dialog":self.destination.dialog(),
+            "service":if self.yandex {"yandex"} else {"spotify"},
             "collections":self.collections, "finished":self.completed.len(), "title":self.title,
             "reports": (self.result.is_some() && self.collections>1).then_some(&self.completed),
             "total":self.total, "processed":self.processed, "matched":self.matched,
@@ -391,6 +438,18 @@ impl State {
         let spotify = self.api(server).status()["connected"] == true;
         let dir = server.app.inner.lock().dir.clone();
         (spotify, yandex::saved(&dir))
+    }
+
+    fn status(&self, mut status: Value) -> Json<Value> {
+        if let Some(job) = self.jobs.lock().front()
+            && job.destination.dialog()
+            && job.result.is_none()
+        {
+            status["import_job"] =
+                json!({"job":job.key, "service":if job.yandex {"yandex"} else {"spotify"}});
+        }
+        status["ok"] = true.into();
+        Json(status)
     }
 
     fn cancel_active(&self, yandex: bool) {
@@ -477,21 +536,22 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
     if !sources_enabled(&route) {
         return enable_sources();
     }
-    let merge = d["merge"] == true && imports.len() > 1;
+    let Some(destination) = Destination::parse(d, imports.len()) else {
+        return expired();
+    };
+    let merge = destination == Destination::Merged;
     let collections = if merge { 1 } else { imports.len() };
     let yandex = matches!(imports.first(), Some(Import::Yandex(..)));
-    let pid = if d["queue"] == true {
+    if destination == Destination::Queue {
         if !matches!(imports.as_slice(), [Import::Spotify(_,kind,_)] if kind=="track") {
             return error(i18n::text(
                 "В очередь можно добавить один трек",
                 "Queue a single track.",
             ));
         }
-        None
     } else {
         let e = server.app.inner.lock();
-        let pid = text(&d["id"]);
-        if e.lib.get(pid).is_none() {
+        if destination.id().is_some_and(|pid| e.lib.get(pid).is_none()) {
             return expired();
         }
         if let Some(message) = e.lib.save_error()
@@ -499,8 +559,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
         {
             return error(message);
         }
-        Some(pid.to_owned())
-    };
+    }
     let mut jobs = server.spotify.jobs.lock();
     if jobs.front().is_some_and(|j| j.result.is_none()) {
         return error(i18n::text("Импорт уже идёт", "An import is in progress."));
@@ -508,7 +567,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
     let key = rand::random::<u64>().to_string();
     let worker = server.clone();
     let job_key = key.clone();
-    let target = pid.clone();
+    let target = destination.clone();
     let task = tokio::spawn(async move {
         // One cancellable job owns the entire selection, even if the dock closes.
         let groups = if merge {
@@ -520,9 +579,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
             let valid = {
                 let current = worker.app.inner.lock();
                 Server::route(&current) == route
-                    && target
-                        .as_ref()
-                        .is_none_or(|pid| current.lib.get(pid).is_some())
+                    && target.id().is_none_or(|pid| current.lib.get(pid).is_some())
             };
             if !valid {
                 worker
@@ -552,7 +609,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
         collections,
         completed: Vec::new(),
         title: String::new(),
-        pid,
+        destination,
         total: 0,
         processed: 0,
         matched: 0,
@@ -598,21 +655,16 @@ struct Loaded {
     rows: std::collections::HashMap<String, Value>,
     link: String,
     collection: bool,
-    truncated: bool,
 }
 
 impl Loaded {
-    fn from_list(mut list: Playlist, public: bool, link: String, collection: bool) -> Self {
-        let available = api::MAX_ITEMS.saturating_sub(list.songs.len());
-        let truncated = list.skipped > available;
-        list.skipped = list.skipped.min(available);
+    fn from_list(list: Playlist, public: bool, link: String, collection: bool) -> Self {
         Self {
             list,
             public,
             link,
             collection,
             rows: Default::default(),
-            truncated,
         }
     }
 
@@ -620,7 +672,6 @@ impl Loaded {
         self.list.songs.extend(other.list.songs);
         self.list.skipped += other.list.skipped;
         self.public |= other.public;
-        self.truncated |= other.truncated;
     }
 
     fn deduplicate(&mut self) -> usize {
@@ -640,7 +691,6 @@ impl Import {
                 rows: mix.rows,
                 link: format!("https://open.spotify.com/playlist/{}", mix.id),
                 collection: true,
-                truncated: false,
             }),
             Self::Yandex(api, source) => Ok(Loaded::from_list(
                 api.read(&source).await?,
@@ -675,7 +725,6 @@ async fn run<F>(
     F: Future<Output = Result<Option<Value>, String>>,
 {
     let state = &server.spotify;
-    let merged = group.len() > 1;
     let mut combined: Option<Loaded> = None;
     for import in group {
         let loaded = match import.load().await {
@@ -696,33 +745,34 @@ async fn run<F>(
         }
     }
     let Some(mut loaded) = combined else { return };
-    if merged {
-        let (service, link) = if loaded.link.starts_with("https://music.yandex.ru/") {
-            (
-                i18n::text("Яндекс Музыка", "Yandex Music"),
-                "https://music.yandex.ru/collection/playlists",
-            )
-        } else {
-            ("Spotify", "https://open.spotify.com/collection/playlists")
-        };
-        loaded.list.title = format!(
-            "{} · {service}",
-            i18n::text("Мои плейлисты", "My playlists")
-        );
-        loaded.link = link.into();
+    if loaded.list.title.is_empty()
+        && let Some(song) = loaded.list.songs.first()
+    {
+        loaded.list.title.clone_from(&song.title);
     }
     // Count original slots for progress, then match each recording once in order.
     let total = loaded.deduplicate();
     let Loaded {
-        list,
+        mut list,
         public,
         mut rows,
-        link,
+        mut link,
         collection,
-        truncated,
     } = loaded;
     let imported = !rows.is_empty();
     state.update(key, |job| {
+        if job.destination == Destination::Merged {
+            let (service, library) = if job.yandex {
+                (
+                    i18n::text("Яндекс Музыка", "Yandex Music"),
+                    "https://music.yandex.ru/collection/playlists",
+                )
+            } else {
+                ("Spotify", "https://open.spotify.com/collection/playlists")
+            };
+            list.title = service.into();
+            link = library.into();
+        }
         job.title = list.title.clone();
         job.total = total;
         job.processed = total - list.songs.len();
@@ -771,7 +821,7 @@ async fn run<F>(
     state.update(key, |job| {
         let mut result = commit(
             server,
-            job.pid.as_deref(),
+            &job.destination,
             &link,
             route,
             &list.title,
@@ -787,10 +837,6 @@ async fn run<F>(
                 .enable_reference_mix(text(&result["pid"]));
             result["mix_pairs"] = count.into();
         }
-        if truncated {
-            result["truncated"] = true.into();
-            result["merged"] = merged.into();
-        }
         if public && collection {
             result["public_card"] = true.into();
         }
@@ -800,7 +846,7 @@ async fn run<F>(
 
 fn commit(
     server: &Server,
-    pid: Option<&str>,
+    destination: &Destination,
     link: &str,
     route: &Value,
     title: &str,
@@ -821,20 +867,25 @@ fn commit(
     {
         return expired();
     }
-    let Some(pid) = pid else {
+    if destination == &Destination::Queue {
         return response(e.enqueue_manual(hits.pop().unwrap()));
-    };
+    }
     if let Some(message) = e.lib.save_error()
         && !e.lib.can_retry()
     {
         return error(message);
     }
     drop(e);
-    apply_listing(
+    let many = match destination {
+        Destination::Append(_) => false,
+        Destination::New | Destination::Merged => true,
+        _ => collection,
+    };
+    save_listing(
         &server.app,
-        pid,
+        destination.id(),
         link,
         route.clone(),
-        (title.to_owned(), hits, collection, false),
+        (title.to_owned(), hits, many, false),
     )
 }

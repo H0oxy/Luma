@@ -178,7 +178,7 @@ fn soundcloud_only_import_creates_a_separate_playlist_and_preserves_the_original
     let save = |track| {
         commit(
             &server,
-            Some(&pid),
+            &Destination::Playlist(pid.clone()),
             link,
             &route,
             "My music",
@@ -209,7 +209,18 @@ fn playlist_commit_rechecks_sources_destination_and_blocks_in_match_order() {
     let mut b = hit("Two", "Test", 99);
     b["url"] = json!("https://www.youtube.com/watch?v=123456789ab");
     let url = format!("https://open.spotify.com/playlist/{ID}");
-    let save = |target, rows| commit(&server, Some(target), &url, &route, "My music", rows, true).0;
+    let save = |target: &str, rows| {
+        commit(
+            &server,
+            &Destination::Playlist(target.into()),
+            &url,
+            &route,
+            "My music",
+            rows,
+            true,
+        )
+        .0
+    };
     assert_eq!(save("deleted", vec![a.clone()])["ok"], false);
     server.app.inner.lock().s["music_proxy"] = json!("http://127.0.0.1:11111");
     assert_eq!(save(&pid, vec![a.clone()])["ok"], false);
@@ -225,6 +236,50 @@ fn playlist_commit_rechecks_sources_destination_and_blocks_in_match_order() {
     assert_eq!(list.tracks.as_slice(), [a]);
 }
 
+#[test]
+fn explicit_targets_append_without_renaming_and_batch_choices_always_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let pid = {
+        let mut e = server.app.inner.lock();
+        e.lib.create("Mine", false, "original")
+    };
+    let route = server.import_settings();
+    let input = json!({"destination":pid});
+    assert_eq!(Destination::parse(&input, 2), Some(Destination::New));
+    assert_eq!(
+        Destination::parse(&json!({"merge":true,"destination":pid}), 1),
+        Some(Destination::Merged)
+    );
+    assert_eq!(
+        Destination::parse(&json!({"destination":null}), 1),
+        Some(Destination::New)
+    );
+    let target = Destination::parse(&input, 1).unwrap();
+    let save = |dest| {
+        commit(
+            &server,
+            dest,
+            "https://open.spotify.com/collection/tracks",
+            &route,
+            "Liked Songs",
+            vec![hit("One", "Artist", 88)],
+            true,
+        )
+        .0
+    };
+    assert_eq!(save(&target)["added"], 1);
+    assert_eq!(save(&target)["added"], 0);
+    assert_eq!(save(&Destination::Append("missing".into()))["ok"], false);
+    let e = server.app.inner.lock();
+    assert_eq!(e.lib.lists.len(), 2);
+    let p = e.lib.get(&pid).unwrap();
+    assert_eq!(p.name, "Mine");
+    assert_eq!(p.source, "original");
+    assert_eq!(p.tracks.len(), 1);
+}
+
 #[tokio::test]
 async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
     let state = State::default();
@@ -235,7 +290,7 @@ async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
         collections: 1,
         completed: Vec::new(),
         title: String::new(),
-        pid: Some("p".into()),
+        destination: Destination::Playlist("p".into()),
         total: 8,
         processed: 5,
         matched: 4,

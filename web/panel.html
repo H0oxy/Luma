@@ -383,14 +383,14 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 .spotify-progress span{flex:1}.spotify-progress progress{width:100%;height:5px;accent-color:var(--lilac);display:block;margin-top:5px}
 #spotify-login{width:min(500px,calc(100% - 24px))}
 #spotify-login .dhead{margin-bottom:14px}
-#spotify-login:has(#import-library:not(.hidden)){padding-bottom:0}
+#spotify-login:has(#import-picker:not(.hidden) #import-library:not(.hidden)){padding-bottom:0}
 #import-by-link summary{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--lilac);font:550 14px var(--ui)}
 #import-by-link summary svg{width:15px;height:15px}
 #import-by-link[open] summary svg{rotate:90deg}
 #spotify-login .field{margin:7px 0;flex-wrap:wrap}
 #spotify-login .field .inp{flex:1 1 152px}
 #spotify-login .field .pbtn{flex-grow:0}
-@media(max-width:410px){#spotify-login .field .pbtn{flex-grow:1}.catalog-list small{display:none}}
+@media(max-width:410px){#spotify-login .field .pbtn{flex-grow:1}}
 #spotify-login p,#spotify-login ol{margin:8px 0;line-height:1.45}
 #spotify-login ol{padding-left:20px}
 #spotify-login li+li{margin-top:7px}
@@ -398,6 +398,28 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #spotify-login a{text-underline-offset:3px}
 #spotify-login h3{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
 #spotify-login .segment{margin:10px 0 14px}
+#spotify-login .segment button{gap:6px;min-height:36px}
+#spotify-login .segment button.on:active{transform:none}
+#spotify-login .segment svg{width:18px;height:18px}
+@media(max-width:380px){#spotify-login .segment button{white-space:normal;gap:4px;padding-inline:2px}}
+.catalog-list small{color:var(--mute);font:500 13px var(--ui);white-space:nowrap;flex:none}
+.import-target{display:flex;align-items:center;gap:10px;justify-content:space-between;margin:9px 0}
+.import-target select{width:auto;flex:1;cursor:pointer;font-size:14px;text-overflow:ellipsis}
+#import-single,#import-mode{flex-basis:100%}
+#import-mode{margin:0 8px 4px;color:var(--mute);font-size:13px}
+#import-job h3{margin:0;padding:0;border:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:8px}
+#import-job h3 svg{width:20px;height:20px}
+#import-job .spotify-progress{flex-wrap:wrap;margin:15px 0 5px}
+#import-job .spotify-progress>span{flex-basis:100%;overflow-wrap:anywhere;font-size:14px;line-height:1.45}
+#import-job progress{height:8px;margin-top:12px}
+#import-job .gbtn{margin-left:auto}
+#import-results{list-style:none;padding:0;margin:6px 0 16px}
+#import-results li{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#import-results button{color:var(--lilac);text-align:left;overflow-wrap:anywhere}
+#import-results small{display:block;color:var(--mute);font-size:13px;margin-top:4px}
+#import-results .err{color:var(--danger)}
+#spotify-login .hint strong{color:var(--text,#fff);font-weight:750}
+#import-job .pbtn{width:100%}
 #spotify-login .status{min-height:0;overflow-wrap:anywhere}
 #spotify-login .status:empty{margin:0}
 #spotify-login .copy-examples{display:flex;flex-wrap:wrap;gap:4px 14px}
@@ -406,7 +428,9 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #spotify-login .url{width:100%;margin:5px 0;text-align:left;color:var(--lilac)}
 #spotify-login .url .mono{font-size:13px;user-select:all;white-space:normal;overflow-wrap:anywhere}
 .catalog-list,.catalog-check{display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer}
-.catalog-list{min-height:44px;padding:8px;border-radius:10px}
+.catalog-rows{overflow:hidden;border-radius:10px}
+.catalog-list{min-height:44px;padding:8px}
+.catalog-list+.catalog-list,#import-liked:not(.hidden)+#import-lists .catalog-list:first-child{border-top:1px solid var(--line)}
 .catalog-list:hover,.catalog-list:has(:checked),#spotify-login .url:hover{background:var(--hi)}
 .catalog-list span{flex:1;min-width:0;overflow-wrap:anywhere}
 .catalog-list svg{height:18px;width:18px;color:var(--mute)}
@@ -416,9 +440,11 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #import-library .catalog-check:has(#import-all){border-bottom:1px solid var(--line);margin-bottom:4px;color:var(--mute)}
 #import-actions{position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;padding:10px 0 16px;background:#242429;border-top:1px solid var(--line);margin-top:6px}
 #import-actions .pbtn{min-width:156px}
-@media(max-width:410px){#import-actions .pbtn{width:100%}}
-#pl-found .import-report{display:block;overflow-wrap:anywhere;padding:8px 0;font-size:13px;border-bottom:1px solid var(--line)}
-#pl-found .import-report button{text-align:left;overflow-wrap:anywhere;color:var(--lilac)}
+@media(max-width:410px){
+ #import-actions .pbtn{width:100%}
+ .import-target{flex-direction:column;align-items:stretch;gap:5px;margin:2px 0}
+ .import-target select{width:100%;flex:auto;padding:8px}
+}
 #spotify-disconnect{flex:none}
 @media(max-width:380px){#spotify-login{padding:16px}#spotify-login h2{font-size:19px}#spotify-login .segment button{font-size:12px}}
 .found .spotify-link{justify-content:flex-start;max-width:100%;gap:5px;margin-top:4px;color:var(--ok);font-size:12px}
@@ -577,7 +603,7 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 #feed-list .dx-tests small{color:var(--mute);font-size:13px;line-height:1.35;text-align:left;margin:4px 0 0}
 #feed-tip{margin:0 4px 14px}
 .pref-open svg:last-child{width:16px;height:16px;color:var(--mute)}
-.import-service>svg{margin-left:auto}
+.import-service>svg:last-child{margin-left:auto}
 .pref-open .bridge-ok svg{width:14px;height:14px;color:inherit}
 #import-account{margin-top:8px;flex-wrap:wrap;gap:4px 8px}
 #import-account #spotify-disconnect{margin-left:auto}
@@ -825,6 +851,18 @@ body:has(#mini.show) .page{padding-bottom:36px}
 </style><link rel="stylesheet" href="/studio.css"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-spotify" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="11.5" fill="#1ed760" stroke="none"/>
+    <g fill="none" stroke="#101014" stroke-linecap="round">
+      <path d="M5 8.6c4.6-1.4 10.1-1 14 1.2" stroke-width="2.1"/>
+      <path d="M6 12.2c4-1.2 8.4-.8 11.9 1.2" stroke-width="1.8"/>
+      <path d="M7 15.6c3.1-.9 6.7-.7 9.6 1" stroke-width="1.55"/>
+    </g>
+  </symbol>
+  <symbol id="i-yandex-music" viewBox="0 0 24 24">
+    <rect width="24" height="24" rx="6" fill="#111" stroke="none"/>
+    <path fill="#ffda16" stroke="none" d="M12.5 1l.8 7.1 3.2-6.8-1.6 7.1 5.2-5.2-3.8 6.6 6.3-3.1-5.3 4.7 5.7-.1-5.6 1.8 5.2 2.8-6.2-1.2 4.2 4.8-5.3-3.6 2 6.2-3.6-5.4-.2 6.3-1.6-6.4-2.6 6.1 1-7-5 5.8 3.5-6.8-6.9 4.1 5.8-5.7-6.9 1.7L8 11.3 1.8 10l6.6-.4-5.1-4.4 6.1 3.3L6.6 2l4.3 6 .2-6.1.7 6.3z"/>
+  </symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></symbol>
   <symbol id="i-lists" viewBox="0 0 24 24"><path d="M3 6h13M3 12h9M3 18h7"/><path d="M16 18v-7l5-1"/><circle cx="14" cy="18" r="2"/></symbol>
   <symbol id="i-queue" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><path d="M3 15h18M3 20h18"/></symbol>
@@ -1351,8 +1389,8 @@ body:has(#mini.show) .page{padding-bottom:36px}
       <section>
         <h2 class="pref-head" style="--badge:#556cdc"><svg aria-hidden="true"><use href="#i-cloud"/></svg>Импорт плейлистов</h2>
         <div class="pref-box">
-          <button type="button" class="pref-open import-service" id="spotify-settings" aria-haspopup="dialog">Spotify<span class="bridge-ok hidden" id="spotify-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
-          <button type="button" class="pref-open import-service" id="yandex-settings" aria-haspopup="dialog">Яндекс Музыка<span class="bridge-ok hidden" id="yandex-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+          <button type="button" class="pref-open import-service" id="spotify-settings" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-spotify"/></svg>Spotify<span class="bridge-ok hidden" id="spotify-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+          <button type="button" class="pref-open import-service" id="yandex-settings" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-yandex-music"/></svg>Яндекс Музыка<span class="bridge-ok hidden" id="yandex-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
         </div>
       </section>
       <section>
@@ -1433,8 +1471,10 @@ body:has(#mini.show) .page{padding-bottom:36px}
 </dialog>
 <dialog id="spotify-login" aria-labelledby="spotify-title">
   <div class="dhead between"><h2 id="spotify-title">Импорт плейлистов</h2><button id="spotify-close" class="icon" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <div id="import-picker">
   <details id="import-by-link" open>
     <summary>Ссылка из Spotify или Яндекс Музыки<svg aria-hidden="true"><use href="#i-right"/></svg></summary>
+    <label class="import-target">Куда сохранить<select id="import-link-target"></select></label>
     <div class="field">
       <input id="import-url" class="inp" type="url" autocomplete="off" spellcheck="false" aria-label="Ссылка на плейлист" placeholder="Ссылка на плейлист">
       <button id="import-link" class="pbtn">Импортировать</button>
@@ -1442,15 +1482,15 @@ body:has(#mini.show) .page{padding-bottom:36px}
     <button id="import-paste" class="tint"><svg aria-hidden="true"><use href="#i-copy"/></svg>Вставить и импортировать</button>
     <p class="hint">В плейлисте нажмите «Поделиться» → «Скопировать ссылку». Для открытых ссылок вход не нужен.</p>
   </details>
-  <p class="hint">Luma ищет записи на YouTube и SoundCloud. До 500 треков из каждого плейлиста. Версии могут отличаться.</p>
+  <p class="hint">Luma ищет записи на YouTube и SoundCloud. Версии могут отличаться.</p>
   <div id="import-feedback" class="status" role="status"></div>
   <h3>Мои плейлисты</h3>
   <div class="segment" role="group" aria-label="Музыкальный сервис">
-    <button id="import-spotify" class="on" aria-pressed="true">Spotify</button>
-    <button id="import-yandex" aria-pressed="false">Яндекс Музыка</button>
+    <button id="import-spotify" class="on" aria-pressed="true"><svg aria-hidden="true"><use href="#i-spotify"/></svg>Spotify</button>
+    <button id="import-yandex" aria-pressed="false"><svg aria-hidden="true"><use href="#i-yandex-music"/></svg>Яндекс Музыка</button>
   </div>
   <div id="spotify-setup" class="hidden">
-    <p class="hint">Для входа нужен Spotify Premium. Настройка понадобится один раз.</p>
+    <p class="hint">Для входа нужен <strong>Spotify Premium</strong>. Настройка понадобится один раз.</p>
     <ol class="hint">
       <li><a id="spotify-dashboard" href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Откройте Spotify Dashboard</a> <span>и нажмите Create app.</span></li>
       <li>Заполните App name и App description. Выберите Web API.
@@ -1472,9 +1512,10 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <div id="yandex-setup" class="hidden">
     <p class="hint">Для личных плейлистов нужен токен Яндекс Музыки. Он хранится в диспетчере учётных данных Windows.</p>
     <ol class="hint">
-      <li><a id="yandex-guide" href="https://ym.marshal.dev/token/#implicit-oauth" rel="noopener noreferrer" target="_blank">Откройте раздел «Через браузер»</a> <span>и нажмите ссылку oauth.yandex.ru.</span></li>
-      <li>Войдите в Яндекс. Сразу скопируйте весь адрес с #access_token и вставьте ниже.</li>
+      <li><a id="yandex-authorize" href="https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d" rel="noopener noreferrer" target="_blank">Войдите в Яндекс</a><span> и разрешите доступ.</span></li>
+      <li>Сразу скопируйте весь адрес с #access_token и вставьте ниже.</li>
     </ol>
+    <a class="hint" id="yandex-guide" href="https://ym.marshal.dev/token/#implicit-oauth" rel="noopener noreferrer" target="_blank">Инструкция по получению токена</a>
     <div class="field">
       <input id="yandex-token" class="inp" type="password" spellcheck="false" autocomplete="off" aria-label="Токен Яндекс Музыки" placeholder="Токен или адрес после входа" maxlength="4096">
       <button id="yandex-connect" class="pbtn">Подключить</button>
@@ -1489,14 +1530,26 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <div id="import-library" class="hidden">
     <button id="spotify-upgrade" class="gbtn tint hidden">Разрешить доступ к «Мне нравится»</button>
     <label class="catalog-check"><input type="checkbox" id="import-all">Выбрать все</label>
-    <label id="import-liked" class="catalog-list"><input type="checkbox" id="liked-check"><svg class="liked" aria-hidden="true"><use href="#i-heart"/></svg><span>Мне нравится</span></label>
-    <div id="import-lists"></div>
+    <div class="catalog-rows">
+      <label id="import-liked" class="catalog-list"><input type="checkbox" id="liked-check"><svg class="liked" aria-hidden="true"><use href="#i-heart"/></svg><span>Мне нравится</span><small id="liked-count"></small></label>
+      <div id="import-lists"></div>
+    </div>
     <div id="library-feedback" class="status" role="status"></div>
     <button id="lists-more" class="gbtn hidden">Повторить</button>
     <div id="import-actions">
+      <label id="import-single" class="import-target hidden">Куда сохранить<select id="import-target"></select></label>
+      <div id="import-mode" class="hidden"></div>
       <label class="catalog-check"><input type="checkbox" id="import-merge">В один плейлист</label>
       <button id="import-selected" class="pbtn" disabled>Импортировать</button>
     </div>
+  </div>
+  </div>
+  <div id="import-job" class="hidden">
+    <h3 id="import-job-title"></h3>
+    <div class="spotify-progress" id="import-progress" role="status"></div>
+    <div id="import-summary" class="status" role="status"></div>
+    <ul id="import-results"></ul>
+    <button id="import-again" class="pbtn hidden">Вернуться к выбору</button>
   </div>
 </dialog>
 <dialog id="menu" aria-labelledby="menu-title">
@@ -3438,7 +3491,7 @@ function finishPlaylistAdd(input,target,instance,r,skipped=0) {
     if (target === viewPl && $("pl-url").value.trim() === input) $("pl-url").value = "";
     const into = () => r.pid !== target ? tr("Новая подборка «{0}». ",r.name) : target !== viewPl ? tr("Плейлист «{0}». ",r.name) : "";
     if (r.pid && here) showPlaylist(r.pid,true);
-    const message = () => into() + (r.truncated ? (r.merged ? tr("Обработано до 500 треков из каждого плейлиста. ") : tr("Обработаны только первые 500 треков. ")) : "")
+    const message = () => into() + (r.truncated ? tr("Обработаны только первые 500 треков. ") : "")
       + (r.public_card ? tr("В открытой карточке может быть только часть списка. ") : "")
       + tr("Добавлено {0} из {1}",r.added,r.found+skipped) + (r.found - r.added - r.banned > 0 ? tr(", {0} уже были",r.found-r.added-r.banned) : "")
       + (r.banned ? tr(", {0} в чёрном списке",r.banned) : "") + (r.filling ? tr(". Названия {0} треков подтянутся в фоне",r.filling) : "")

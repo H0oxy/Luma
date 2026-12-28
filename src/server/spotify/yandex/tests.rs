@@ -87,7 +87,7 @@ async fn connection_and_likes_use_the_vault_and_preserve_order() {
             Json(json!({"result":{"account":{"uid":17}}}))
         }))
         .route("/users/17/playlists/list",get(||async{
-            Json(json!({"result":[{"kind":3,"uid":17,"title":"Likes"},{"kind":104,"uid":"17","title":"Own","trackCount":2}]}))
+            Json(json!({"result":[{"kind":3,"uid":17,"title":"Likes"},{"kind":501,"uid":17,"title":"Old transfer","trackCount":0},{"kind":104,"uid":"17","title":"Own","trackCount":2}]}))
         }))
         .route("/users/17/likes/playlists",get(||async{
             Json(json!({"result":[{"playlist":{"kind":"9","owner":{"uid":18},"title":"Saved"}}]}))
@@ -104,6 +104,8 @@ async fn connection_and_likes_use_the_vault_and_preserve_order() {
     let mut restored = Api::load(dir.path()).unwrap();
     restored.root = api.root;
     let library = restored.library().await.unwrap();
+    assert_eq!(library["lists"].as_array().unwrap().len(), 2);
+    assert_eq!(library["liked_count"], 3);
     assert_eq!(library["lists"][0]["title"], "Own");
     assert_eq!(
         library["lists"][1]["url"],
@@ -121,12 +123,51 @@ async fn connection_and_likes_use_the_vault_and_preserve_order() {
 }
 
 #[tokio::test]
+async fn long_lists_and_likes_resolve_every_batch_in_order() {
+    let ids = || (1..=613).map(|id| json!({"id":id})).collect::<Vec<_>>();
+    let mut api = fixture(
+        Router::new()
+            .route(
+                "/users/17/likes/tracks",
+                get(move || async move { Json(json!({"result":{"library":{"tracks":ids()}}})) }),
+            )
+            .route(
+                "/playlist/long",
+                get(move || async move {
+                    Json(json!({"result":{"title":"List","trackCount":613,"tracks":ids()}}))
+                }),
+            )
+            .route(
+                "/tracks",
+                post(|Form(fields): Form<HashMap<String, String>>| async move {
+                    let batch: Vec<_> = fields["track-ids"]
+                        .split(',')
+                        .rev()
+                        .map(|key| song_row(key.parse().unwrap()))
+                        .collect();
+                    assert!(batch.len() <= 100);
+                    Json(json!({"result":batch}))
+                }),
+            ),
+        Some(TOKEN),
+    )
+    .await;
+    api.uid = Some("17".into());
+    for src in [Source::Shared("long".into()), Source::Likes] {
+        let list = api.read(&src).await.unwrap();
+        assert_eq!(list.songs.len(), 613);
+        assert_eq!(list.songs[612].id, "613");
+        assert_eq!(list.skipped, 0);
+    }
+}
+
+#[tokio::test]
 async fn selected_lists_are_saved_independently_or_merged_in_order() {
     use crate::{
         App,
         server::{
             Server,
-            spotify::{Import, Job, run},
+            spotify::{Destination, Import, Job, run},
         },
     };
     let api = fixture(
@@ -159,7 +200,11 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
             collections: if merge { 1 } else { 2 },
             completed: vec![],
             title: String::new(),
-            pid: Some(pid.clone()),
+            destination: if merge {
+                Destination::Merged
+            } else {
+                Destination::New
+            },
             total: 0,
             processed: 0,
             matched: 0,
@@ -172,11 +217,7 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
         } else {
             vec![vec![items("first")], vec![items("second")]]
         };
-        // Start with a non-empty local list. No source playlist may replace it.
-        server.app.inner.lock().lib.add(
-            &pid,
-            vec![json!({"url":"https://soundcloud.com/test/base","duration":12})],
-        );
+        // Even a completely empty existing playlist must remain untouched.
         let lookup = |song: Song| async move {
             Ok(Some(
                 json!({"url":format!("https://soundcloud.com/test/{}",song.id),"title":song.id,"duration":song.seconds}),
@@ -190,7 +231,8 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
         assert_eq!(status["done"], true);
         assert_eq!(status["result"]["ok"], true);
         let e = server.app.inner.lock();
-        assert_eq!(e.lib.get(&pid).unwrap().tracks.len(), 1);
+        assert!(e.lib.get(&pid).unwrap().tracks.is_empty());
+        assert_eq!(e.lib.lists.len(), if merge { 2 } else { 3 });
         let titles = |id: &str| {
             e.lib
                 .get(id)
@@ -202,6 +244,10 @@ async fn selected_lists_are_saved_independently_or_merged_in_order() {
         };
         if merge {
             assert_eq!(status["skipped"], 1);
+            assert_eq!(
+                status["result"]["name"],
+                crate::i18n::text("Яндекс Музыка", "Yandex Music")
+            );
             assert_eq!(
                 titles(status["result"]["pid"].as_str().unwrap()),
                 ["1", "2", "3"]

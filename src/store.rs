@@ -960,24 +960,28 @@ impl Library {
 
     pub fn collection(
         &mut self,
-        pid: &str,
+        pid: Option<&str>,
         name: &str,
         source: &str,
         tracks: Vec<Value>,
     ) -> Option<(String, usize)> {
-        let p = self.get_mut(pid)?;
         let keys = track_keys(&tracks);
         if keys.iter().all(String::is_empty) {
-            return Some((pid.to_owned(), 0));
+            return pid.map(|id| (id.to_owned(), 0));
         }
-        // The destination is empty in either branch. Publish its header and
-        // the first batch of tracks together, including on a later save retry.
-        let id = if p.tracks.is_empty() {
-            p.source = source.into();
-            if !name.trim().is_empty() {
-                p.name = name.trim().chars().take(60).collect();
+        // None means an explicitly new collection, even when the active
+        // playlist is empty. Publish the name and first tracks in one save.
+        let id = if let Some(pid) = pid {
+            let p = self.get_mut(pid)?;
+            if p.tracks.is_empty() {
+                p.source = source.into();
+                if !name.trim().is_empty() {
+                    p.name = name.trim().chars().take(60).collect();
+                }
+                pid.to_owned()
+            } else {
+                self.insert_playlist(name, source)
             }
-            pid.to_owned()
         } else {
             self.insert_playlist(name, source)
         };
@@ -1749,7 +1753,7 @@ mod tests {
         let t = json!({"url":"https://x/song","title":"song","artist":"A"});
         lib.add(&own, vec![t.clone()]);
         let (mix, added) = lib
-            .collection(&own, "Микс", "https://x/list", vec![t.clone()])
+            .collection(Some(&own), "Микс", "https://x/list", vec![t.clone()])
             .unwrap();
         assert_eq!(added, 1);
         assert_ne!(own, mix);

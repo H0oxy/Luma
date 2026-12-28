@@ -24,9 +24,24 @@ const Spotify = (() => {
   const spotifyLink = /^(?:spotify:|https?:\/\/(?:open\.spotify\.com|spotify\.link|spoti\.fi)(?:[/?#]|$))/i;
   const dialogOpen = () => $("spotify-login").open;
 
+  const serviceName = service => service === "yandex" ? tr("Яндекс Музыка") : "Spotify";
+
+  function destinations() {
+    const lists = lib?.lists || [];
+    for (const id of ["import-target","import-link-target"]) {
+      const field = $(id);
+      field.replaceChildren(h("option",{value:"",text:tr("Новый плейлист")}),
+        ...lists.map(p => h("option",{value:p.id,text:p.name})));
+      field.value = "";
+    }
+  }
+
   function selectProvider(next) {
     clearAccount();
     provider = next;
+    visible($("import-job"),false);
+    visible($("import-picker"),true);
+    destinations();
     for (const service of ["spotify","yandex"]) {
       const button = $("import-"+service);
       button.classList.toggle("on",service === provider);
@@ -34,8 +49,13 @@ const Spotify = (() => {
     }
   }
 
-  function switchAccount(next) {
+  function switchAccount(next,link) {
+    if (task?.dialog) return showJob();
     selectProvider(next);
+    if (link) {
+      $("import-url").value = link;
+      $("import-by-link").open = true;
+    }
     return account();
   }
 
@@ -52,7 +72,7 @@ const Spotify = (() => {
   async function account(action = "status") {
     const instance = S?.instance;
     if (instance == null) return;
-    const ya = provider === "yandex";
+    const service = provider, ya = service === "yandex";
     const field = $(ya ? "yandex-token" : "spotify-id"), submit = $(provider+"-connect");
     const dialog = $("spotify-login"), status = $("spotify-status"), logout = $("spotify-disconnect");
     const value = field.value.trim();
@@ -62,8 +82,8 @@ const Spotify = (() => {
     clearTimeout(authTimer);
     visible($("import-library"),false);
     submit.disabled = logout.disabled = true;
-    const current = () => rev === authRevision && S?.instance === instance && dialogOpen();
-    const call = (action, data) => request(instance,action,data,provider);
+    const current = () => rev === authRevision && provider === service && S?.instance === instance && dialogOpen();
+    const call = (action, data) => request(instance,action,data,service);
     const credentials = action !== "login" ? {} : ya ? {token:tokenFrom(value)} : {client_id:value};
     if (ya) field.value = "";
     message(status,() => action === "login" ? tr("Подключаю…") : "");
@@ -76,6 +96,11 @@ const Spotify = (() => {
     }
     submit.disabled = logout.disabled = false;
     if (!r.ok) return message(status,() => r.error || tr("Не получилось"),"err");
+    if (!task && r.import_job) {
+      const entry = {instance,service:r.import_job.service,dialog:true,job:r.import_job.job};
+      beginDialog(entry);
+      return follow(entry);
+    }
     if (!$("import-url").value) $("import-by-link").open = !r.connected && !r.pending;
     visible($(provider+"-ready"),r.connected);
     visible($("import-ready"),r.connected && !r.pending && !r.error);
@@ -108,6 +133,7 @@ const Spotify = (() => {
     };
     const all = $("import-all"), merge = $("import-merge"), actionButton = $("import-selected");
     const choices = new Map();
+    text("liked-count","");
     let loading = true;
     all.checked = merge.checked = false;
     function selected() {
@@ -119,6 +145,11 @@ const Spotify = (() => {
       all.checked = count > 0 && count === choices.size;
       all.indeterminate = count > 0 && count < choices.size;
       actionButton.disabled = count === 0;
+      if (count !== 1) $("import-target").value = "";
+      visible($("import-single"),count === 1 && !merge.checked);
+      visible($("import-mode"),count > 0 && (count > 1 || merge.checked));
+      text("import-mode",merge.checked ? tr("Будет создан плейлист «{0}»",serviceName(service))
+        : tr("Каждый плейлист сохранится отдельно со своим названием"));
       actionButton.textContent = count ? tr("Импортировать ({0})",count) : tr("Импортировать");
     }
     function choice(url,box) {
@@ -127,6 +158,7 @@ const Spotify = (() => {
       choices.set(url,box);
     }
     if (!upgrade) choice(ya ? "https://music.yandex.ru/collection/tracks" : "https://open.spotify.com/collection/tracks",$("liked-check"));
+    merge.onchange = update;
     all.onchange = () => {
       for (const box of choices.values()) box.checked = all.checked;
       update();
@@ -145,16 +177,19 @@ const Spotify = (() => {
       const data = await call("library",{offset});
       if (!current()) return;
       more.disabled = false;
-      if (!data.ok) {
+      if (!data.ok || (data.service && data.service !== service)) {
         loading = false;
         update();
         more.onclick = () => page(offset);
         visible(more,true);
         more.textContent = tr("Повторить");
-        return message(feedback,() => data.error || tr("Не получилось"),"err");
+        return message(feedback,() => data.error || tr("Не удалось загрузить список. Повторите попытку."),"err");
       }
+      if (offset === 0 && Number.isInteger(data.liked_count))
+        text("liked-count",tr("{0} тр.",data.liked_count));
       for (const row of data.lists || []) {
-        if (choices.has(row.url)) continue;
+        const valid = ya ? yandexLink.test(row.url) : spotifyLink.test(row.url);
+        if (!valid || choices.has(row.url) || (ya && row.count === 0)) continue;
         const box = h("input",{type:"checkbox"});
         choice(row.url,box);
         lists.append(h("label",{class:"catalog-list",title:row.title},box,icon("note"),
@@ -170,10 +205,66 @@ const Spotify = (() => {
     await page(0);
   }
 
-  async function importFromDialog(raw,urls,merge) {
+  function showJob() {
+    visible($("import-picker"),false);
+    visible($("import-job"),true);
+    const dialog = $("spotify-login");
+    if (!dialog.open) dialog.showModal();
+    dialog.scrollTop = 0;
+  }
+
+  function beginDialog(entry) {
+    ++authRevision;
+    clearTimeout(authTimer);
+    $("yandex-token").value = "";
+    task = entry;
+    message($("import-summary"),() => "");
+    $("import-results").replaceChildren();
+    visible($("import-again"),false);
+    $("import-progress").replaceChildren(h("progress",{"aria-label":tr("Импорт плейлиста")}));
+    visible($("import-progress"),true);
+    $("import-job-title").replaceChildren(icon(entry.service === "yandex" ? "yandex-music" : "spotify"),
+      serviceName(entry.service));
+    showJob();
+  }
+
+  function finishDialog(entry,reply,result) {
+    const rows = reply.reports || [{...result,skipped:reply.skipped || 0}];
+    const saved = rows.filter(row => row.ok && row.added > 0).length;
+    const complete = result.ok && (saved === rows.length || !!entry.destination);
+    const summary = () => reply.reports
+      ? (result.error ? result.error+" " : "") + tr("Сохранено плейлистов — {0} из {1}",saved,reply.collections)
+      : result.error || (saved ? tr("Импорт завершён") : tr("Новых треков нет"));
+    if (saved) {
+      tick();
+      if (entry.input && $("pl-url").value.trim() === entry.input) $("pl-url").value = "";
+    }
+    if (!dialogOpen()) return toast(summary());
+    message($("import-summary"),summary,complete ? "ok" : "err");
+    const results = $("import-results");
+    for (const [index,row] of rows.entries()) {
+      if (!reply.reports && !row.ok) continue;
+      const title = row.name || row.title || tr("Плейлист {0} из {1}",index+1,rows.length);
+      const open = () => {
+        if (S?.instance !== entry.instance) return;
+        $("spotify-login").close();
+        return openPlaylist(row.pid);
+      };
+      const duplicates = row.found - row.added - (row.banned || 0);
+      const detail = row.error || tr("Добавлено {0} из {1}",row.added,(row.found ?? row.added) + (row.skipped || 0))
+        + (duplicates > 0 ? tr(", {0} уже были",duplicates) : "")
+        + (row.banned ? tr(", {0} в чёрном списке",row.banned) : "")
+        + (row.public_card ? " · "+tr("В открытой карточке может быть только часть списка. ") : "");
+      results.append(h("li",{},row.ok && row.pid ? h("button",{onclick:open},title,icon("right")) : title,
+        h("small",{class:row.ok ? "" : "err",text:detail})));
+    }
+    visible($("import-again"),true);
+  }
+
+  async function importFromDialog(raw,urls,merge = false) {
     const feedback = $("import-feedback"), field = $("import-url");
-    const area = lanes[0], pid = viewPl || S?.active, instance = S?.instance;
-    if (task || area.submit.disabled) {
+    const instance = S?.instance;
+    if (task || lanes[0].submit.disabled) {
       feedback.scrollIntoView?.({block:"nearest"});
       return message(feedback,() => tr("Импорт уже идёт."));
     }
@@ -182,17 +273,24 @@ const Spotify = (() => {
       field.focus();
       return message(feedback,() => tr("Вставьте ссылку на плейлист Spotify или Яндекс Музыки."),"err");
     }
-    if (!pid) return message(feedback,() => tr("Загрузка…"));
-    $("spotify-login").close();
-    await openPlaylist(pid);
-    if (instance !== S?.instance || pid !== viewPl) return;
-    visible($("pl-import"),true);
-    if (urls?.length > 1) {
-      area.select(yandexLink.test(url) ? "yandex" : true);
-      return start(area,null,url,null,null,{urls,merge});
+    if (instance == null) return;
+    const service = yandexLink.test(url) ? "yandex" : "spotify";
+    const destination = merge || urls?.length > 1 ? null : $(urls ? "import-target" : "import-link-target").value || null;
+    const entry = {instance,service,destination,dialog:true,input:urls ? null : url};
+    beginDialog(entry);
+    const r = urls?.length > 1
+      ? await request(instance,"batch",{urls,merge},service)
+      : await request(instance,"import",{url,destination,merge},service);
+    if (task !== entry || instance !== S?.instance) return;
+    if (r.ok && r.job) return follow({...entry,job:r.job});
+    task = null;
+    visible($("import-progress"),false);
+    if (r.login_required && dialogOpen()) {
+      await switchAccount(service,url);
+      if (dialogOpen() && provider === service) message(feedback,() => r.error,"err");
+      return;
     }
-    area.input.value = url;
-    return submit(url,url,false);
+    finishDialog(entry,r,r);
   }
 
   async function pasteLink() {
@@ -275,7 +373,7 @@ const Spotify = (() => {
       const instance = S?.instance;
       if (task || instance == null) return;
       const r = await request(instance,"progress");
-      if (instance === S?.instance && !task && r.ok && r.job && !r.done)
+      if (instance === S?.instance && !task && r.ok && r.job && !r.done && !r.dialog)
         follow({instance,area:lanes[+r.queue],pid:r.id,job:r.job});
     };
     area.select(false);
@@ -285,15 +383,23 @@ const Spotify = (() => {
   function init() {
     lanes.push(lane(false),lane(true));
     $("lists-import").onclick = () => switchAccount(provider);
-    $("spotify-settings").onclick = $("import-spotify").onclick = () => switchAccount("spotify");
-    $("yandex-settings").onclick = $("import-yandex").onclick = () => switchAccount("yandex");
+    for (const service of ["spotify","yandex"]) {
+      $(service+"-settings").onclick = () => switchAccount(service);
+      $("import-"+service).onclick = () => {
+        if (service !== provider || !dialogOpen()) return switchAccount(service);
+      };
+    }
+    $("import-again").onclick = () => {
+      $("import-url").value = "";
+      return switchAccount(provider);
+    };
     $("import-paste").onclick = pasteLink;
     $("import-link").onclick = () => importFromDialog($("import-url").value);
     $("import-url").onkeydown = e => { if (e.key === "Enter") $("import-link").click(); };
     $("spotify-close").onclick = () => $("spotify-login").close();
     $("spotify-login").addEventListener("close",() => { if (!dialogOpen()) clearAccount(); });
     // Open setup links in the system browser, including from the OBS dock.
-    for (const [service,action] of [["spotify","dashboard"],["yandex","guide"]]) {
+    for (const [service,action] of [["spotify","dashboard"],["yandex","guide"],["yandex","authorize"]]) {
       $(service+"-"+action).onclick = async e => {
         e.preventDefault();
         const r = await request(S.instance,action,{},service);
@@ -351,6 +457,9 @@ const Spotify = (() => {
       const spotify = spotifyLink.test(url), yandex = yandexLink.test(url);
       area.select(yandex ? "yandex" : spotify);
       if (!spotify && !yandex) return;
+      if (!queue && !task && (yandex || !/(?:\/track\/|^spotify:track:)/i.test(url))) {
+        return switchAccount(yandex ? "yandex" : "spotify",url);
+      }
     } else if (area.active !== true) { area.select(false); return; }
     return start(area,input,url);
   }
@@ -366,7 +475,7 @@ const Spotify = (() => {
     return start(area,input,null,null,mix);
   }
 
-  async function start(area,input,url,button,mix,batch) {
+  async function start(area,input,url,button,mix) {
     const {queue,found,status} = area, pid = viewPl, instance = S?.instance;
     const service = yandexLink.test(url) ? "yandex" : "spotify";
     if (instance == null || area.submit.disabled) return;
@@ -375,8 +484,7 @@ const Spotify = (() => {
     area.submit.disabled = true;
     if (button) button.disabled = true;
     message(status,() => url || mix ? tr("Подбираю записи…") : tr("Ищу «{0}»…",input));
-    const r = batch ? await request(instance,"batch",{...batch,id:pid},service)
-      : mix ? await request(instance,"import",{mix,id:pid})
+    const r = mix ? await request(instance,"import",{mix,id:pid})
       : url ? await request(instance,"import",{url,queue,...(queue ? {} : {id:pid})},service)
       : await request(instance,"search",{q:input});
     if (instance !== S?.instance) return;
@@ -429,7 +537,8 @@ const Spotify = (() => {
   async function follow(entry) {
     task = entry;
     const {instance,area,job,input,pid,button} = entry;
-    const {queue,progress,status} = area;
+    const {queue,status} = area || {};
+    const progress = entry.dialog ? $("import-progress") : area.progress;
     const cancel = h("button",{class:"gbtn",text:tr("Отменить импорт")});
     const label = h("span"), bar = h("progress",{"aria-label":tr("Импорт плейлиста")});
     const active = () => task === entry && S?.instance === instance;
@@ -469,6 +578,7 @@ const Spotify = (() => {
         }
         if (r.collections > 1) label.textContent = tr("Плейлист {0} из {1}",r.finished+1,r.collections)
           + (r.title ? " · "+r.title : "") + " · "+label.textContent;
+        else if (entry.dialog && r.title) label.textContent = r.title+" · "+label.textContent;
         entry.timer = setTimeout(poll,900);
         return;
       }
@@ -482,23 +592,7 @@ const Spotify = (() => {
       const result = r.result || (r.done ? r : {ok:false,error:L(
         "Не удалось проверить статус импорта. Проверьте результат перед повтором.",
         "Could not check the import status. Check the result before importing again.") + (r.error ? " "+r.error : "")});
-      if (r.reports) {
-        tick();
-        const saved = r.reports.filter(row=>row.ok && row.added>0).length;
-        const summary = () => (result.error ? result.error+" " : "") + tr("Сохранено плейлистов — {0} из {1}",saved,r.collections);
-        if (!area.active || pid !== viewPl) return toast(summary());
-        message(status,summary,saved === r.collections ? "ok" : "err");
-        visible(area.found,true);
-        area.found.replaceChildren(...r.reports.map((row,index) => {
-          const title = row.title || tr("Плейлист {0} из {1}",index+1,r.collections);
-          const name = row.ok && row.added > 0 ? h("button",{text:title,onclick:() => openPlaylist(row.pid)}) : title;
-          const detail = row.error || tr("Добавлено {0} из {1}",row.added,row.found+row.skipped)
-            + (row.truncated ? " · "+tr("Обработаны только первые 500 треков. ") : "")
-            + (row.public_card ? " · "+tr("В открытой карточке может быть только часть списка. ") : "");
-          return h("li",{class:"import-report"},name," · "+detail);
-        }));
-        return;
-      }
+      if (entry.dialog) return finishDialog(entry,r,result);
       if (result.ok) tick();
       if (button) {
         button.disabled = result.ok && !result.banned;

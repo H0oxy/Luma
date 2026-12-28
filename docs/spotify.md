@@ -45,7 +45,7 @@ Disconnect cancels an active import and invalidates the session.
 
 Built-in search returns up to ten track results. Collections use paginated
 Web API requests. A missing, local or non-track item counts as skipped.
-Both modes use the ordinary 500-item import limit.
+The picker reads all available pages, including pages after the first 500 items.
 
 ### Public links failed after connecting an account
 
@@ -103,7 +103,7 @@ profile with an isolated interface directory.
    Copying replaces the clipboard. Neither action modifies the playlist.
 2. Paste the copied JSON into the playlist add field in Luma, or select
    Spotify and import the file. The panel accepts up to 1 MiB and 2,000
-   tracks per Mix. Ordinary catalogue links retain the 500-item limit.
+   tracks per Mix. Catalogue imports are paginated separately.
 3. Review the matched pairs in Smart mix. A transition can use a manual
    or automatic cue, or fall back to local measurements.
 

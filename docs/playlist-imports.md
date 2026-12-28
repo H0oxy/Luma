@@ -13,20 +13,24 @@ reject a request because of the region, account permissions or a rate limit.
 - Choose Spotify or Yandex Music. After sign-in the dialog loads playlists
   from that account automatically. Check individual rows or **Select all**.
   Liked Songs is a separate choice. Switching accounts clears the selection.
-- By default each checked list keeps its name and gets its own destination.
-  The first can fill the currently selected empty playlist. An existing
-  nonempty playlist keeps its name, source and recordings.
-- **Merge into one playlist** concatenates the selected lists in display
-  order, with Liked Songs first if selected. Keep the first occurrence of
-  a catalogue ID, then deduplicate matched recording URLs at insertion.
-  If a list cannot be read, the merged import stops before saving.
-- Each source playlist contributes its first 500 slots, including skipped
-  or unavailable entries. The panel reports truncation. A public Spotify
-  embed may expose fewer items. Desktop Mix has its own import limit.
+- A single selection or a link defaults to a new playlist with the original
+  title. The destination selector also offers existing Luma playlists.
+  Appending preserves the name and source, even for an empty playlist.
+- Selecting multiple playlists creates one new playlist per nonempty result.
+  The current playlist remains untouched. Names come from the source.
+- **Merge into one playlist** always creates a new playlist named Spotify
+  or Yandex Music in the current language, even for a single selection.
+  Merge in display order, with Liked Songs first if selected. Keep the first
+  occurrence of each catalogue ID and deduplicate matched recording URLs at
+  insertion. A list read error stops the merged import before saving.
+- Spotify pages through the full list and Yandex Music resolves all returned
+  track IDs in batches of 100. A public Spotify embed may expose fewer items.
+  Desktop Mix has its own import limit.
 
-The server holds one job for a selection. Closing the dock leaves the job
-running. The regular progress and cancellation commands work for either
-service. Cancellation preserves finished playlists and prevents late writes.
+The server holds one job for a selection. Progress, cancellation and results
+stay in the dialog. Only clicking a result opens its playlist. Closing the
+dialog or dock leaves the job running. Reopening the dialog resumes monitoring
+the current job. Cancellation preserves finished playlists and prevents late writes.
 Separate imports report individual failures and continue with the next
 playlist. A destination or source settings change stops pending work.
 
@@ -44,7 +48,7 @@ identifiers, and `/users/{owner}/playlists/{kind}`. The personal
 [unofficial catalogue endpoints](https://ym.marshal.dev/api/) and may need
 updates if the service changes. HTTP 451 is reported as a regional restriction.
 
-For personal access, use the [token instructions](https://ym.marshal.dev/token/#implicit-oauth).
+The sign-in link opens Yandex OAuth directly. The separate [token instructions](https://ym.marshal.dev/token/#implicit-oauth) explain the redirect.
 The masked field accepts a token or the Yandex Music redirect address.
 The panel extracts the token locally and clears the field. Treat it as a
 password. The server verifies the account ID and stores the token and ID
@@ -53,8 +57,11 @@ Music API receives the OAuth header. Redirects are disabled. The settings
 response contains only connection flags for these two services.
 
 Own and saved playlists come from separate requests. A failure reading saved
-playlists leaves the user's own playlists available with a warning. Resolve
-short track rows in batches of 100 IDs and restore their original order.
+playlists leaves the user's own playlists available with a warning.
+Ignore zero-track placeholders and show the Liked Songs count from the
+account's short ID list. The panel validates service identity and link
+domains before displaying a response. Resolve short track rows in batches of
+100 IDs and restore their original order.
 No account playlists are edited and no audio comes from either catalogue.
 
 ## Matching and checks

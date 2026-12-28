@@ -62,3 +62,22 @@ after acquiring a background slot and again before falling back from a file
 probe. Disabling a site skips its remaining lookups. A test changes the proxy
 before the third track and disables the site before starting a lookup.
 Requests already in progress can finish on the route they started with.
+
+## Playlist picker lost its selection or displayed empty rows
+
+Clicking the active tab cleared the current selection and started another
+account request. The panel now ignores that click. It checks the provider,
+request revision, player instance and row URLs before updating the picker.
+The previous picker displayed empty Yandex Music records, while the separate
+Liked Songs row had no count. Skip empty placeholders and count the short track
+IDs from the likes response. Panel tests use a delayed page, mixed links
+and a repeated click. Service fixtures verify the count and empty rows.
+
+## A playlist import could rename an empty local playlist
+
+The picker reused the normal add action and opened the current playlist
+to display progress. An empty destination could then inherit the imported
+name and source. The dialog now owns progress and passes an explicit
+destination. Creating a collection and adding its first tracks share one
+save. Tests cover a previously empty library, separate and merged selections,
+appending without renaming, cancellation and opening a result by choice.
