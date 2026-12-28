@@ -1,8 +1,9 @@
 //! A late, isolated consonant or percussion accent may survive the
 //! broad-band descent. Restore the incoming pre-roll before trying to
 //! carry a quiet tail through the arrival. No vocal identity is inferred.
-use super::{FRAME, HOP, Landing, Plan, RATE, average, db, energy, ramp};
-use crate::audio::crossfade::render_pair::tone::attack::low;
+use super::{FRAME, HOP, average, db};
+#[cfg(test)]
+use super::{Landing, Plan, RATE, attack::low, energy, ramp};
 
 pub(super) fn detail(pcm: &[u8]) -> Vec<f64> {
     let mut previous = [0.; 2];
@@ -23,7 +24,7 @@ pub(super) fn detail(pcm: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-fn final_accent(power: &[f64]) -> Option<usize> {
+pub(super) fn final_accent(power: &[f64]) -> Option<usize> {
     let mut best = None;
     let mut start = None;
     let mut strength = 5.;
@@ -46,6 +47,7 @@ fn final_accent(power: &[f64]) -> Option<usize> {
     best
 }
 
+#[cfg(test)]
 fn balance(old: &[f64], new: &[f64], arrival: usize, first: usize) -> Option<f32> {
     let before = |len| {
         old.get(arrival.checked_sub(len)?..arrival)
@@ -65,6 +67,7 @@ fn balance(old: &[f64], new: &[f64], arrival: usize, first: usize) -> Option<f32
     (lift >= 1.).then_some(lift as f32)
 }
 
+#[cfg(test)]
 fn bass_arrival(old: &[u8], new: &[u8], arrival: usize, first: usize) -> Option<()> {
     let old = low(old.get(arrival.checked_sub(30 * HOP)? * FRAME..arrival * FRAME)?);
     let new = low(new.get(first.checked_sub(20 * HOP)? * FRAME..(first + 15 * HOP) * FRAME)?);
@@ -73,8 +76,9 @@ fn bass_arrival(old: &[u8], new: &[u8], arrival: usize, first: usize) -> Option<
         .then_some(())
 }
 
+#[cfg(test)]
 impl Landing {
-    pub(in crate::audio::crossfade::render_pair) fn preroll(
+    pub(in crate::audio::crossfade) fn preroll(
         &self,
         base: &Plan,
         old: &[u8],

@@ -81,12 +81,19 @@ second search, a 50-song batch, blocked rows and retrying a partial batch.
 The bundled yt-dlp returned 79 YouTube recommendations and 50 SoundCloud
 recommendations in sample lookups. Availability and ranking vary by track.
 
-The playlist row action starts Endless Jam directly. The server resolves
-the playlist ID and recording URL before and after the lookup. A removed
-row or a newer Jam start or stop invalidates the pending action. Only a
-successful lookup replaces the previous recommendations. Tests cover a
-reorder, stale actions, and preserving the playing song, a viewer request
-and a manual addition.
+The playlist row now offers a one-off **Similar tracks** picker as well as
+the direct **Start Jam** action. Both resolve the playlist ID, recording
+URL and optional row ID. A removed row invalidates a late reply. A newer
+Jam start or stop also invalidates a pending direct start. Previewing a
+song leaves the current session alone.
+
+Taking the catalogue's first rows verbatim could bury every other artist
+behind a long run by the seed artist. [Local ordering](playlist-order.md)
+now considers nearby alternatives, including across refill boundaries.
+Tests cover cached order, stale actions, single-artist lists, exhausted
+seeds, and preserving the playing song, a viewer request and a manual
+addition. The panel test adds one song, starts and stops both ways and
+verifies that the manual addition survives.
 
 ## Saving the current track
 
@@ -112,23 +119,24 @@ audio device.
 
 ## Download queue
 
-The Downloads tab accepts one title or public recording link per line.
-Semicolons also separate entries. For titles, check enabled sources in
-sequence. Require a unique exact match and verify the full metadata again.
-Ambiguous results need a direct link. Each check issues a single-use,
-60-second ticket bound to the route and output settings. Only the player
-holds the resolved streams. A Windows picker grants a folder by ID.
+The Downloads tab accepts titles and public recording links separated by
+newlines or semicolons. Title lookup checks both artist and title orders,
+then verifies the full source metadata. When several authorized results
+identify the same recording, Luma can rank them by publisher and views.
+If the choice remains ambiguous, use a direct link.
 
-The panel processes one row at a time and stores the list and results in
-local storage. Keep it open during a batch. On reload, review the destination
-and confirm permission again before continuing. Completed rows are skipped.
-Transient lookups retry after two and four seconds. FFmpeg retries a dropped
-seekable HTTP stream at its byte offset within the active transfer. Restarting
-the player discards temporary output for an incomplete row.
+A successful lookup issues a single-use ticket bound to the route and
+output settings. It expires after 60 seconds. Only the player keeps the
+resolved streams. The Windows picker grants access to the chosen folder.
 
-The web fixtures exercise cancellation, retry, duplicate URLs and recovery.
-Run `cargo test --locked --jobs 1 --bin luma -- server::download music::tests::download --include-ignored --test-threads=1`
-with FFmpeg for the local audio, video and interrupted range fixtures.
+After a panel reload, review the queue and grant permission again.
+Completed rows are skipped. To resume an eligible direct HTTP transfer,
+select the same folder. The player checks the saved parts in
+`.luma-parts`, the source validator and the returned byte range.
+If they no longer match, the transfer requires a fresh start.
+
+Local fixtures cover cancellation, duplicate URLs, interrupted transfers,
+changed sources, access denials and split video and audio streams.
 
 ## Viewer requests and My queue
 
@@ -242,18 +250,16 @@ allowlisting, local origin checks, export isolation and header filtering.
 
 ### Automatic Twitch renewal and reconnect
 
-- Public clients do not need a Client Secret. A valid refresh grant is renewed without user interaction; a confidential client uses its own stored secret.
-- Keep the in-flight grant during startup and retry Windows credential-store errors. Flush a rotated grant even if shutdown interrupts validation before the account is published.
-- A failed Helix refresh or EventSub revocation wakes validation immediately. Socket loss alone never removes the grant. Keep a configured client secret when an actual grant is revoked; explicit logout or changing the client clears it.
-- A failed Client ID settings write leaves the previous session intact. Record socket close codes and chat errors; reconnect without waiting for an interrupted reward scan.
-- Verification: local fixtures cover two public refreshes across restart, the delayed startup save, failed Client ID writes, immediate authorization rechecks and subscription revocation. Twitch requires consent again if the refresh grant itself expires or is revoked.
+Temporary OAuth outages and slow EventSub subscriptions could interrupt
+a valid session. The player retains the grant through temporary failures,
+retries credential writes and flushes rotated tokens during shutdown.
+A confirmed invalid grant requires another login. A stale dock cannot
+replace the Client ID or discard the current grant.
 
-### Keep Twitch connected through OAuth outages and slow subscriptions
-
-- Only explicit settings saves replace Client ID. Login requests from stale OBS/browser panels cannot replace the current ID or discard the current grant.
-- Bound the optional OAuth preflight. A confirmed invalid grant requires login; a temporary validation outage only triggers a background recheck and does not block the EventSub connection.
-- Service Ping and buffer notifications while starting subscriptions. Keep reading the old socket during Twitch-initiated handoffs for rewards and chat. Ordinary socket failures use the existing automatic reconnect loop.
-- Verification: local mocks cover stale Client ID, temporary validation failure, Ping/Pong during a delayed subscription, delivery of an early event and a confirmed invalid grant.
+While starting subscriptions, the player handles Ping messages and
+buffers early notifications. During a Twitch-initiated handoff it keeps
+reading the old connection. Local fixtures cover token rotation, stale
+commands, temporary outages, delayed subscriptions and revocation.
 
 ### Confidential Twitch apps stuck on sign-in
 
@@ -284,15 +290,11 @@ allowlisting, local origin checks, export isolation and header filtering.
 - **Verification** The dock test checks pause, resume, upcoming covers,
   a different song, duplicate URLs across playlists and viewer requests.
 
-### Reversed titles failed and interrupted downloads lost progress
+## Widget reloads and the analysis selector
 
-- **Cause** Lookup recognized only artist-first pairs. A single global
-  ticket and a live FFmpeg connection could not survive a panel reload.
-- **Fix** Match both orders, recheck upload titles and rank equivalent,
-  authorized recordings by verified publisher and views. Ask on ambiguity.
-  Windows limits jobs by free memory and CPU and runs one export at a time.
-  The panel restores the list without consent or folder grants. Reselect
-  the same folder to reuse direct HTTP parts in `.luma-parts`. Require a
-  matching validator and exact range, or ask before starting over.
-- **Verification** Local fixtures cover interrupted and changed objects,
-  access denials, split MP4, completed files, cancellation and source choice.
+The widget used to fetch the entire queue on startup and fallback. Tests
+compare `/api/widget-state` with the event stream and its order cursor.
+
+The Smart mix number field took half the space and clipped the unit.
+The controls now fit their contents and wrap for long values. The
+[audit](audit-playback-and-widget.md) checked both languages and OBS.

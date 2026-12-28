@@ -54,6 +54,9 @@ impl Command {
             .as_array()?
             .iter()
             .find(|r| r["on"] == true && string(r, "name").to_lowercase() == trigger)?;
+        if rule["action"] == "skip" && engine.paused() {
+            return None;
+        }
         Some(Self {
             id: id.into(),
             uid: uid.into(),
@@ -148,7 +151,7 @@ impl Limits {
         let config = &engine.s["interaction"];
         if config["enabled"] != true
             || !config["commands"].as_array()?.contains(&rule)
-            || (action == "skip" && track != engine.chat_track())
+            || (action == "skip" && (engine.paused() || track != engine.chat_track()))
         {
             return None;
         }
@@ -401,6 +404,45 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_delayed_chat_skip_cannot_override_the_hosts_pause() {
+        let dir = tempfile::tempdir().unwrap();
+        let (tw, api) = mock_twitch(dir.path(), Router::new()).await.unwrap();
+        {
+            let mut e = tw.engine.lock();
+            let song = json!({"url":"https://youtu.be/abcd1234567","title":"Test","duration":180});
+            e.received("order", "Viewer", "Test");
+            e.commit_order("order".into(), "Test".into(), Ok((song, None)));
+            let eid = e.snapshot()["queue"][0]["eid"].as_u64().unwrap();
+            e.command(&json!({"cmd":"play_now","eid":eid})).unwrap();
+            assert_eq!(e.snapshot()["now"]["eid"], eid);
+        }
+        tw.engine.lock().s["interaction"] = json!({"enabled":true,"commands":[
+            {"on":true,"name":"!скип","action":"skip","access":"all","cooldown":0}]});
+        let skip = vote(&tw, "a", "requested");
+        let epoch = skip.track;
+        tw.engine.lock().command(&json!({"cmd":"pause"}));
+        let mut limits = Limits::default();
+        assert!(limits.answer(&tw, &api, skip).await.is_none());
+        let paused = tw.engine.lock().snapshot();
+        assert_eq!(paused["paused"], true);
+        assert_eq!(tw.engine.lock().chat_track(), epoch);
+        assert!(tw.engine.lock().pending_answers().is_empty());
+        // A message sent while paused must not become an active skip after Play.
+        let data = json!({"payload":{"subscription":{"type":"channel.chat.message"},
+            "event":{"broadcaster_user_id":"account","chatter_user_id":"b",
+            "message_id":"late","message":{"text":"!скип"},"badges":[]}}});
+        assert!(Command::parse(&tw, "account", &data).is_none());
+        tw.engine.lock().command(&json!({"cmd":"pause"}));
+        let fresh = vote(&tw, "a", "active");
+        assert!(limits.answer(&tw, &api, fresh).await.is_some());
+        assert!(tw.engine.lock().chat_track().is_none());
+        assert_eq!(
+            tw.engine.lock().pending_answers(),
+            vec![("order".to_owned(), false)]
+        );
+    }
+
+    #[tokio::test]
     async fn votes_count_through_cooldowns_once_per_user_and_never_cross_tracks() {
         let dir = tempfile::tempdir().unwrap();
         let (tw, api) = mock_twitch(
@@ -437,6 +479,11 @@ mod tests {
         }
         assert_eq!(limits.ballots["!скип"].users.len(), 2);
         assert!(tw.engine.lock().chat_track().is_some());
+        let last = vote(&tw, "c", "during-pause");
+        tw.engine.lock().command(&json!({"cmd":"pause"}));
+        assert!(limits.answer(&tw, &api, last).await.is_none());
+        assert_eq!(limits.ballots["!скип"].users.len(), 2);
+        tw.engine.lock().command(&json!({"cmd":"pause"}));
         assert!(
             limits
                 .answer(&tw, &api, vote(&tw, "c", "4"))

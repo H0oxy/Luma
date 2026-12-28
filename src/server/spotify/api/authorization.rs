@@ -1,5 +1,5 @@
-//! A single account per installation. The vault contains only Client ID and
-//! refresh token. Access tokens and in-progress PKCE attempts stay in memory.
+//! A single account per installation. Access tokens and in-progress PKCE
+//! attempts stay in memory. A local grant ID survives refresh token rotation.
 use super::{CatalogError, failed, malformed, text, unavailable};
 use crate::vault;
 use parking_lot::Mutex;
@@ -34,6 +34,8 @@ struct State {
     active: Option<(String, Instant)>,
     dirty: bool,
     pending: Option<login::Pending>,
+    library_access: bool,
+    library_grant: Option<u64>,
     error: String,
 }
 
@@ -42,6 +44,7 @@ struct Tokens {
     access_token: String,
     expires_in: u64,
     refresh_token: Option<String>,
+    scope: Option<String>,
 }
 
 fn storage_error() -> String {
@@ -59,7 +62,10 @@ fn sign_in() -> String {
 impl State {
     fn persist(&mut self, path: &Path) -> Result<(), String> {
         if self.dirty {
-            let saved = json!({"client_id":self.client_id, "refresh_token":self.refresh});
+            let mut saved = json!({"client_id":self.client_id, "refresh_token":self.refresh,"library_access":self.library_access});
+            if let Some(id) = self.library_grant {
+                saved["library_grant"] = json!(id);
+            }
             vault::write(path, &saved).map_err(|_| storage_error())?;
             self.dirty = false;
             self.error.clear();
@@ -103,6 +109,8 @@ impl Api {
                 {
                     state.client_id = id.to_owned();
                     state.refresh = refresh.to_owned();
+                    state.library_access = value["library_access"] == true;
+                    state.library_grant = value["library_grant"].as_u64();
                 } else {
                     state.error = storage_error();
                 }
@@ -144,11 +152,17 @@ impl Api {
         let _ = state.persist(&self.0.path);
         json!({
             "connected": !state.refresh.is_empty(),
+            "library_access":!state.refresh.is_empty() && state.library_access,
             "client_id":state.client_id,
             "redirect_uri": login::REDIRECT,
             "pending":state.pending.is_some(),
             "error":state.error,
         })
+    }
+
+    pub fn cancel_login(&self) {
+        // The browser may have finished the sign-in since the panel's last poll.
+        self.0.state.lock().pending = None;
     }
 
     pub fn logout(&self) -> Result<(), String> {
@@ -161,8 +175,30 @@ impl Api {
         Ok(())
     }
 
-    pub(super) fn session(&self) -> u64 {
+    // No profile request or token copy is needed to bind an unfinished
+    // Liked Songs import to this login. Issue an ID on first use only.
+    pub(in crate::server::spotify) fn library_grant(&self) -> Result<u64, String> {
+        let mut state = self.0.state.lock();
+        if state.refresh.is_empty() || !state.library_access {
+            return Err(sign_in());
+        }
+        if state.library_grant.is_none() {
+            state.dirty = true;
+        }
+        let id = *state.library_grant.get_or_insert_with(rand::random);
+        state.persist(&self.0.path)?;
+        Ok(id)
+    }
+
+    pub(in crate::server::spotify) fn session(&self) -> u64 {
         self.0.state.lock().generation
+    }
+
+    pub(super) fn check_session(&self, generation: u64) -> Result<(), CatalogError> {
+        if self.session() != generation {
+            return Err(sign_in().into());
+        }
+        Ok(())
     }
 
     fn client(&self) -> Result<&Client, String> {
@@ -306,11 +342,8 @@ impl Api {
                 return Err(CatalogError::from_response(response).await);
             }
             let data = response.json::<Value>().await.map_err(|_| malformed())?;
-            return if self.session() == generation {
-                Ok(data)
-            } else {
-                Err(sign_in().into())
-            };
+            self.check_session(generation)?;
+            return Ok(data);
         }
         Err(sign_in().into())
     }

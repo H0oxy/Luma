@@ -181,14 +181,30 @@ impl PreparedPair {
     pub(crate) fn new(plan: Plan, tail: &[u8], head: &[u8]) -> Option<Self> {
         let sections = Self::sections(&plan, tail, head)?;
         let ends = sections.map(fingerprint);
-        let anchors = sections.map(anchors);
+        let mut checks = sections.map(anchors);
+        // Long verified runouts can put nearly every witness in silence.
+        // Keep all original checks and additionally sample the music before
+        // the cut. Never count overlapping observations as separate proof.
+        if plan.trailing >= (super::TAIL_SECONDS * RATE as f64) as usize
+            && checks[0].iter().filter(|a| a.informative).count() < 3
+        {
+            let end = sections[0].len() - plan.trailing * FRAME;
+            for probe in anchors(&sections[0][..end]) {
+                if checks[0]
+                    .iter()
+                    .all(|a| a.at.abs_diff(probe.at) >= WINDOW + 2 * SHIFT + 4)
+                {
+                    checks[0].push(probe);
+                }
+            }
+        }
         let revision = TransitionGraph::next_revision();
         Some(Self {
             plan,
             revision,
             inputs: None,
             ends,
-            anchors,
+            anchors: checks,
         })
     }
 
@@ -290,6 +306,10 @@ impl PreparedPair {
             return None;
         }
         let mut plan = self.plan.clone();
+        if !exact[0] && plan.missed_padding.is_some() {
+            // Sparse anchors do not certify every sample of a quiet tail.
+            plan.missed_padding = Some(0);
+        }
         if !exact[0]
             && let Some((source, pcm)) = &mut plan.retimed
         {
@@ -343,6 +363,60 @@ impl PreparedPair {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn a_long_runout_needs_three_independent_music_witnesses_and_provenance() {
+        let mut plan = Plan::plain(2 * RATE).unwrap();
+        plan.trailing = 31 * RATE;
+        plan.missed_padding = Some(30 * RATE);
+        plan.info["join"] = 147.into();
+        let mut tail: Vec<u8> = (0..4 * RATE)
+            .flat_map(|i| (i as i16).wrapping_mul(67).to_le_bytes().repeat(2))
+            .collect();
+        let head = tail.clone();
+        tail.resize(35 * RATE * FRAME, 0);
+        let ready = PreparedPair::new(plan, &tail, &head).unwrap();
+        let exact = ready
+            .reuse_after_seek(&tail, &head, 180., 180., None)
+            .unwrap();
+        assert_eq!(exact.missed_padding, Some(30 * RATE));
+        assert!(
+            ready.anchors[0][..ANCHORS]
+                .iter()
+                .filter(|a| a.informative)
+                .count()
+                < 3
+        );
+        tail.copy_within(0..(35 * RATE - 23) * FRAME, 23 * FRAME);
+        assert!(
+            ready
+                .reuse_after_seek(&tail, &head, 180., 180., None)
+                .is_none()
+        );
+        let shifted = ready
+            .reuse_with_tolerance(&tail, &head, 180., 180., true)
+            .unwrap();
+        assert_eq!(shifted.missed_padding, Some(0));
+        let mark = ready.anchors[0][ANCHORS].at + 3 * RATE / 2;
+        let mut quieter = tail.clone();
+        for word in quieter[(mark - SHIFT) * FRAME..(mark + WINDOW + SHIFT) * FRAME]
+            .as_chunks_mut::<2>()
+            .0
+        {
+            *word = (i16::from_le_bytes(*word) / 2).to_le_bytes();
+        }
+        assert!(
+            ready
+                .reuse_with_tolerance(&quieter, &head, 180., 180., true)
+                .is_none()
+        );
+        tail[mark * FRAME..(mark + WINDOW) * FRAME].fill(0);
+        assert!(
+            ready
+                .reuse_with_tolerance(&tail, &head, 180., 180., true)
+                .is_none()
+        );
+    }
+
     #[test]
     fn a_seek_before_the_saved_exit_keeps_the_original_long_outro() {
         let mut plan = Plan::plain((5.3 * RATE as f64).round() as usize).unwrap();
@@ -493,169 +567,6 @@ mod tests {
                 .reuse_with_tolerance(&loud, &head, duration, 180., true)
                 .is_none()
         );
-    }
-
-    // Optional real-decoder regression on the owner's existing MP3 library.
-    // No source writes, playback, network or audio output.
-    #[test]
-    #[ignore = "Set LUMA_SEEK_LIBRARY and LUMA_SEEK_PAIRS to local numbered MP3 files"]
-    fn local_decoder_seek_keeps_prepared_exit() {
-        use std::{path::Path, process::Command, time::Instant};
-        fn hidden(name: &str) -> Command {
-            let mut cmd = Command::new(name);
-            #[cfg(windows)]
-            {
-                use std::os::windows::process::CommandExt;
-                cmd.creation_flags(0x08000000);
-            }
-            cmd
-        }
-        let dir = std::env::var_os("LUMA_SEEK_LIBRARY").unwrap();
-        let pairs = std::env::var("LUMA_SEEK_PAIRS").unwrap();
-        let files = std::fs::read_dir(dir)
-            .unwrap()
-            .filter_map(Result::ok)
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "mp3"))
-            .collect::<Vec<_>>();
-        let find = |n: &str| {
-            files
-                .iter()
-                .find(|p| p.file_name().unwrap().to_string_lossy().starts_with(n))
-                .unwrap()
-        };
-        let dur = |p: &Path| {
-            let out = hidden("ffprobe")
-                .args([
-                    "-v",
-                    "error",
-                    "-show_entries",
-                    "format=duration",
-                    "-of",
-                    "csv=p=0",
-                ])
-                .arg(p)
-                .output()
-                .unwrap();
-            assert!(out.status.success());
-            String::from_utf8_lossy(&out.stdout)
-                .trim()
-                .parse::<f64>()
-                .unwrap()
-        };
-        let pcm = |p: &Path, seek: f64, len: f64| {
-            let out = hidden("ffmpeg")
-                .args([
-                    "-v",
-                    "error",
-                    "-filter_threads",
-                    "1",
-                    "-threads",
-                    "1",
-                    "-protocol_whitelist",
-                    "file",
-                    "-ss",
-                    &format!("{seek:.6}"),
-                    "-i",
-                ])
-                .arg(p)
-                .args([
-                    "-t",
-                    &len.to_string(),
-                    "-vn",
-                    "-af",
-                    "volume=-3.00dB",
-                    "-f",
-                    "s16le",
-                    "-ac",
-                    "2",
-                    "-ar",
-                    "44100",
-                    "pipe:1",
-                ])
-                .output()
-                .unwrap();
-            assert!(
-                out.status.success(),
-                "{}: {}",
-                p.display(),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            out.stdout
-        };
-        for pair in pairs.split(',') {
-            let (x, y) = pair.split_once('-').unwrap();
-            let (a, b) = (find(x), find(y));
-            let (da, db) = (dur(a), dur(b));
-            let start = (da - 46.).max(0.);
-            let tail = pcm(a, start, 48.);
-            let head = pcm(b, 0., 41.);
-            let duration = start + tail.len() as f64 / (FRAME * RATE) as f64;
-            let hints = super::super::CueHints {
-                incoming_seconds: db,
-                ..Default::default()
-            };
-            let plan =
-                super::super::render_preview(&tail, &head, duration, hints, [None, None]).unwrap();
-            let plan = if std::env::var_os("LUMA_CUE_SCAN").is_some() {
-                let started = Instant::now();
-                let index = super::super::CueIndex::new(&head);
-                let indexed = started.elapsed();
-                let selected = super::super::render_preview_with_cues(
-                    &tail,
-                    &head,
-                    duration,
-                    super::super::CueHints {
-                        deep_entry: true,
-                        ..hints
-                    },
-                    [None, None],
-                    index.as_ref(),
-                )
-                .unwrap();
-                println!(
-                    "{pair}: cue index {}, index {:?}, old entry {:.2}, new entry {:.2}, cue {}, total {:?}",
-                    index.is_some(),
-                    indexed,
-                    plan.offset(),
-                    selected.offset(),
-                    selected.info["cue_at"],
-                    started.elapsed()
-                );
-                assert!(selected.trailing <= plan.trailing || selected.info["cue_at"].is_null());
-                if !selected.info["cue_at"].is_null() {
-                    let at = selected.info["cue_at"].as_f64().unwrap();
-                    assert!(
-                        at >= selected.offset()
-                            && at <= selected.offset() + selected.frames as f64 / RATE as f64
-                    );
-                }
-                selected
-            } else {
-                plan
-            };
-            let target = plan.target() as f64 / RATE as f64;
-            let pair_saved = PreparedPair::new(plan, &tail, &head).unwrap();
-            // The user seeks very near the end but still before the join.
-            let seek = (duration - (target + 2.).max(25.) + 0.013).max(start + 0.1);
-            let after = pcm(a, seek, 48.);
-            let actual_duration = seek + after.len() as f64 / (FRAME * RATE) as f64;
-            let timer = Instant::now();
-            let actual = pair_saved.reuse_with_tolerance(&after, &head, actual_duration, db, true);
-            println!(
-                "{pair}: seek {:.2}, target {:.2}, duration {:.4}->{:.4}, reused {}, compare {:?}",
-                seek,
-                target,
-                duration,
-                actual_duration,
-                actual.is_some(),
-                timer.elapsed()
-            );
-            let actual = actual.expect("same cached recording, still ahead of join");
-            assert_eq!(actual.frames, pair_saved.plan.frames);
-            assert_eq!(actual.curve, pair_saved.plan.curve);
-            assert_eq!(actual.trailing, pair_saved.plan.trailing);
-        }
     }
 
     #[test]

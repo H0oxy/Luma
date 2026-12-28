@@ -754,6 +754,71 @@ async fn missed_purchases_are_ordered_once_and_backlog_is_bounded() -> Result<()
 }
 
 #[tokio::test]
+async fn full_scan_keeps_the_earliest_refundable_purchase_and_fulfilled_rewards() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let (tw, _) = mock_twitch(dir.path(), Router::new()).await?;
+    for n in 0..MAX_ORDERS - 2 {
+        tw.engine.lock().received(&format!("held-{n}"), "u", "song");
+    }
+    let (tx, mut rx) = tokio::sync::mpsc::channel(2);
+    let purchase = |id: &str, at: &str, status: &str| json!({"id":id,"reward":{"id":"mine"},"redeemed_at":at,"status":status});
+    let early = purchase("early", "2026-03-01T11:00:00+01:00", "unfulfilled");
+    eventsub::Inbox::new(&tx).merge(
+        &tw,
+        vec![
+            purchase("paid", "2026-03-01T10:00:02Z", "fulfilled"),
+            purchase("late", "2026-03-01T10:00:01Z", "unfulfilled"),
+            early.clone(),
+            early,
+            purchase("tie", "2026-03-01T10:00:00Z", "unfulfilled"),
+            purchase("unknown", "", "unfulfilled"),
+        ],
+    );
+    assert_eq!(rx.try_recv()?.0, "early");
+    assert_eq!(rx.try_recv()?.0, "paid");
+    assert_eq!(tw.engine.lock().order_count(), MAX_ORDERS);
+    let state = tw.state.lock();
+    assert!(!state.pending.contains_key("paid"));
+    assert_eq!(state.pending["early"].answer, None);
+    for id in ["late", "tie", "unknown"] {
+        assert_eq!(state.pending[id].answer, Some(false));
+    }
+    Ok(())
+}
+
+#[tokio::test]
+async fn completed_charge_gets_the_last_slot_even_when_its_update_arrives_first() -> Result<()> {
+    for update_first in [false, true] {
+        let dir = tempfile::tempdir()?;
+        let (tw, _) = mock_twitch(dir.path(), Router::new()).await?;
+        for n in 0..MAX_ORDERS - 1 {
+            tw.engine.lock().received(&format!("held-{n}"), "u", "song");
+        }
+        let (tx, mut rx) = tokio::sync::mpsc::channel(1);
+        let mut inbox = eventsub::Inbox::new(&tx);
+        if update_first {
+            tw.notification(&json!({
+                "subscription":{"type":"channel.channel_points_custom_reward_redemption.update"},
+                "event":{"id":"paid","status":"fulfilled","reward":{"id":"mine"}}
+            }), &mut inbox);
+        }
+        let status = if update_first {
+            "unfulfilled"
+        } else {
+            "fulfilled"
+        };
+        inbox.merge(&tw, vec![
+            json!({"id":"first","reward":{"id":"mine"},"redeemed_at":"2026-03-01T10:00:00Z"}),
+            json!({"id":"paid","reward":{"id":"mine"},"redeemed_at":"2026-03-01T10:00:01Z","status":status}),
+        ]);
+        assert_eq!(rx.try_recv()?.0, "paid");
+        assert_eq!(tw.state.lock().pending["first"].answer, Some(false));
+        assert!(tw.engine.lock().already_fulfilled("paid"));
+    }
+    Ok(())
+}
+
+#[tokio::test]
 async fn protects_reward_when_purchase_only_exists_on_twitch() -> Result<()> {
     let dir = tempfile::tempdir()?;
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();

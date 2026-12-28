@@ -18,6 +18,8 @@ const MAX_INDEX_BYTES: u64 = 1280 * LIMIT as u64;
 const FILE: &str = "mix-profiles-v1.json";
 type Rows = HashMap<String, (u32, Profile)>;
 
+mod jam;
+
 #[derive(Default)]
 struct State {
     rows: Rows,

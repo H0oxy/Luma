@@ -25,7 +25,7 @@ aside{position:fixed;inset:0 auto 0 0;width:var(--left);z-index:5;display:flex;f
 .sect{border-top:1px solid var(--line);margin:19px 10px 9px;padding-top:16px;font-size:13px;font-weight:570;color:var(--mute)}.sect .icon{margin-right:-9px;color:#c4c0ce;width:32px;height:32px}
 .plist{padding:7px 10px;border-radius:10px;gap:11px;justify-content:flex-start;width:100%;min-height:46px;color:#e3e1eb;font-size:14px;flex:none}.plist img,.art{box-shadow:0 0 0 1px #ffffff12 inset,0 1px 5px #0003}.plist>svg{margin-left:auto;color:var(--lilac);flex:none;width:17px}.plist.on{background:var(--hi)}
 aside footer{margin-top:auto;padding:20px 0 17px}.identity{display:flex;width:100%;justify-content:flex-start;text-align:left;padding:13px 10px;gap:11px;border-radius:14px}.identity strong{display:block;font-weight:600}.identity small{font-size:12px}.avatar{display:grid;place-items:center;background:linear-gradient(145deg,#b071ff,#7c37ed);border-radius:50%;width:37px;height:37px;position:relative;flex:none;color:white}.avatar i{position:absolute;background:var(--ok);width:11px;height:11px;border-radius:50%;bottom:-1px;right:0;border:2px solid var(--side)}.avatar svg{width:20px;height:20px}.identity>svg{margin-left:auto;width:15px;color:var(--mute)}
-main{margin-left:var(--left);height:100dvh;overflow:auto;isolation:isolate;position:relative;scrollbar-width:thin;scrollbar-color:#ffffff26 transparent}
+main{margin-left:var(--left);height:calc(100dvh - var(--import-space));overflow:auto;isolation:isolate;position:relative;scrollbar-width:thin;scrollbar-color:#ffffff26 transparent}
 .canvas{max-width:1370px;margin:auto;padding:0 var(--gap)}
 .banner{position:relative;isolation:isolate;overflow:hidden;background:var(--base)}
 .wash{position:absolute;inset:0;overflow:hidden;z-index:-1;pointer-events:none}
@@ -376,15 +376,123 @@ button:is(.tile,.plist,.brand):disabled{opacity:1}
 #pl-name{overflow-wrap:anywhere}#pl-import{margin:12px 0}
 .search-sources{display:flex;flex-wrap:wrap;align-items:center;gap:6px 12px;margin:0 0 9px;font-size:13px;color:var(--mute)}
 .search-sources .segment{margin:0}.search-sources .segment button{padding-inline:13px}
-.search-sources .gbtn{color:var(--lilac);min-height:30px}
+.pl-entry{display:grid;grid-template-columns:minmax(0,1fr);flex:1;min-width:0}
+.pl-entry>input,.pl-entry>span{grid-area:1/1}
+.pl-entry>span{align-self:center;visibility:hidden;padding:10px 13px;color:#aaa9b6;font-size:14px;pointer-events:none;overflow-wrap:anywhere}
+.pl-entry input:placeholder-shown:not(:focus)::placeholder{color:transparent}
+.pl-entry input:placeholder-shown:not(:focus)+span{visibility:visible}
+#pl-add{align-self:center;min-height:42px}
+#pl-import-open{font-size:13px;gap:6px;min-height:34px;margin-top:3px}
+#pl-import-open svg{width:16px;height:16px}
+#pl-status:empty{margin:0;min-height:0}
 .search-sources .segment button[aria-pressed=true]:last-child{color:var(--ok)}
-.search-sources .hint{display:flex;flex-wrap:wrap;gap:0 3px;align-items:center}
 .spotify-progress{display:flex;align-items:center;gap:8px;font-size:13px;color:var(--mute);margin:7px 0}
 .spotify-progress span{flex:1}.spotify-progress progress{width:100%;height:5px;accent-color:var(--lilac);display:block;margin-top:5px}
-#spotify-login p{margin-bottom:12px}#spotify-login .url{margin:6px 0 13px}
+#spotify-login{width:min(500px,calc(100% - 24px))}
+#spotify-login .dhead{margin-bottom:14px}
+#spotify-login:has(#import-picker:not(.hidden) #import-library:not(.hidden)){padding-bottom:0}
+#import-by-link summary{display:flex;align-items:center;justify-content:space-between;gap:6px;color:var(--lilac);font:550 14px var(--ui)}
+#import-by-link summary svg{width:15px;height:15px}
+#import-by-link[open] summary svg{rotate:90deg}
+#spotify-login .field{margin:7px 0;flex-wrap:wrap}
+#spotify-login .field .inp{flex:1 1 152px}
+#spotify-login .field .pbtn{flex-grow:0}
+@media(max-width:410px){#spotify-login .field .pbtn{flex-grow:1}}
+#spotify-login p,#spotify-login ol{margin:8px 0;line-height:1.45}
+#spotify-login ol{padding-left:20px}
+#spotify-login li+li{margin-top:7px}
+#spotify-login label{font-size:14px;font-weight:550}
+#spotify-login a{text-underline-offset:3px}
+#spotify-login h3{margin-top:16px;padding-top:16px;border-top:1px solid var(--line)}
+#spotify-login .segment{margin:10px 0 14px}
+#spotify-login .segment button{gap:6px;min-height:36px}
+#spotify-login .segment button.on:active{transform:none}
+#spotify-login .segment svg{width:18px;height:18px}
+@media(max-width:380px){#spotify-login .segment button{white-space:normal;gap:4px;padding-inline:2px}}
+.catalog-list small{color:var(--mute);font:500 13px var(--ui);white-space:nowrap;flex:none}
+.import-target{display:grid;grid-template-columns:max-content minmax(0,1fr);align-items:center;gap:10px;margin:9px 0;min-width:0;width:100%;max-width:100%}
+.import-target select{width:100%;min-width:0;max-width:100%;cursor:pointer;font-size:14px;text-overflow:ellipsis}
+@supports (appearance:base-select){
+ .import-target select,.import-target select::picker(select){appearance:base-select}
+ .import-target select{align-items:center;gap:6px}
+ .import-target select>button{flex:1;justify-content:flex-start}
+ .import-target selectedcontent{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+ .import-target select::picker(select){width:anchor-size(width);max-width:calc(100vw - 32px);max-height:min(350px,60vh);background:#2d2c32;border:1px solid var(--line);border-radius:11px}
+ .import-target option{white-space:normal;overflow-wrap:anywhere;padding:8px 10px}
+ .import-target option:is(:hover,:focus-visible,:checked){background:#484157}
+}
+#import-single,#import-mode{flex-basis:100%}
+#import-mode{margin:0 8px 4px;color:var(--mute);font-size:13px}
+#import-job h3{margin:0;padding:0;border:0;overflow-wrap:anywhere;display:flex;align-items:center;gap:8px}
+#import-job h3 svg{width:20px;height:20px}
+#import-job .spotify-progress{flex-wrap:wrap;margin:15px 0 5px}
+#import-job .spotify-progress>span{flex-basis:100%;overflow-wrap:anywhere;font-size:14px;line-height:1.45}
+#import-job progress{height:8px;margin-top:12px}
+#import-job .gbtn{margin-left:auto}
+#import-job .import-minimize{order:-1;margin-left:0;color:var(--lilac)}
+#import-job .spotify-progress>span{order:-2;min-width:0}
+#import-job .spotify-progress>span>span:first-child{display:block;text-wrap:balance}
+#import-job .import-track{margin-top:7px;color:var(--text);font-size:14px}
+#import-job .import-track:empty{display:none}
+#import-live{min-width:0;margin:6px 0 14px}
+#import-open{display:flex;align-items:center;text-align:left;gap:8px;max-width:100%;padding:7px 0;color:var(--lilac);font-weight:600}
+#import-open svg{flex:none;width:17px;height:17px}
+#import-saved{list-style:none;padding:0;margin:0;font-size:13px;font-variant-numeric:tabular-nums}
+#import-saved li{display:flex;align-items:baseline;gap:10px;padding-block:4px}
+#import-saved small{min-width:3ch;text-align:right;color:var(--mute);flex:none}
+#import-recovery{display:grid;gap:6px;margin:12px 0}
+#import-recovery button{white-space:normal;overflow-wrap:anywhere;min-height:38px;height:auto}
+#import-recovery .gbtn{width:100%;margin:0}
+#import-recovery:not(.hidden)~#import-again{background:#ffffff13;color:var(--text)}
+#import-recovery:not(.hidden)~#import-again:hover{background:#ffffff21}
+body:has(#import-strip:not(.hidden)){--import-space:56px}
+#import-strip{display:flex;position:relative;margin-left:var(--left);width:calc(100% - var(--left));height:var(--import-space);background:#211e2b;padding:0 var(--gap) 3px;gap:12px;text-align:left}
+#import-strip:hover{background:#292536}
+#import-strip:active{transform:none}
+#import-strip:focus-visible{outline-offset:-3px}
+#import-strip-mark svg{width:24px;height:24px}
+#import-strip small{display:block;color:var(--lilac);font-weight:600;font-size:12px;margin-bottom:3px}
+#import-strip-song{font-size:14px;font-weight:550}
+#import-strip-count{font-size:13px;font-weight:600;white-space:nowrap;color:var(--lilac);font-variant-numeric:tabular-nums}
+#import-strip>svg{width:16px;height:16px;color:var(--mute)}
+#import-strip-meter{position:absolute;inset:auto 0 0;width:100%;height:3px;accent-color:var(--lilac);border:0}
+#import-strip-meter::-webkit-progress-bar{background:#ffffff12}
+#import-strip-meter::-webkit-progress-value{background:var(--lilac);transition:width .25s}
+@media(max-width:390px){#import-strip{gap:7px}#import-strip-mark svg{width:20px;height:20px}#import-strip-count{font-size:12px}}
+#import-results{list-style:none;padding:0;margin:6px 0 16px}
+#import-results li{padding:10px 0;border-bottom:1px solid var(--line);overflow-wrap:anywhere}
+#import-results button{color:var(--lilac);text-align:left;overflow-wrap:anywhere}
+#import-results small{display:block;color:var(--mute);font-size:13px;margin-top:4px}
+#import-results .err{color:var(--danger)}
+#spotify-login .hint strong{color:var(--text,#fff);font-weight:750}
+#import-job .pbtn{width:100%}
+#spotify-login .status{min-height:0;overflow-wrap:anywhere}
+#spotify-login .status:empty{margin:0}
+#spotify-login .copy-examples{display:flex;flex-wrap:wrap;gap:4px 14px}
+.copy-examples button,#import-paste{font-size:13px;gap:5px;min-height:28px}
+.copy-examples svg,#import-paste svg{width:15px;height:15px}
+#spotify-login .url{width:100%;margin:5px 0;text-align:left;color:var(--lilac)}
 #spotify-login .url .mono{font-size:13px;user-select:all;white-space:normal;overflow-wrap:anywhere}
-#spotify-login .field{margin:6px 0;flex-wrap:wrap}#spotify-login .field .inp{flex:1 1 155px}
-#spotify-login label{font-size:13px}#spotify-dashboard{text-decoration:underline;text-underline-offset:2px;font:inherit;display:inline}
+.catalog-list,.catalog-check{display:flex;align-items:center;gap:10px;font-size:14px;cursor:pointer}
+.catalog-rows{overflow:hidden;border-radius:10px}
+.catalog-list{min-height:44px;padding:8px}
+.catalog-list+.catalog-list,#import-liked:not(.hidden)+#import-lists .catalog-list:first-child{border-top:1px solid var(--line)}
+.catalog-list:hover,.catalog-list:has(:checked),#spotify-login .url:hover{background:var(--hi)}
+.catalog-list span{flex:1;min-width:0;overflow-wrap:anywhere}
+.catalog-list svg{height:18px;width:18px;color:var(--mute)}
+#spotify-login input[type=checkbox]{accent-color:var(--lilac);width:17px;height:17px;cursor:pointer;margin:0;flex:none}
+#import-library{margin-top:5px}
+#import-library .catalog-check{padding:8px}
+#import-library .catalog-check:has(#import-all){border-bottom:1px solid var(--line);margin-bottom:4px;color:var(--mute)}
+#import-actions{position:sticky;bottom:0;display:flex;flex-wrap:wrap;align-items:center;justify-content:space-between;gap:4px 8px;padding:10px 0 16px;background:#242429;border-top:1px solid var(--line);margin-top:6px}
+#import-actions .pbtn{min-width:156px}
+@media(max-width:410px){
+ #import-actions .pbtn{width:100%}
+ .import-target{grid-template-columns:minmax(0,1fr);gap:5px;margin:2px 0}
+ .import-target select{padding:8px}
+}
+#spotify-disconnect{flex:none}
+@media(max-width:380px){#spotify-login{padding:16px}#spotify-login h2{font-size:19px}#spotify-login .segment button{font-size:12px}}
 .found .spotify-link{justify-content:flex-start;max-width:100%;gap:5px;margin-top:4px;color:var(--ok);font-size:12px}
 .found .spotify-link svg{width:13px;height:13px}
 #pl-cover .thumb,.tile img.thumb{width:100%;height:100%}
@@ -446,29 +554,24 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 .design-pages{position:relative;container-type:inline-size;scroll-margin-block:58px 25px;overflow:clip;overflow-clip-margin:22px}
 #set-pages{scroll-margin-bottom:95px}
 .design-pages .exiting{position:absolute;inset:0 0 auto;pointer-events:none}
-@media(min-width:681px){#set-pages{scroll-margin-bottom:115px}}
-#widget-gallery{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px;isolation:isolate}
-.design{position:relative;display:block;border-radius:16px;--anchor:12%;--lift:1.38;--pivot:50%;
-  height:calc(clamp(78px,18cqw,142px) + 35px)}
-.design:nth-child(3n+2){--anchor:50%}.design:nth-child(3n){--anchor:88%}
-.design:nth-child(-n+3){--pivot:34%}
-.design:nth-last-child(-n+3){--pivot:82%}
-/* Рисуем вдвое крупнее, чтобы наклон не размывал обложку и мелкий текст. */
-.design-face{pointer-events:none;display:block;position:absolute;overflow:hidden;border-radius:inherit;
-  zoom:2;width:200%;height:200%;left:calc(-1 * var(--anchor));top:calc(-1 * var(--pivot));transform:scale(.5);
-  background:linear-gradient(155deg,var(--wash),#1d1b27 95%);isolation:isolate;
-  transform-origin:var(--anchor) var(--pivot);transition:transform .32s cubic-bezier(.2,.8,.25,1),box-shadow .3s}
-.design-face::before,.design-face::after{content:"";position:absolute;pointer-events:none}
-.design-face::before{inset:-35%;z-index:-1;background:var(--cover,none) center/cover;filter:blur(19px) saturate(1.3);opacity:.4}
-.design-face::after{inset:0;border-radius:inherit;box-shadow:inset 0 0 0 1px #ffffff20}
-.design[data-design=island]{--wash:#766296}
-.design[data-design=glass]{--wash:#346d89}
+@media(min-width:681px){
+ #set-pages{scroll-margin-bottom:115px}
+ .design-pages:has(#widget-gallery:not(.hidden,.exiting)){overflow-clip-margin:180px}
+}
+#widget-gallery{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,162px),1fr));gap:10px;isolation:isolate}
+.design{position:relative;display:block;container-type:inline-size;border-radius:16px;min-width:0}
+/* Ячейка остаётся на месте, а лицевая сторона рисуется с двойным разрешением. */
+.design::before{content:"";display:block;height:calc(clamp(86px,53cqw,150px) + 36px)}
+.design-face{pointer-events:none;display:grid;grid-template-rows:minmax(0,1fr) auto;
+  position:absolute;inset:-50%;zoom:2;transform:scale(.5);overflow:hidden;border-radius:inherit;
+  background:radial-gradient(ellipse at 32% 0%,#514961,transparent 90%),linear-gradient(145deg,#373547,#211f2c);
+  transition:transform .28s cubic-bezier(.2,.8,.25,1),box-shadow .25s}
+.design-face::after{content:"";position:absolute;pointer-events:none;inset:0;border-radius:inherit;box-shadow:inset 0 0 0 1px #ffffff20}
 .design[data-design=glass] .design-island,.island.glass{
   background:linear-gradient(125deg,#d9f6ff40,#202b424a 38%,#07102188);
   backdrop-filter:blur(6px) saturate(1.06);
   box-shadow:inset 0 1px #fff9,inset 0 -1px #fff5,inset 1px 0 5px #fff3,0 5px 14px #0003}
 .design[data-design=glass] .design-island::before,.island.glass::before{opacity:.08}
-.design[data-design=glass] .design-art{background:linear-gradient(120deg,#1d3265,#6ac1ce 42%,#9d6899 68%,#533873)}
 .design.locked .design-art::after{content:"Bridge";position:absolute;z-index:2;right:4px;top:4px;
   color:#fff;background:#111429bd;border:1px solid #fff3;border-radius:20px;padding:2px 6px;font-size:10px}
 .setup-notice{display:grid;grid-template-columns:22px 1fr auto;align-items:center;gap:10px;padding:14px;margin-bottom:10px;
@@ -546,6 +649,11 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 #feed-list .dx-tests small{color:var(--mute);font-size:13px;line-height:1.35;text-align:left;margin:4px 0 0}
 #feed-tip{margin:0 4px 14px}
 .pref-open svg:last-child{width:16px;height:16px;color:var(--mute)}
+.import-service>svg:last-child{margin-left:auto}
+.pref-open .bridge-ok svg{width:14px;height:14px;color:inherit}
+#import-account{margin-top:8px;flex-wrap:wrap;gap:4px 8px}
+#import-account #spotify-disconnect{margin-left:auto}
+#import-account .status:empty{display:none}
 .pref-open small{margin-left:auto;font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:36%;color:var(--mute)}
 .pref-box details>div,.obs-urls>div,#tw-account>div{margin-top:12px}
 #pref-sheet{background:#17171b;border-radius:24px;width:min(540px,calc(100vw - 24px));padding:0;max-height:92dvh;overflow:hidden}
@@ -577,35 +685,14 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 .bridge-note,.bridge-warning{font-size:14px;line-height:1.45;color:#d0ced8;margin:0 0 14px}
 .bridge-warning{padding:10px 12px;border-radius:12px;background:#ffc37312;color:#ffdaab}
 .bridge-warning+.pbtn{width:100%;min-height:42px;border-radius:14px}
-.design[data-design=panorama]{--wash:#995657}
-.design[data-design=xp]{--wash:#377bd5}
-.design[data-design=xp] .design-art{background:radial-gradient(ellipse 96% 50% at 75% 114%,#6faa32 66%,transparent 67%),
- radial-gradient(ellipse 116% 60% at 5% 114%,#9cca4c 68%,transparent 69%),linear-gradient(#347ade,#a9ddf9);border-radius:13px 13px 0 0}
-.design[data-design=mist]{--wash:#899ea8}
-.design[data-design=deck]{--wash:#7b638d}
-.design[data-design=snapshot]{--wash:#96705e}
-.design[data-design=turntable]{--wash:#986135}
-.design[data-design=garden]{--wash:#57794a}
-.design[data-design=jelly]{--wash:#25667d}
-.design[data-design=cat]{--wash:#ae6338}
-.design[data-design^=pulse]{--wash:#533471}
-.design[data-design=pulse]{grid-column-start:1;--anchor:12%}
-.design[data-design=pulse_mist]{--anchor:50%}
-.design[data-design=pulse_glass]{--anchor:88%}
-.design[data-design=pulse_mist] .design-art,.design[data-design=pulse_glass] .design-art{
-  background:linear-gradient(125deg,#2c558f,#795e99 55%,#41578d);border-radius:13px 13px 0 0}
-.design[data-design=mist] .design-art{background:linear-gradient(130deg,#d4e5e9a1,#52627652 50%,#837483b0);border-radius:13px 13px 0 0}
 .design[data-design=mist] .design-island,.island.mist{
   background:linear-gradient(125deg,#d9f6ff40,#202b424a 38%,#07102188);
   box-shadow:0 0 14px -1px rgb(var(--art) / .48);text-shadow:0 1px 3px #070914aa,0 0 1px #0007}
 .design[data-design=mist] .design-island::before,.island.mist::before{opacity:.08}
 .design[data-design=mist] .wave,.island.mist .wave{filter:drop-shadow(0 1px 1px #11142475)}
-.design[data-design=orbit]{--wash:#45589b}
-.design[data-design=ticket]{--wash:#b75633}
-.design[data-design=cassette]{--wash:#a88150}
-.design-art{display:grid;place-items:center;position:relative;container-type:inline-size;
-  height:calc(100% - 35px);margin:3px 4px 0}
-.design-art>span:not([data-preview]){width:100%;display:grid;place-items:center}
+.design-art{display:grid;place-items:center;position:relative;container-type:size;margin:4px 5px 0}
+.design-art>span:not([data-preview]){width:96%;container-type:inline-size}
+.design-art>span[data-layout=clip]{width:min(96%,105cqh)}
 .design-art [data-preview]{position:absolute;inset:0}
 .design.inspecting .design-face{pointer-events:auto}
 .design.inspecting .design-art{pointer-events:none}
@@ -618,34 +705,41 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 .design:is(.inspecting,:focus-visible) .design-face{box-shadow:0 10px 24px #0009,0 0 0 1px #ffffff42}
 .design.inspecting .design-face::after{background:radial-gradient(circle at var(--x,50%) var(--y,50%),#ffffff20,transparent 58%)}
 @media(prefers-reduced-motion:no-preference){
- .design:is(.inspecting,:focus-visible) .design-face{
-   transform:perspective(620px) scale(calc(.5 * var(--lift))) rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg))}
- .design.inspecting .design-face{transition-duration:.2s,.28s}
+ .design.inspecting .design-face{
+   transform:scale(.5) translate(var(--dx),var(--dy)) perspective(620px)
+     rotateX(var(--rx,0deg)) rotateY(var(--ry,0deg)) scale(var(--lift));
+   transition-duration:.2s,.28s}
 }
-/* В узком доке подложки Островка и Пульса идут тройками, остальные дизайны парами. */
-@container (width < 510px){
- #widget-gallery{grid-template-columns:repeat(6,minmax(0,1fr));gap:8px}
- .design{grid-column:span 2}
- .design[data-design=pulse]{grid-column:1 / span 2}
- .design:nth-child(n+4):not([data-design^=pulse]){grid-column:span 3;height:calc(clamp(78px,27cqw,136px) + 35px);--anchor:12%}
- .design:nth-child(n+4):nth-child(odd):not([data-design^=pulse]){--anchor:88%}
- .design:is(:nth-child(-n+3),[data-design^=pulse]) .design-label{justify-content:center;text-align:center;padding:0 4px;height:30px;font-size:12px;line-height:1.1}
- .design:is(:nth-child(-n+3),[data-design^=pulse]) .design-label svg{position:absolute;top:6px;left:6px;width:15px;height:15px}
+@container (width < 380px){
+ #widget-gallery{gap:8px}
+ .design-label{padding:5px 9px 8px;font-size:12px}
 }
-@container (max-width:270px){
- #widget-gallery{gap:7px}.design-label{padding:5px 8px 8px;font-size:12px}
- .design{--lift:1.49;border-radius:13px}
+@media(max-width:680px) and (any-hover:hover) and (prefers-reduced-motion:no-preference){
+ @container (268px <= width < 332px){
+  #widget-gallery{grid-template-columns:repeat(2,minmax(0,1fr))}
+ }
 }
 /* В корне --left задаёт ширину меню в пикселях. В превью это доля света левого канала. */
 .island{--left:0}
 .island,.design-island{position:relative;overflow:hidden;isolation:isolate}
 .island::before,.design-island::before{content:"";position:absolute;inset:-40px;z-index:-1;
   background:var(--cover,none) center/cover;filter:blur(24px) saturate(1.6);opacity:.32}
-.design-island{background:#040405;width:94%;padding:3.6cqw 4cqw 3.6cqw 3.6cqw;border-radius:9cqw;
-  display:grid;grid-template-columns:22cqw minmax(0,1fr) auto;align-items:center;gap:1cqw 2.4cqw;color:white;
-  text-align:left;font-size:3.9cqw;box-shadow:0 2px 6px #0004}
-.design-island img{grid-row:span 2;width:22cqw;height:22cqw;border-radius:5.5cqw}
-.design-island small{color:#ccc;font-size:3cqw;margin-top:.7cqw}
+.design-island{background:#040405;width:100%;padding:3.6cqw 4cqw 3.6cqw 3.6cqw;border-radius:9cqw;
+  display:grid;grid-template-columns:23cqw minmax(0,1fr) auto;align-items:center;gap:1cqw 2.4cqw;color:white;
+  text-align:left;font-size:4.7cqw;box-shadow:0 2px 6px #0004}
+.design-island img{grid-row:span 2;width:23cqw;height:23cqw;border-radius:5.5cqw;object-fit:cover}
+.design-island small{color:#ccc;font-size:3.6cqw;margin-top:.7cqw}
+[data-layout=compact] .design-island{grid-template-columns:11cqw minmax(0,1fr) auto;padding:2.6cqw 4cqw 2.6cqw 2.6cqw;
+  border-radius:20cqw;font-size:5.6cqw;text-align:center}
+[data-layout=compact] .design-island img{grid-row:auto;width:11cqw;height:11cqw;border-radius:3cqw}
+[data-layout=compact] .design-island :is(small,.design-clock){display:none}
+[data-layout=clip] .design-island::after{content:"";grid-area:1/1/2/-1;margin:-3.6cqw -4cqw 2cqw -3.6cqw;
+  aspect-ratio:16/9;background:#15141c var(--cover,url("/icon.png")) center/cover}
+[data-layout=clip] .design-island img{grid-row:2/4}
+@media(prefers-reduced-motion:no-preference){
+ .design.inspecting [data-layout=clip] .design-island::after{animation:gallery-film .32s ease-out}
+ @keyframes gallery-film{from{opacity:0}}
+}
 .design-island .wave{height:6cqw;gap:.45cqw}
 .design-island .wave i{width:.8cqw;min-height:.8cqw}
 .design-clock{grid-column:2/-1;display:flex;align-items:center;gap:2cqw;font-size:2.5cqw;color:#ceced2}
@@ -731,9 +825,9 @@ dialog .status{color:var(--dim)}.status.err,dialog .status.err{color:var(--dange
 @container (max-width:320px){#wmode button{font-size:12px;padding-inline:1px}}
 @container (max-width:235px){#wmode{flex-wrap:wrap}#wmode button{flex-basis:28%}}
 /* Keep the transport centered on the window, independent of the sidebar. */
-:root{--player-h:90px;--nav-space:0px;--player-space:calc(var(--player-h) + var(--nav-space))}
+:root{--import-space:0px;--player-h:90px;--nav-space:0px;--player-space:calc(var(--player-h) + var(--nav-space))}
 body:has(#mini.show) aside{bottom:var(--player-space)}
-body:has(#mini.show) main{height:calc(100dvh - var(--player-space));scroll-padding-bottom:18px}
+body:has(#mini.show) main{height:calc(100dvh - var(--player-space) - var(--import-space));scroll-padding-bottom:18px}
 body:has(#mini.show) .page{padding-bottom:36px}
 .miniplayer.show{display:grid}
 .miniplayer{position:fixed;z-index:5;inset:auto 0 0;height:var(--player-space);padding:0 clamp(16px,1.3vw,26px) var(--nav-space);align-items:center;gap:18px;
@@ -803,6 +897,18 @@ body:has(#mini.show) .page{padding-bottom:36px}
 </style><link rel="stylesheet" href="/studio.css"></head>
 <body>
 <svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-spotify" viewBox="0 0 24 24">
+    <circle cx="12" cy="12" r="11.5" fill="#1ed760" stroke="none"/>
+    <g fill="none" stroke="#101014" stroke-linecap="round">
+      <path d="M5 8.6c4.6-1.4 10.1-1 14 1.2" stroke-width="2.1"/>
+      <path d="M6 12.2c4-1.2 8.4-.8 11.9 1.2" stroke-width="1.8"/>
+      <path d="M7 15.6c3.1-.9 6.7-.7 9.6 1" stroke-width="1.55"/>
+    </g>
+  </symbol>
+  <symbol id="i-yandex-music" viewBox="0 0 24 24">
+    <rect width="24" height="24" rx="6" fill="#111" stroke="none"/>
+    <path fill="#ffda16" stroke="none" d="M12.5 1l.8 7.1 3.2-6.8-1.6 7.1 5.2-5.2-3.8 6.6 6.3-3.1-5.3 4.7 5.7-.1-5.6 1.8 5.2 2.8-6.2-1.2 4.2 4.8-5.3-3.6 2 6.2-3.6-5.4-.2 6.3-1.6-6.4-2.6 6.1 1-7-5 5.8 3.5-6.8-6.9 4.1 5.8-5.7-6.9 1.7L8 11.3 1.8 10l6.6-.4-5.1-4.4 6.1 3.3L6.6 2l4.3 6 .2-6.1.7 6.3z"/>
+  </symbol>
   <symbol id="i-note" viewBox="0 0 24 24"><path d="M9 18V5l11-2v13"/><circle cx="6" cy="18" r="3"/><circle cx="17" cy="16" r="3"/></symbol>
   <symbol id="i-lists" viewBox="0 0 24 24"><path d="M3 6h13M3 12h9M3 18h7"/><path d="M16 18v-7l5-1"/><circle cx="14" cy="18" r="2"/></symbol>
   <symbol id="i-queue" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="2"/><path d="M3 15h18M3 20h18"/></symbol>
@@ -863,6 +969,12 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <footer><button class="identity" id="account" data-goto="tw" title="Twitch">
     <span class="avatar"><svg class="i" aria-hidden="true"><use href="#i-twitch"/></svg><i></i></span><span class="col"><strong id="user-name">Twitch</strong><small id="dj">Подключение…</small></span></button></footer>
 </aside>
+<button id="import-strip" class="hidden" aria-haspopup="dialog" aria-controls="spotify-login" title="Показать ход импорта">
+  <span id="import-strip-mark" aria-hidden="true"></span>
+  <span class="col"><small id="import-strip-label" class="cut"></small><span class="cut" id="import-strip-song"></span></span>
+  <span id="import-strip-count"></span><svg aria-hidden="true"><use href="#i-right"/></svg>
+  <progress id="import-strip-meter" aria-hidden="true"></progress>
+</button>
 <main id="content">
   <div class="mobileHead"><button class="brand" data-goto="now" aria-label="Luma"><img class="logo" src="icon.png" alt=""><span>Luma</span></button><button class="online" id="mobile-tw" data-goto="tw"><svg class="i" aria-hidden="true"><use href="#i-twitch"/></svg>Twitch<i class="dot"></i></button></div>
   <div class="warnings">
@@ -986,7 +1098,7 @@ body:has(#mini.show) .page{padding-bottom:36px}
   </div>
 </section>
 <section id="t-lists" class="hidden canvas page">
-  <div class="phead"><h1 id="lists-heading">Плейлисты</h1><button class="pill primary" id="create"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Создать</button></div>
+  <div class="phead"><h1 id="lists-heading">Плейлисты</h1><div class="flex"><button id="lists-import" class="pill" aria-haspopup="dialog"><svg class="i" aria-hidden="true"><use href="#i-download"/></svg>Импорт</button><button class="pill primary" id="create"><svg class="i" aria-hidden="true"><use href="#i-plus"/></svg>Создать</button></div></div>
   <div class="grid" id="pl-chips"></div>
   <div id="detail" class="hidden">
     <div class="between">
@@ -1010,16 +1122,17 @@ body:has(#mini.show) .page{padding-bottom:36px}
     <div class="src hidden" id="pl-src"><svg class="i"><use href="#i-cloud"/></svg><span></span></div>
 
     <div id="pl-import" class="hidden">
-    <div id="pl-sources" class="search-sources"></div>
     <div class="field">
-      <input class="inp" id="pl-url" placeholder="Название трека или ссылка на трек, альбом, плейлист" autocomplete="off">
+      <label class="pl-entry">
+        <input class="inp" id="pl-url" placeholder="Название трека или ссылка на YouTube, Spotify, Яндекс Музыку или SoundCloud" autocomplete="off">
+        <span aria-hidden="true">Название трека или ссылка на YouTube, Spotify, Яндекс Музыку или SoundCloud</span>
+      </label>
       <button class="pbtn" id="pl-add" aria-label="Найти или добавить по ссылке"><svg class="i"><use href="#i-plus"/></svg></button>
     </div>
+    <button class="tint" id="pl-import-open" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-download"/></svg>Импорт плейлиста</button>
     <div class="spotify-progress hidden" id="pl-progress"></div>
     <ul class="list found hidden" id="pl-found"></ul>
-    <div class="status" id="pl-status" role="status">Играет, когда нет заказов, и продолжается после них. Вставьте ссылку на плейлист или альбом Spotify, плейлист или «Микс» YouTube,
-      набор или страницу SoundCloud. Подборка займёт пустой плейлист или создаст новый. ♥ — только в свои плейлисты.
-      Порядок — перетаскиванием.</div>
+    <div class="status" id="pl-status" role="status"></div>
 
     </div>
     <div id="mix-order" class="hidden"></div>
@@ -1253,6 +1366,8 @@ body:has(#mini.show) .page{padding-bottom:36px}
               <option value="deck">Колода</option><option value="snapshot">Снимок</option><option value="turntable">Винил</option>
               <option value="garden">Сад</option><option value="jelly">Медуза</option><option value="cat">Мурлыка</option>
               <option value="pulse">Пульс</option><option value="pulse_mist">Пульс · Дымка</option><option value="pulse_glass">Пульс · Стекло</option>
+              <option value="thorns">Шипы · Хром</option><option value="thorns_ink">Шипы · Тушь</option>
+              <option value="shards">Осколки</option><option value="zine">Самиздат</option>
             </select></label>
             <label class="check"><input type="checkbox" id="s-cover-transition" checked><span>Анимации обложек и переходов</span></label>
             <label class="check"><input type="checkbox" id="s-music-glow"><span>Свечение в такт музыке
@@ -1318,7 +1433,6 @@ body:has(#mini.show) .page{padding-bottom:36px}
           <label class="check"><input type="checkbox" id="s-youtube"><span class="service"><svg viewBox="0 0 24 24" aria-hidden="true"><rect fill="#ff3445" x="1" y="4" width="22" height="16" rx="5"/><path fill="white" d="M10 8v8l7-4z"/></svg>YouTube</span></label>
           <label class="check"><input type="checkbox" id="s-soundcloud"><span class="service"><svg viewBox="0 0 24 24" aria-hidden="true"><path fill="#ff853d" d="M11 18V7a6 6 0 0 1 9 4 3.5 3.5 0 1 1 0 7Z"/><path stroke="#ff853d" stroke-width="1.8" d="M2 13v3m3-6v7m3-9v9"/></svg>SoundCloud</span></label>
           <div class="between hidden" id="yt-connected"><span>Cookies YouTube до закрытия Luma</span><button type="button" id="yt-disconnect">Отключить</button></div>
-          <button type="button" id="spotify-settings" class="pref-open" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-note"/></svg>Поиск и импорт из Spotify<small id="spotify-badge"></small><svg aria-hidden="true"><use href="#i-right"/></svg></button>
           <span class="field-error" id="error-music_sites" role="alert"></span>
           <details><summary>Прокси<svg><use href="#i-right"/></svg></summary>
           <div><label class="lbl" for="s-proxy">Адрес сервера</label><input class="inp" id="s-proxy" aria-describedby="error-music_proxy" placeholder="http://127.0.0.1:2080" inputmode="url" spellcheck="false">
@@ -1326,6 +1440,13 @@ body:has(#mini.show) .page{padding-bottom:36px}
           </details>
         </div>
         <p class="pref-hint" id="source-hint"></p>
+      </section>
+      <section>
+        <h2 class="pref-head" style="--badge:#556cdc"><svg aria-hidden="true"><use href="#i-cloud"/></svg>Импорт плейлистов</h2>
+        <div class="pref-box">
+          <button type="button" class="pref-open import-service" id="spotify-settings" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-spotify"/></svg>Spotify<span class="bridge-ok hidden" id="spotify-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+          <button type="button" class="pref-open import-service" id="yandex-settings" aria-haspopup="dialog"><svg aria-hidden="true"><use href="#i-yandex-music"/></svg>Яндекс Музыка<span class="bridge-ok hidden" id="yandex-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span><svg aria-hidden="true"><use href="#i-right"/></svg></button>
+        </div>
       </section>
       <section>
         <h2 class="pref-head" style="--badge:#228c80"><svg aria-hidden="true"><use href="#i-wave"/></svg>Воспроизведение</h2>
@@ -1404,20 +1525,96 @@ body:has(#mini.show) .page{padding-bottom:36px}
   <div class="field"><button class="gbtn" id="yt-later">Позже</button><button class="pbtn" id="yt-retry" disabled>Подключить и повторить</button></div>
 </dialog>
 <dialog id="spotify-login" aria-labelledby="spotify-title">
-  <div class="dhead between"><h2 id="spotify-title">Spotify</h2><button id="spotify-close" class="icon" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
-  <p class="hint">Открытые ссылки можно добавлять без входа. Для поиска внутри Luma и личных плейлистов подключите Spotify. Аудио подбирается на YouTube. Версии могут отличаться.</p>
-  <div id="spotify-setup" class="hidden">
-    <p class="hint"><button id="spotify-dashboard" class="tint">Создайте приложение Spotify</button> с Web API. Добавьте адрес возврата и скопируйте Client ID.</p>
-    <span class="hint">Адрес возврата (Redirect URI)</span>
-    <div class="url"><span class="mono" id="spotify-redirect"></span><button id="spotify-copy" class="mini" aria-label="Скопировать адрес"><svg aria-hidden="true"><use href="#i-copy"/></svg></button></div>
-    <label for="spotify-id">Client ID</label>
+  <div class="dhead between"><h2 id="spotify-title">Импорт плейлистов</h2><button id="spotify-close" class="icon" aria-label="Закрыть"><svg aria-hidden="true"><use href="#i-x"/></svg></button></div>
+  <div id="import-picker">
+  <details id="import-by-link" open>
+    <summary>Ссылка из Spotify или Яндекс Музыки<svg aria-hidden="true"><use href="#i-right"/></svg></summary>
+    <label class="import-target">Куда сохранить<select id="import-link-target"></select></label>
     <div class="field">
-      <input id="spotify-id" class="inp" type="password" spellcheck="false" autocomplete="off" placeholder="Client ID" maxlength="64">
+      <input id="import-url" class="inp" type="url" autocomplete="off" spellcheck="false" aria-label="Ссылка на плейлист" placeholder="Ссылка на плейлист">
+      <button id="import-link" class="pbtn">Импортировать</button>
+    </div>
+    <button id="import-paste" class="tint"><svg aria-hidden="true"><use href="#i-copy"/></svg>Вставить и импортировать</button>
+    <p class="hint">В плейлисте нажмите «Поделиться» → «Скопировать ссылку». Для открытых ссылок вход не нужен.</p>
+  </details>
+  <p class="hint">Luma ищет записи на YouTube и SoundCloud. Версии могут отличаться.</p>
+  <div id="import-feedback" class="status" role="status"></div>
+  <h3>Мои плейлисты</h3>
+  <div class="segment" role="group" aria-label="Музыкальный сервис">
+    <button id="import-spotify" class="on" aria-pressed="true"><svg aria-hidden="true"><use href="#i-spotify"/></svg>Spotify</button>
+    <button id="import-yandex" aria-pressed="false"><svg aria-hidden="true"><use href="#i-yandex-music"/></svg>Яндекс Музыка</button>
+  </div>
+  <div id="spotify-setup" class="hidden">
+    <p class="hint">Для входа нужен <strong>Spotify Premium</strong>. Настройка понадобится один раз.</p>
+    <ol class="hint">
+      <li><a id="spotify-dashboard" href="https://developer.spotify.com/dashboard" target="_blank" rel="noopener noreferrer">Откройте Spotify Dashboard</a> <span>и нажмите Create app.</span></li>
+      <li>Заполните App name и App description. Выберите Web API.
+        <div class="copy-examples">
+          <button id="copy-name" class="tint">Luma<svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+          <button id="copy-description" class="tint">Playlist import<svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+        </div>
+      </li>
+      <li>Вставьте адрес в Redirect URIs и нажмите Add.
+        <button class="url" id="spotify-copy" aria-label="Скопировать адрес"><span class="mono" id="spotify-redirect"></span><svg aria-hidden="true"><use href="#i-copy"/></svg></button>
+      </li>
+      <li>Примите условия и нажмите Save. В Settings скопируйте Client ID и вставьте ниже.</li>
+    </ol>
+    <div class="field">
+      <input id="spotify-id" class="inp" type="password" spellcheck="false" autocomplete="off" aria-label="Client ID" placeholder="Client ID" maxlength="64">
       <button id="spotify-connect" class="pbtn">Войти в Spotify</button>
     </div>
   </div>
-  <div id="spotify-status" class="status" role="status"></div>
-  <button id="spotify-disconnect" class="gbtn hidden">Отключить</button>
+  <div id="yandex-setup" class="hidden">
+    <p class="hint">Для личных плейлистов нужен токен Яндекс Музыки. Он хранится в диспетчере учётных данных Windows.</p>
+    <ol class="hint">
+      <li><a id="yandex-authorize" href="https://oauth.yandex.ru/authorize?response_type=token&amp;client_id=23cabbbdc6cd418abb4b39c32c41195d" rel="noopener noreferrer" target="_blank">Войдите в Яндекс</a><span> и разрешите доступ.</span></li>
+      <li>Сразу скопируйте весь адрес с #access_token и вставьте ниже.</li>
+    </ol>
+    <a class="hint" id="yandex-guide" href="https://ym.marshal.dev/token/#implicit-oauth" rel="noopener noreferrer" target="_blank">Инструкция по получению токена</a>
+    <div class="field">
+      <input id="yandex-token" class="inp" type="password" spellcheck="false" autocomplete="off" aria-label="Токен Яндекс Музыки" placeholder="Токен или адрес после входа" maxlength="4096">
+      <button id="yandex-connect" class="pbtn">Подключить</button>
+    </div>
+    <span class="hint">Храните токен как пароль. Не отправляйте его другим людям.</span>
+  </div>
+  <div id="import-account" class="between">
+    <span class="bridge-ok hidden" id="import-ready" role="status"><svg aria-hidden="true"><use href="#i-check"/></svg>Подключён</span>
+    <div id="spotify-status" class="status" role="status"></div>
+    <button id="import-retry" class="gbtn hidden">Повторить</button>
+    <button id="spotify-disconnect" class="gbtn hidden">Отключить</button>
+  </div>
+  <div id="import-library" class="hidden">
+    <button id="spotify-upgrade" class="gbtn tint hidden">Разрешить доступ к «Мне нравится»</button>
+    <label class="catalog-check"><input type="checkbox" id="import-all">Выбрать все</label>
+    <div class="catalog-rows">
+      <label id="import-liked" class="catalog-list"><input type="checkbox" id="liked-check"><svg class="liked" aria-hidden="true"><use href="#i-heart"/></svg><span>Мне нравится</span><small id="liked-count"></small></label>
+      <div id="import-lists"></div>
+    </div>
+    <div id="library-feedback" class="status" role="status"></div>
+    <button id="lists-more" class="gbtn hidden">Повторить</button>
+    <div id="import-actions">
+      <label id="import-single" class="import-target hidden">Куда сохранить<select id="import-target"></select></label>
+      <div id="import-mode" class="hidden"></div>
+      <label class="catalog-check"><input type="checkbox" id="import-merge">В один плейлист</label>
+      <button id="import-selected" class="pbtn" disabled>Импортировать</button>
+    </div>
+  </div>
+  </div>
+  <div id="import-job" class="hidden">
+    <h3 id="import-job-title"></h3>
+    <div class="spotify-progress" id="import-progress" role="status"></div>
+    <div id="import-live" class="hidden">
+      <button id="import-open"></button>
+      <ol id="import-saved"></ol>
+    </div>
+    <div id="import-summary" class="status" role="status"></div>
+    <div id="import-recovery" class="hidden">
+      <button id="import-resume" class="pbtn"></button>
+      <button id="import-keep" class="gbtn"></button>
+    </div>
+    <ul id="import-results"></ul>
+    <button id="import-again" class="pbtn hidden">Вернуться к выбору</button>
+  </div>
 </dialog>
 <dialog id="menu" aria-labelledby="menu-title">
   <div class="dhead between"><h2 id="menu-title"></h2><button id="dismiss" class="icon tiny" title="Закрыть" aria-label="Закрыть"><svg class="i" aria-hidden="true"><use href="#i-x"/></svg></button></div>
@@ -1658,19 +1855,53 @@ $("looks").onclick = () => {
 // Один набор образцов для дока и настроек. У каждого своя разметка, звук и обложка общие.
 const gallery = $("widget-gallery");
 const tiles = [];
-let galleryButton = null, inspecting = null;
+let galleryButton = null, inspecting = null, previewTimer;
+const galleryMotion = typeof matchMedia==="function" ? matchMedia("(prefers-reduced-motion: reduce)") : null;
+galleryMotion?.addEventListener?.("change",()=>inspectTile(null));
+function advancePreview(tile) {
+  if (tile!==inspecting || !galleryButton || document.hidden || galleryMotion?.matches) return;
+  if (!tile.layout || tile.layout==="compact") tile.layout="expanded";
+  else if (tile.layout==="expanded" && S?.now?.clip) tile.layout="clip";
+  else tile.layout="compact";
+  drawTile(tile);
+  previewTimer = setTimeout(()=>advancePreview(tile),2200);
+}
 const sampleWave = [.28,.58,.94,.65,.36,.53];
+function placeTile(button) {
+  const cell = button.getBoundingClientRect(), grid = gallery.getBoundingClientRect();
+  if (!cell.width) return;
+  const inset = innerWidth>680 ? 32 : 16;
+  const available = innerWidth-2*inset;
+  const lift = Math.max(1,Math.min(1.45,available/cell.width));
+  // Направляем рост крайних карточек внутрь сетки, не двигая саму кнопку.
+  const offset = (start,size,limit) => {
+    const extra = size*(lift-1)/2;
+    return Math.max(0,extra-start) - Math.max(0,start+size+extra-limit);
+  };
+  const dx = grid.width >= cell.width*lift
+    ? offset(cell.left-grid.left,cell.width,grid.width)
+    : offset(cell.left-inset,cell.width,available);
+  button.style.setProperty("--lift",String(lift));
+  button.style.setProperty("--dx",dx+"px");
+  button.style.setProperty("--dy",offset(cell.top-grid.top,cell.height,grid.height)+"px");
+}
+addEventListener("resize",()=>{ if (inspecting) placeTile(inspecting.button); });
 function inspectTile(tile) {
   if (inspecting === tile) return;
+  clearTimeout(previewTimer);
   if (inspecting) {
+    inspecting.layout = null;
     inspecting.button.classList.remove("inspecting");
     inspecting.button.style.setProperty("--rx","0deg");
     inspecting.button.style.setProperty("--ry","0deg");
-    drawTile(inspecting,false);
+    drawTile(inspecting);
   }
   inspecting = tile;
+  if (tile && !galleryMotion?.matches) {
+    placeTile(tile.button);
+    previewTimer = setTimeout(()=>advancePreview(tile),650);
+  }
   tile?.button.classList.add("inspecting");
-  if (tile) drawTile(tile,true);
 }
 function tiltTile(tile, event) {
   if (event.pointerType === "touch") return;
@@ -1694,7 +1925,8 @@ function islandSample(host) {
   const elapsed = h("span"), left = h("span"), clock = h("span",{class:"design-clock"},elapsed,h("i"),left);
   host.append(h("span",{class:"design-island"},img,h("span",{class:"col"},title,artist),bars,clock));
   return {
-    render(n,src) {
+    render(n,src,layout) {
+      host.dataset.layout=layout;
       if (lastArt!==src) img.src=lastArt=src;
       title.textContent=n.title || tr("Без названия"); artist.textContent=n.artist || n.playlist || "";
       elapsed.textContent=fmt(n.elapsed || 0);
@@ -1705,12 +1937,12 @@ function islandSample(host) {
   };
 }
 function themeSample(host,name) {
-  host.setAttribute("data-preview","");
+  host.setAttribute("data-preview","gallery");
   const view = WidgetThemes.mount(host);
   view.select(name);
   return {
-    render(n,src,active) {
-      view.render("expanded",n,active && !!n.playing,null,active && S?.cover_transition !== false, S?.poster_cards);
+    render(n,src,layout,active) {
+      view.render(layout,n,active && !!n.playing,null,active && S?.cover_transition !== false, S?.poster_cards);
       view.art(src);
       view.progress(n.elapsed || 0,n.duration || 0);
     },
@@ -1733,15 +1965,20 @@ function makeGallery() {
     const tile={name,button,caption,option,...(islandDesign(name) ? islandSample(host) : themeSample(host,name))};
     labelTile(tile);
     button.onpointermove = event => tiltTile(tile,event);
-    button.onpointerleave = button.onpointercancel = () => { if (inspecting===tile) inspectTile(null); };
+    button.onfocus = () => { if (button.matches(":focus-visible")) inspectTile(tile); };
+    button.onpointerleave = button.onpointercancel = button.onblur = () => {
+      if (inspecting===tile) inspectTile(null);
+    };
     button.onclick = () => chooseDesign(name);
     tiles.push(tile);
     gallery.append(button);
   }
 }
-function drawTile(tile,active) {
+function drawTile(tile) {
   const track = S?.now || {title:"Luma",artist:tr("Виджет OBS")};
-  tile.render(track,coverSrc || "/icon.png",active);
+  if (tile.layout==="clip" && !track.clip) tile.layout="compact";
+  const active = !!tile.layout;
+  tile.render(track,coverSrc || "/icon.png",tile.layout || "compact",active);
   if (!active || !meterVisible) tile.sound(sampleWave);
 }
 function refreshGallery() {
@@ -1755,7 +1992,7 @@ function refreshGallery() {
       tile.button.classList.toggle("locked",!S?.bridge?.glass);
       tile.button.title=S?.bridge?.glass?tr("Жидкое стекло"):S?.bridge?.installed?bridgeInfo():tr("Требуется Luma Bridge");
     }
-    drawTile(tile,tile===inspecting);
+    drawTile(tile);
   }
 }
 function chooseDesign(name) {
@@ -1833,7 +2070,8 @@ function connectLabel(label, status, online, limited = false) {
   $("mobile-tw").title = label + " · " + status;
 }
 /* --- состояние --- */
-let S = null, lib = null, libRev = 0, lastNotice = null, base = 0, at = 0, dur = 0, moving = false, dragging = null;
+let S = null, lib = null, libRev = 0, lastNotice = null, base = 0, at = 0, dur = 0, moving = false;
+let draggingExpand = false, expandTimer;
 let stateRequest = 0, stateApplied = 0;
 const pendingReads = new Map();
 async function read(path) {
@@ -1876,7 +2114,7 @@ function drawMeter(levels) {
   const frame = panelMeter.sample(levels);
   if (!frame) return clearMeter();
   meterVisible = true;
-  inspecting?.sound(frame.wave);
+  if (inspecting?.layout) inspecting.sound(frame.wave);
   if (tab !== "now") return;
   MusicMeter.paint(panelBars,frame.wave);
   if (S.widget !== "off") {
@@ -2004,22 +2242,21 @@ function applyState(s) {
     if (galleryButton) showGallery(null);
     lib = null; libRev = 0; histRev = -1; lastNotice = null; twClientId = null;
     discardEdits();
-    resetPlaylistDelete();
+    clearTimeout(expandTimer);
+    draggingExpand = false;
     historyApplied = ++historyRequest;
     libraryApplied = ++libraryRequest;
     cancelSort();
     if (menu.open) menu.close();
-    endRename(false);
+    resetPlaylistView();
     viewPl = null;
     Spotify.reset();
     Downloads.reset();
-    MixPreview.close();
     $("like-ask").classList.add("hidden");
     queueKey = ""; upcomingKey = ""; lastTrack = null;
     $("shortcuts").replaceChildren();
     $("pl-chips").replaceChildren();
     $("pl-tracks").replaceChildren();
-    $("pl-found").replaceChildren();
     $("q-found").replaceChildren();
     setDetail(false);
     if (tab === "set") loadSettings();
@@ -2037,6 +2274,7 @@ function applyState(s) {
   }
   S = s;
   syncLanguage(s);
+  Spotify.restore(s.import_job);
   updateYoutube(s);
   Studio.state(s);
   MixPreview.state(s);
@@ -2069,7 +2307,7 @@ function applyState(s) {
   renderNow(s);
   renderVol(s);
 
-  if (dragging !== "expand") { $("w-expand").value = s.expand; paintRange($("w-expand"), tr(" с")); }
+  if (!draggingExpand) { $("w-expand").value = s.expand; paintRange($("w-expand"), tr(" с")); }
   renderQueue(s);
   const maxId = Math.max(0, ...s.notices.map(n => n.id));
   if (lastNotice === null) lastNotice = maxId;  // старые сообщения при открытии панели не показываем
@@ -2268,7 +2506,7 @@ function renderNow(s) {
   if (s.widget_theme && !islandDesign(s.widget_theme) && typeof WidgetThemes !== "undefined") {
     themePreview ??= WidgetThemes.mount($("theme-preview"));
   }
-  const themed = themePreview?.select(s.widget === "off" ? "island" : s.widget_theme);
+  const themed = themePreview?.select(s.widget === "off" ? "island" : s.widget_theme, s.glass_active === true);
   if (themed) {
     themePreview.render("compact", n || {title:"Luma"}, !!n?.playing, null, s.cover_transition !== false, s.poster_cards, !!s.paused && !!n);
     themePreview.art(coverSrc);
@@ -2405,7 +2643,7 @@ function playCover(t, play) {
 function currentPlaylistRow(row) {
   const d = row.dataset, now = S?.now;
   return !!now?.eid && now.kind === "playlist" && String(S.instance) === String(d.instance) &&
-    !!d.pid && d.pid === now.playlist_id && !!d.url && d.url === now.url;
+    !!d.pid && d.pid === now.playlist_id && !!d.url && d.url === now.url && d.rowId === now.row_id;
 }
 function markPlaylistRow(row) {
   const current = currentPlaylistRow(row), paused = current && !!S.paused;
@@ -2420,12 +2658,14 @@ function markPlaylistRow(row) {
 function newTrackRow(t, pid, instance, current=false, mixed=false) {
   const q = pid == null, manual = t.kind === "manual" || t.kind === "test" || t.kind === "replay";
   const identity = q ? {eid:t.eid,instance} : {id:pid,url:t.url,instance};
+  if (!q && t.row_id) identity.row_id = t.row_id;
   const key = q ? {"data-eid":t.eid} : {"data-pid":pid,"data-url":t.url};
   const play = () => cmd(q ? "play_now" : "pl_play",identity);
   const user = t.kind === "replay" ? tr("Повтор") : t.kind === "test" ? tr("Тестовый заказ") : t.kind === "donation" ? (t.donation_test ? tr("Тест DonateX · ") : tr("Донат · "))+t.user : manual ? tr("Вручную") : t.user;
   const paid = t.kind === "donation";
   const flag = q && !manual && !paid && t.refundable === false ? tr("Без возврата баллов") : "";
   const line = h("li",{class:"item song"+(q?" request":""),"data-lane":q?"queue":"list","data-instance":instance,...key});
+  if (!q && t.row_id) line.dataset.rowId = t.row_id;
   let facts = mixed && Studio.mixFacts(t);
   if (mixed) line.dataset.mixed = "true";
   if (facts) line.classList.add("analyzed");
@@ -2447,7 +2687,10 @@ function newTrackRow(t, pid, instance, current=false, mixed=false) {
       const r = await cmd("q_add",identity);
       toast(r.ok ? tr("Трек добавлен в очередь") : r.error);
     }));
-    if (!q) choices.push(choice("jam",tr("Начать джем"),() => playlistJam(identity,t.title)));
+    if (!q) {
+      choices.push(choice("jam",tr("Похожие треки"),() => openJam(t,{cmd:"pl_jam",...identity,preview:true})));
+      choices.push(choice("jam",tr("Начать джем"),() => playlistJam(identity,t.title)));
+    }
     openMenu(t.title,choices);
   };
   const button = (name,title,click,cls) => h("button",{class:cls,title,"aria-label":title,onclick:click},icon(name,name==="play"));
@@ -2501,7 +2744,7 @@ function newTrackRow(t, pid, instance, current=false, mixed=false) {
 function markPending(row) {
   const p = S?.pending, d = row.dataset;
   const selected = !!p && (d.eid != null ? String(d.eid) === String(p.eid)
-    : !!p.url && d.pid === p.playlist_id && d.url === p.url);
+    : !!p.url && d.pid === p.playlist_id && d.url === p.url && d.rowId === p.row_id);
   row.classList.toggle("switching", selected);
 }
 let queueKey = "", personalKey = "", upcomingKey = "";
@@ -2543,16 +2786,17 @@ let sorting = false, cancelSort = () => {};
 function moveRow(ul, row, target, after, undo=true) {
   if (!row || !target || +row.dataset.instance !== S?.instance || target.dataset.instance !== row.dataset.instance) return;
   const q = ul === $("queue") || ul === $("personal-queue"), col = q ? "eid" : "url", list = row.dataset.pid;
-  const id = row.dataset[col], end = target.dataset[col], instance = S.instance;
+  const keyOf = el => el.dataset.rowId || el.dataset[col];
+  const id = keyOf(row), end = keyOf(target), instance = S.instance;
   // Пока открыто меню, новый заказ может заменить все строки в DOM.
   const rows = [...ul.children];
-  const index = key => rows.findIndex(x => x.dataset[col] === key && x.dataset.pid === list);
+  const index = key => rows.findIndex(x => keyOf(x) === key && x.dataset.pid === list);
   const i = index(id), j = index(end);
   if (i < 0 || j < 0 || (!q && (ul === $("pl-tracks") ? viewPl : S.active) !== list))
     return toast(tr("Очередь уже изменилась"));
   if (rows[i].dataset.mixed || i === j || i === j + (after ? 1 : -1)) return;
   row = rows[i]; target = rows[j];
-  const anchor = (rows[i+1] || rows[i-1]).dataset[col], beforeEnd = !rows[i+1];
+  const anchor = keyOf(rows[i+1] || rows[i-1]), beforeEnd = !rows[i+1];
   const settle = ul === $("pl-tracks") ? playlistMotion(ul) : null;
   const from = !settle && rows.map(x => x.getBoundingClientRect().top);
   if (after) {
@@ -2563,14 +2807,16 @@ function moveRow(ul, row, target, after, undo=true) {
     const dy = from[k] - el.getBoundingClientRect().top;
     if (dy) animate(el,[{translate:"0 "+dy+"px"},{translate:"0 0"}]);
   });
-  const fields = q ? {eid:+id,target:+end} : {id:list,url:id,target:end};
+  const fields = q ? {eid:+id,target:+end} : {id:list,url:row.dataset.url,target:target.dataset.url};
+  if (row.dataset.rowId) fields.row_id = row.dataset.rowId;
+  if (target.dataset.rowId) fields.target_row = target.dataset.rowId;
   if (ul === $("upcoming")) fields.upcoming = rows.map(x => x.dataset.url);
   if (ul === $("personal-queue")) personalKey = "";
   else if (q) queueKey = ""; else { libRev = 0; upcomingKey = ""; }
   return cmd(q ? "q_move" : "pl_move",{instance,...fields,after}).then(r => {
     if (instance !== S?.instance) return;
     if (r.ok && undo) toast(tr("Порядок изменён"), () => {
-      const current = [...ul.children], find = key => current.find(x => x.dataset[col] === key && x.dataset.pid === list);
+      const current = [...ul.children], find = key => current.find(x => keyOf(x) === key && x.dataset.pid === list);
       const entry = find(id), dest = find(anchor);
       if (!entry || !dest || !find(end) || instance !== S?.instance || current[current.indexOf(entry)+(after ? -1 : 1)] !== find(end))
         return toast(tr("Очередь уже изменилась"));
@@ -2938,11 +3184,19 @@ for (const b of document.querySelectorAll("#wmode button")) {
   b.onkeydown = e => { if (e.key === "Escape") hideModeTip(); };
   b.onclick = () => { hideModeTip(); cmd("widget", {mode:b.dataset.mode}); };
 }
-$("w-expand").addEventListener("input", e => { dragging = "expand"; paintRange(e.target, tr(" с")); });
-$("w-expand").addEventListener("change", e => { cmd("widget_expand", {value: +e.target.value}); setTimeout(() => dragging = null, 800); });
+$("w-expand").addEventListener("input", e => {
+  clearTimeout(expandTimer);
+  draggingExpand = true;
+  paintRange(e.target, tr(" с"));
+});
+$("w-expand").addEventListener("change", e => {
+  clearTimeout(expandTimer);
+  cmd("widget_expand", {value: +e.target.value});
+  expandTimer = setTimeout(() => draggingExpand = false, 800);
+});
 
 /* --- плейлисты --- */
-let viewPl = null, confirmDel = null, libraryRequest = 0, libraryApplied = 0;
+let viewPl = null, confirmDel = null, libraryRequest = 0, libraryApplied = 0, playlistSearch;
 const movingRows = new Set();
 let motionScroll = 0;
 function stopPlaylistMotion() {
@@ -2978,7 +3232,7 @@ function playlistMotion(list) {
     for (let i=first; i<rows.length && i<first+40; i++) {
       const row = rows[i], box = row.getBoundingClientRect();
       if (box.top >= bottom) break;
-      if (box.height && box.bottom > top) result.set(row.dataset.url,{row,box,index:i});
+      if (box.height && box.bottom > top) result.set(row.dataset.rowId || row.dataset.url,{row,box,index:i});
     }
     return result;
   }
@@ -3007,18 +3261,26 @@ function playlistMotion(list) {
     }
   };
 }
-const importHelp = $("pl-status").textContent?.trim().replace(/\s+/g," ") || "";
-function showPlaylist(pid, refresh = false) {
-  if (pid !== viewPl) {
-    MixPreview.close();
-    endRename(false);
-    resetPlaylistDelete();
-    $("pl-import").classList.add("hidden");
-    $("pl-found").replaceChildren();
-    $("pl-status").className = "status";
-    statusText($("pl-status"),() => tr(importHelp));
-    $("pl-url").value = "";
+function resetPlaylistView() {
+  MixPreview.close();
+  endRename(false);
+  resetPlaylistDelete();
+  // Only the text lookup belongs to this view. A submitted import keeps running.
+  if (playlistSearch) {
+    playlistSearch.abort();
+    playlistSearch = null;
+    $("pl-add").disabled = false;
+    $("pl-add").replaceChildren(icon("plus"));
   }
+  $("pl-import").classList.add("hidden");
+  $("pl-found").replaceChildren();
+  $("pl-found").classList.add("hidden");
+  $("pl-status").className = "status";
+  statusText($("pl-status"),() => "");
+  $("pl-url").value = "";
+}
+function showPlaylist(pid, refresh = false) {
+  if (pid !== viewPl) resetPlaylistView();
   viewPl = pid;
   if (lib?.lists.some(p => p.id === pid)) {
     renderLists();
@@ -3040,9 +3302,10 @@ async function loadLibrary() {
   libraryApplied = request;
   lib = latest;
   libRev = lib.rev;
+  Spotify.libraryChanged();
   if (!lib.lists.some(p => p.id === viewPl)) {
     if (viewPl != null) {
-      endRename(false);
+      resetPlaylistView();
       setDetail(false);
     }
     viewPl = lib.active;
@@ -3084,24 +3347,41 @@ $("pl-listen").onclick = async () => {
   const p = lib?.lists.find(x => x.id === viewPl);
   if (!p) return;
   const instance = S.instance;
-  const r = await (p.tracks.length ? cmd("pl_play",{id:p.id,url:p.tracks[0].url,instance}) : cmd("pl_select",{id:p.id,instance}));
+  const first = p.tracks[0];
+  const r = await (first ? cmd("pl_play",{id:p.id,url:first.url,row_id:first.row_id,instance}) : cmd("pl_select",{id:p.id,instance}));
   if (r.ok && tab === "lists" && p.id === viewPl && S?.instance === instance) go("now");
 };
 function trackCount(n) { return n === 1 ? tr("1 тр.") : tr("{0} тр.",n); }
+// An import changes one list at a time. Leave the other playlist buttons,
+// their covers and any keyboard focus in place across progress updates.
+function updatePlaylistButtons(container, side) {
+  for (const [index,p] of lib.lists.entries()) {
+    const id = p.id, current = id === lib.active, src = p.tracks[0]?.thumbnail;
+    const label = side ? "" : (current ? tr("Текущий · ") : "") + trackCount(p.tracks.length);
+    const prior = container.children[index];
+    let button = prior;
+    if (prior?.dataset.pid !== id) {
+      button = h("button",{class:side?"plist":"tile","data-pid":id,onclick:()=>openPlaylist(id)});
+      if (prior) prior.replaceWith(button);
+      else container.append(button);
+    }
+    const key = JSON.stringify([p.name,src,current,label]);
+    if (button.tileKey === key) continue;
+    button.tileKey = key;
+    button.title = p.name;
+    const image = art(src,!side);
+    button.replaceChildren(side ? image : h("span",{class:"cover"},image),
+      h(side?"span":"b",{class:"cut",text:p.name}));
+    if (!side) button.append(h("small",{text:label}));
+    else if (current) button.append(icon("wave"));
+  }
+  while (container.children.length > lib.lists.length) container.lastChild.remove();
+}
 function renderLists() {
   if (!lib || sorting) return;
   if (confirmDel && confirmDel.id !== viewPl) resetPlaylistDelete();
-  const tile = (p, side) => {
-    const current = p.id === lib.active;
-    const label = (current ? tr("Текущий · ") : "") + trackCount(p.tracks.length);
-    const image = art(p.tracks[0]?.thumbnail, !side);
-    return h("button",{class:side?"plist":"tile",title:p.name,onclick:()=>openPlaylist(p.id)},
-      side ? image : h("span",{class:"cover"},image),
-      h(side?"span":"b",{class:"cut",text:p.name}),
-      side ? current && icon("wave") : h("small",{text:label}));
-  };
-  $("shortcuts").replaceChildren(...lib.lists.map(p=>tile(p,true)));
-  $("pl-chips").replaceChildren(...lib.lists.map(p=>tile(p,false)));
+  updatePlaylistButtons($("shortcuts"),true);
+  updatePlaylistButtons($("pl-chips"),false);
   if (!detail) return;
   const p = lib.lists.find(x => x.id === viewPl);
   if (!p) return;
@@ -3125,26 +3405,42 @@ function renderLists() {
   // A narrow list adds a line for the measurements. Fresh rows there
   // prevent content-visibility from reusing the previous intrinsic height.
   if (sameList && !(changed && list.clientWidth <= 740))
-    for (const row of list.children) existing.set(row.dataset.url,row);
+    for (const row of list.children) existing.set(row.dataset.rowId || row.dataset.url,row);
   const rows = p.tracks.map(t => {
-    const row = existing.get(t.url);
+    const key = t.row_id || t.url, row = existing.get(key);
     if (row && row.updateTrack?.(t,!!p.smart_mix)) {
-      existing.delete(t.url);
+      existing.delete(key);
       return row;
     }
     return newTrackRow(t,p.id,S?.instance,false,!!p.smart_mix);
   });
   if (!rows.length) list.replaceChildren(h("li",{class:"empty",text:tr("Здесь пока нет музыки")}));
+  else if (sameList && !changed && rows.length >= list.children.length) updatePlaylistRows(list,rows);
   else if (rows.length !== list.children.length || rows.some((row,i)=>row!==list.children[i]))
     list.replaceChildren(...rows);
   MixPreview.playlist(p,rows);
   markCurrent(true);
   settle?.();
 }
+// A late match can insert B before a focused C. Reattaching C, even as the
+// same DOM node, loses keyboard focus. Patch inserts and metadata in place.
+function updatePlaylistRows(list, rows) {
+  for (let i=0;i<rows.length;i++) {
+    const row=rows[i], old=list.children[i];
+    if (row === old) continue;
+    if (!old) return list.append(...rows.slice(i));
+    if (row.parentNode === list) return list.replaceChildren(...rows);
+    if (old.dataset.rowId === row.dataset.rowId && old.dataset.url === row.dataset.url)
+      old.replaceWith(row);
+    else list.insertBefore(row,old);
+  }
+  // A concurrent deletion can leave old rows beyond the inserted group.
+  if (list.children.length !== rows.length) list.replaceChildren(...rows);
+}
 let markedTrack;
 function markCurrent(force = false) {
   const now = S?.now;
-  const key = JSON.stringify([S?.instance,now?.eid,now?.playlist_id,now?.url,S?.paused,S?.pending?.eid]);
+  const key = JSON.stringify([S?.instance,now?.eid,now?.playlist_id,now?.url,now?.row_id,S?.paused,S?.pending?.eid,S?.pending?.row_id]);
   if (!force && key === markedTrack) return;
   markedTrack = key;
   for (const row of $("pl-tracks").children) {
@@ -3209,7 +3505,7 @@ async function openJam(track, source) {
     return;
   }
   const queueOption = h("option",{value:""});
-  Studio.jam(result,instance);
+  Studio.jam(result,instance,active);
   target.replaceChildren(queueOption,...(result.playlists || []).map(p => h("option",{value:p.id,text:p.name})));
   target.value = "";
   const saved = new Map([["",new Set(result.queued || [])]]);
@@ -3275,10 +3571,25 @@ async function search(q, queue = false) {  // название — 5 вариа�
   const pid = viewPl;
   btn.disabled = true; btn.replaceChildren(h("span", {class: "spin"}));
   st.className = "status"; statusText(st,() => tr("Ищу «{0}»…",q));
-  const r = await cmd("pl_search", {q});
+  let r;
+  if (queue) r = await cmd("pl_search", {q});
+  else {
+    const request = playlistSearch = new AbortController();
+    r = await post("/api/cmd", {cmd:"pl_search",q}, false, request.signal);
+    if (playlistSearch !== request) return;
+    playlistSearch = null;
+  }
   btn.disabled = false; btn.replaceChildren(icon("plus"));
-  if (instance !== S?.instance || (!queue && pid !== viewPl)) return;
-  if (!r.results) { ul.classList.add("hidden"); st.className = "status err"; statusText(st,() => r.error || tr("Не получилось")); return; }
+  if (instance !== S?.instance || (r.instance != null && instance !== r.instance) || (!queue && pid !== viewPl)) return;
+  const alternate = queue ? null : Spotify.searchOption(q);
+  if (!r.results) {
+    ul.replaceChildren();
+    if (alternate) ul.append(h("li",{class:"next"},alternate));
+    ul.classList.toggle("hidden",!alternate);
+    st.className = "status err";
+    statusText(st,() => r.error || tr("Не получилось"));
+    return;
+  }
   st.className = "status"; statusText(st,() => queue ? tr("Выберите трек для очереди") : tr("Выберите трек для плейлиста"));
   ul.classList.remove("hidden");
   ul.replaceChildren(...r.results.map(t => {
@@ -3292,7 +3603,7 @@ async function search(q, queue = false) {  // название — 5 вариа�
       else { add.disabled = false; st.className = "status err"; statusText(st,() => a.error || (a.banned ? tr("Трек в чёрном списке") : tr("Не получилось"))); }
     };
     return resultRow(t, add);
-  }), h("li", {class: "next"}, h("button", {class: "gbtn", onclick: () => ul.classList.add("hidden")}, icon("x"), tr("Скрыть"))));
+  }), h("li", {class: "next"}, alternate, h("button", {class: "gbtn", onclick: () => ul.classList.add("hidden")}, icon("x"), tr("Скрыть"))));
 }
 async function addLink() {
   const input = $("pl-url").value.trim();
@@ -3308,6 +3619,11 @@ async function addLink() {
   const target = viewPl, instance = S?.instance;
   const r = await cmd("pl_add", {instance, id: target, url});
   btn.disabled = false; btn.replaceChildren(icon("plus"));
+  if (r.ok && r.job) {
+    if (instance !== S?.instance) return;
+    if (target === viewPl && $("pl-url").value.trim() === input) statusText(st,() => "");
+    return Spotify.watch(r,input,target,instance);
+  }
   finishPlaylistAdd(input,target,instance,r);
 }
 function finishPlaylistAdd(input,target,instance,r,skipped=0) {
@@ -3322,7 +3638,7 @@ function finishPlaylistAdd(input,target,instance,r,skipped=0) {
       + (r.public_card ? tr("В открытой карточке может быть только часть списка. ") : "")
       + tr("Добавлено {0} из {1}",r.added,r.found+skipped) + (r.found - r.added - r.banned > 0 ? tr(", {0} уже были",r.found-r.added-r.banned) : "")
       + (r.banned ? tr(", {0} в чёрном списке",r.banned) : "") + (r.filling ? tr(". Названия {0} треков подтянутся в фоне",r.filling) : "")
-      + (skipped ? tr(". Пропущено при подборе из Spotify — {0}",skipped) : "");
+      + (skipped ? tr(". Пропущено при подборе — {0}",skipped) : "");
     if (!here || r.pid !== target) return toast(message());
     st.className = "status ok";
     statusText(st,message);
@@ -3402,10 +3718,11 @@ function historyRow(track, source, details, ...actions) {
     ...actions);
 }
 async function loadHistory() {
+  if ($("hist-list").classList.contains("hidden")) return;
   const request = ++historyRequest;
   let r;
   try { r = await read("/api/history"); } catch (e) { return; }
-  if (request < historyApplied || (r.instance != null && S && r.instance !== S.instance)) return;
+  if ($("hist-list").classList.contains("hidden") || request < historyApplied || (r.instance != null && S && r.instance !== S.instance)) return;
   historyApplied = request;
   histRev = r.rev;
   const instance = r.instance ?? S?.instance, library_rev = r.library_rev ?? S?.rev;
@@ -3698,6 +4015,7 @@ async function loadSettings() {
   $("s-youtube").checked = s.music_sites.includes("youtube.com") || s.music_sites.includes("youtu.be");
   $("s-soundcloud").checked = s.music_sites.includes("soundcloud.com");
   sourceHint();
+  Spotify.connections(s);
   $("s-proxy").value = s.music_proxy || "";
   if (s.donation_rules) fillPaid(s.donation_rules);
   $("open-donations").disabled = !s.donation_rules;
@@ -3809,7 +4127,7 @@ function queueEdit(field, key, value, delay, error = "") {
   const reward = key === "reward";
   const body = reward ? {cmd:"tw_update", ...twitchRef(), instance, rid:editRid, ...value} : {instance, [key]:value};
   if (key === "obs_password") body.expected_obs_port = Number($("s-obs-port").value);
-  const status = reward ? "reward-status" : (field === gallery || field.id.startsWith("s-")) ? "s-status" : "tw-status";
+  const status = reward ? "reward-status" : (field === gallery || key === "crossfade_seconds" || field.id.startsWith("s-")) ? "s-status" : "tw-status";
   const old = edits.get(key);
   if (old) {
     clearTimeout(old.timer);
@@ -4123,8 +4441,8 @@ function sourceHint() {
   const youtube = $("s-youtube").checked, cloud = $("s-soundcloud").checked;
   text("source-hint", youtube
     ? cloud ? tr("Luma подбирает аудио на YouTube. Если трек недоступен, плеер ищет его на SoundCloud.")
-      : tr("Поиск Spotify и заказы используют аудио с YouTube.")
-    : cloud ? tr("Принимаются только ссылки на SoundCloud. Для поиска по названию включите YouTube.")
+      : tr("Импорт и заказы используют аудио с YouTube.")
+    : cloud ? tr("Импорт использует SoundCloud. Для поиска на YouTube включите его в источниках.")
       : tr("Новые заказы и добавление по ссылке отключены. Включите хотя бы один источник."));
 }
 for (const field of [$("s-youtube"), $("s-soundcloud")]) field.onchange = () => {
@@ -4413,7 +4731,10 @@ for (const id of ["tw-title","tw-cost","tw-cd","tw-prompt","tw-no-input"]) {
 }
 addEventListener("pagehide",flushEdits);
 document.addEventListener("visibilitychange", () => {
-  if (document.hidden) flushEdits();
+  if (document.hidden) {
+    inspectTile(null);
+    flushEdits();
+  }
   scheduleFrame();
   if (updates) subscribe();
 });
@@ -4433,6 +4754,7 @@ function syncLanguage(s) {
   if (s.language && !edits.has("language")) $("s-language").value = s.language;
   if (!PanelI18n.setLanguage(s.lang)) return;
   Downloads.language();
+  Spotify.language();
   queueKey = upcomingKey = twKey = "";
   histRev = -1;
   if (loadingTimer != null) {

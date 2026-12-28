@@ -1,68 +1,5 @@
-//! Look for a resolved ending and a first attack before trying a shorter
-//! overlap. No retiming, extra skips or claims about a singer's identity.
-use super::{FRAME, Plan, RATE};
-use serde_json::json;
-
-mod bridge;
-pub(super) mod decay;
-mod grid;
-pub(super) mod intro;
-mod preroll;
-
-const HOP: usize = RATE / 100;
-
-fn energy(pcm: &[u8]) -> Vec<f64> {
-    pcm.as_chunks::<{ HOP * FRAME }>()
-        .0
-        .iter()
-        .map(|w| {
-            w.as_chunks::<2>()
-                .0
-                .iter()
-                .map(|&s| {
-                    let x = f64::from(i16::from_le_bytes(s)) / 32768.;
-                    x * x
-                })
-                .sum::<f64>()
-                / (2 * HOP) as f64
-        })
-        .collect()
-}
-
-fn db(x: f64) -> f64 {
-    10. * x.max(1e-10).log10()
-}
-fn average(w: &[f64]) -> f64 {
-    w.iter().sum::<f64>() / w.len() as f64
-}
-fn percentile(data: &[f64], p: f64) -> Option<f64> {
-    let mut list = data.to_vec();
-    let i = (p * list.len().checked_sub(1)? as f64).round() as usize;
-    Some(*list.select_nth_unstable_by(i, f64::total_cmp).1)
-}
-
-// The last sustained event is more reliable than the first local dip.
-// Check the entire remaining tail, including any previously trimmed audio.
-fn ending(old: &[f64], end: usize) -> Option<(usize, f64)> {
-    let meter: Vec<_> = old.windows(8).map(|w| db(average(w))).collect();
-    let body = percentile(
-        meter.get(end.saturating_sub(600)..end.checked_sub(65)?)?,
-        0.65,
-    )?;
-    let cut = (body - 7.5).max(-41.);
-    let at = meter.iter().rposition(|&x| x > cut)? + 4;
-    if body < -32.
-        || at + 55 > old.len()
-        || at + 420 < end
-        || db(average(&old[at + 30..(at + 65).min(old.len())])) > body - 8.
-        || old[at + 30..]
-            .windows(15)
-            .any(|w| db(average(w)) > body - 7.5)
-    {
-        return None;
-    }
-    Some((at, body))
-}
+//! Additional release variants used only by the offline pair renderer.
+use super::*;
 
 fn entry(new: &[f64], start: usize) -> Option<(usize, f64)> {
     let levels: Vec<_> = new.windows(5).map(|w| db(average(w))).collect();
@@ -111,27 +48,7 @@ fn support(new: &[f64], at: usize, body: f64) -> Option<f32> {
     (lift >= 1.).then_some(lift as f32)
 }
 
-#[derive(Clone, Copy, Debug)]
-pub(super) struct Landing {
-    end: usize,
-    first: usize,
-    lead: usize,
-    finish: usize,
-    join: usize,
-    pickup: usize,
-    pulse: Option<f64>,
-    lift: Option<f32>,
-}
-
-pub(super) fn eligible(p: &Plan) -> bool {
-    p.processing.effect.is_none()
-        && p.info["preserve_edges"] != true
-        && ["mix_reference", "loop_beats", "vocal_after", "effect"]
-            .iter()
-            .all(|&key| p.info.get(key).is_none())
-}
-
-pub(super) fn locate(p: &Plan, tail: &[u8], head: &[u8]) -> Option<Landing> {
+pub(in crate::audio::crossfade) fn locate(p: &Plan, tail: &[u8], head: &[u8]) -> Option<Landing> {
     if !eligible(p) || p.retimed.is_some() || p.frames < 2 * RATE {
         return None;
     }
@@ -219,13 +136,13 @@ pub(super) fn locate(p: &Plan, tail: &[u8], head: &[u8]) -> Option<Landing> {
     })
 }
 
-fn ramp(t: f64) -> f32 {
-    let t = t.clamp(0., 1.) as f32;
-    t * t * (3. - 2. * t)
-}
-
 impl Landing {
-    pub(super) fn variant(&self, base: &Plan, len: usize, name: &str) -> Option<Plan> {
+    pub(in crate::audio::crossfade) fn variant(
+        &self,
+        base: &Plan,
+        len: usize,
+        name: &str,
+    ) -> Option<Plan> {
         let mut p = base.clone();
         let mut join = self.join;
         // A quieter final syllable may still arrive after the main note.
@@ -287,32 +204,15 @@ impl Landing {
                     return None;
                 }
             }
-            let n = p.curve.len() - 1;
-            let hold = self.end.saturating_sub(join);
-            for (i, row) in p.curve.iter_mut().enumerate() {
-                let at = i as f64 * frames as f64 / n as f64;
-                let out = 1. - ramp((at - hold as f64) / (frames - hold) as f64);
-                let input = gain * ramp(at / open);
-                *row = [out, input, 0., 0.];
-            }
+            Self { join, ..*self }.fill(&mut p, gain);
         }
-        p.leading = self.lead;
-        p.trailing = len - self.finish;
-        let rate = RATE as f64;
-        p.info = json!({
-            "style":"release","curve":"auto","intro":p.offset(),
-            "outro":p.trailing as f64/rate,"bass":name=="placement" && base.info["bass"]==true,
-            "bpm_in":base.info["bpm_in"],"bpm_out":base.info["bpm_out"],
-            "matched":false,"was_matched":base.info["matched"]==true,
-            "release_frame":self.end,"first_attack_frame":self.first,
-            "landing_pulse_bpm":self.pulse,
-            "volume_mode":name,"analysis_ms":base.info["analysis_ms"]
-        });
+        self.describe(&mut p, base, len, name);
         if db > 0. {
             p.info["level_db"] = db.into();
-            p.info["recovery_seconds"] = (p.recovery as f64 / rate).into();
+            p.info["recovery_seconds"] = (p.recovery as f64 / RATE as f64).into();
         }
         if name == "placement" {
+            p.info["bass"] = (base.info["bass"] == true).into();
             for key in [
                 "level_db",
                 "recovery_seconds",

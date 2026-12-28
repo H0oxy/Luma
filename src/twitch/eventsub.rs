@@ -56,16 +56,49 @@ impl<'a> Inbox<'a> {
         let Some(order) = tw.redeem(event) else {
             return;
         };
-        if tw.engine.lock().order_count() > MAX_ORDERS {
-            tw.overflow(&order.0);
-        } else if self.collecting {
+        let full = tw.engine.lock().order_count() > MAX_ORDERS;
+        if self.collecting {
             let stamp = event["redeemed_at"]
                 .as_str()
                 .and_then(|s| OffsetDateTime::parse(s, &Rfc3339).ok());
+            if full {
+                let paid = tw.engine.lock().already_fulfilled(&order.0);
+                let Some(later) = self.displace_refundable(tw, stamp, paid) else {
+                    tw.overflow(&order.0);
+                    return;
+                };
+                tw.overflow(&later.0);
+            }
             self.staged.push((stamp, order));
+        } else if full {
+            tw.overflow(&order.0);
         } else if let Err(e) = self.tx.try_send(order) {
             tw.overflow(&e.into_inner().0);
         }
+    }
+
+    // A confirmed charge cannot be undone. Among refundable requests keep
+    // the earliest ones. Never displace a purchase outside this scan.
+    fn displace_refundable(
+        &mut self,
+        tw: &Twitch,
+        stamp: Option<OffsetDateTime>,
+        paid: bool,
+    ) -> Option<Order> {
+        let state = tw.state.lock();
+        let (index, _) = self
+            .staged
+            .iter()
+            .enumerate()
+            .filter(|(_, (at, order))| {
+                (paid || stamp.is_some() && *at > stamp)
+                    && state
+                        .pending
+                        .get(&order.0)
+                        .is_some_and(|p| p.answer.is_none())
+            })
+            .max_by_key(|(_, (at, _))| *at)?;
+        Some(self.staged.remove(index).1)
     }
 
     pub(super) fn merge(&mut self, tw: &Twitch, missed: Vec<Value>) {

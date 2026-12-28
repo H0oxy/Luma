@@ -159,7 +159,7 @@ async fn restart_and_playlist_export_preserve_order_without_duplicating_songs_or
         assert!(list.tracks[2].get("user").is_none());
         assert_eq!(e.lib.active, active);
         e.observe_broadcast(Some(0));
-        e.save_airtime_on_exit();
+        e.save_airtime_on_exit().unwrap();
     }
     let old = Airtime::load(dir.path());
     assert!(old.sessions[0].ended.is_some());
@@ -175,10 +175,10 @@ fn interrupted_writes_retry_but_damaged_history_is_never_overwritten() {
     e.current = Some(entry(&mut e, Origin::Manual, "One", ""));
     e.playback.airtime_block(false);
     std::fs::create_dir(&file).unwrap();
-    e.save_airtime_on_exit();
+    assert!(e.save_airtime_on_exit().is_err());
     assert!(e.airtime_history()["error"].is_string());
     std::fs::remove_dir(&file).unwrap();
-    e.save_airtime_on_exit();
+    e.save_airtime_on_exit().unwrap();
     assert!(e.airtime_history()["error"].is_null());
     assert_eq!(Airtime::load(dir.path()).sessions.len(), 1);
     std::fs::write(&file, b"{").unwrap();
@@ -186,7 +186,7 @@ fn interrupted_writes_retry_but_damaged_history_is_never_overwritten() {
     let mut second = second.inner.lock();
     assert!(second.airtime_history()["error"].is_string());
     second.observe_broadcast(Some(124));
-    second.save_airtime_on_exit();
+    second.save_airtime_on_exit().unwrap();
     assert_eq!(std::fs::read(&file).unwrap(), b"{");
 }
 

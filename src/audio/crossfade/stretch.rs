@@ -2,6 +2,8 @@
 use super::{FRAME, RATE};
 use std::collections::VecDeque;
 
+mod attack;
+
 const INTRO: usize = RATE / 25; // Keep 40 ms identical to the running decoder.
 const HOP: usize = RATE * 30 / 1000;
 const OVERLAP: usize = RATE / 100;
@@ -14,31 +16,6 @@ fn stereo([a, b, c, d]: [u8; FRAME]) -> [f32; 2] {
         i16::from_le_bytes([a, b]) as f32,
         i16::from_le_bytes([c, d]) as f32,
     ]
-}
-
-// Keep sharp attacks out of the overlap, including hits in just one channel.
-// Compare 2 ms peaks with the preceding 12 ms to ignore steady low notes.
-fn attacks(signal: &[[f32; 2]]) -> Vec<usize> {
-    const BLOCK: usize = RATE / 500;
-    let peaks: Vec<_> = signal
-        .chunks(BLOCK)
-        .map(|block| block.iter().flatten().map(|x| x.abs()).fold(0., f32::max))
-        .collect();
-    peaks
-        .windows(7)
-        .enumerate()
-        .filter_map(|(i, w)| {
-            let gate = 2.5 * w[..6].iter().copied().fold(128., f32::max);
-            if w[6] <= gate {
-                return None;
-            }
-            let start = (i + 6) * BLOCK;
-            let onset = signal[start..]
-                .iter()
-                .position(|[l, r]| l.abs().max(r.abs()) > gate)?;
-            Some(start + onset)
-        })
-        .collect()
 }
 
 // One displacement for both channels. A small timing penalty breaks ties on
@@ -81,7 +58,13 @@ pub(super) fn stretch(pcm: &[[u8; FRAME]], frames: usize) -> VecDeque<u8> {
     let mut out = Vec::with_capacity(frames * FRAME);
     let mut source = 0;
     let mut first = INTRO;
-    for anchor in attacks(&signal).into_iter().chain([pcm.len()]) {
+    let hits = attack::detect(&signal);
+    for anchor in hits
+        .iter()
+        .filter(|hit| hit.shared)
+        .map(|hit| hit.at)
+        .chain([pcm.len()])
+    {
         let projected = (anchor as f64 * ratio).round() as usize;
         // An attack too close to either edge shares that edge's exact copy.
         if projected < INTRO + OVERLAP + GUARD {
@@ -104,7 +87,6 @@ pub(super) fn stretch(pcm: &[[u8; FRAME]], frames: usize) -> VecDeque<u8> {
         for remaining in (0..=(last - first) / HOP).rev() {
             let at = last - remaining * HOP;
             let natural = source + (at - out.len() / FRAME);
-            out.extend_from_slice(pcm[source..natural].as_flattened());
             let next = if remaining == 0 {
                 let target = anchor - GUARD - OVERLAP;
                 if tail {
@@ -120,6 +102,15 @@ pub(super) fn stretch(pcm: &[[u8; FRAME]], frames: usize) -> VecDeque<u8> {
                     SEARCH,
                 )
             };
+            let (natural, next) = attack::protect(
+                &signal,
+                &hits,
+                natural,
+                next,
+                at - first.max(out.len() / FRAME),
+                if remaining > 0 { HOP - OVERLAP } else { 0 },
+            );
+            out.extend_from_slice(pcm[source..natural].as_flattened());
             for i in 0..OVERLAP {
                 let t = i as f32 / (OVERLAP - 1) as f32;
                 let weight = t * t * (3. - 2. * t);
@@ -148,6 +139,62 @@ mod tests {
         let [a, b] = l.to_le_bytes();
         let [c, d] = r.to_le_bytes();
         [a, b, c, d]
+    }
+
+    #[test]
+    fn a_hit_just_before_the_last_read_is_not_copied_twice() {
+        let n = 3 * RATE;
+        let frames = n * 90 / 84;
+        let mut pcm = vec![frame(10000, 0); n];
+        let at = n - 1324;
+        pcm[at..at + 88].fill(frame(10000, 20000));
+        let mut bytes = stretch(&pcm, frames);
+        assert_eq!(bytes.len(), frames * FRAME);
+        let out = bytes.make_contiguous().as_chunks::<FRAME>().0;
+        let hits: Vec<_> = out.iter().filter(|v| stereo(**v)[1] != 0.).collect();
+        assert_eq!(hits.len(), 88);
+        assert!(out.windows(88).any(|w| w == [frame(10000, 20000); 88]));
+    }
+
+    #[test]
+    fn a_loud_steady_channel_cannot_hide_a_short_attack_on_the_other_side() {
+        let n = RATE * 3;
+        for (frames, at) in [(n * 84 / 90, 2205), (n * 90 / 84, n - 1059)] {
+            for swap in [false, true] {
+                for bed in [0_i16, 10000] {
+                    let mut pcm = vec![frame(bed, 0); n];
+                    // Equal original reads can skip the entire pulse on shortening.
+                    if frames < n {
+                        for i in [1764, 1768, 2293, 2297] {
+                            pcm[i] = frame(-bed, 0);
+                        }
+                    }
+                    pcm[at..at + 88].fill(frame(bed, 20000));
+                    if swap {
+                        for sample in &mut pcm {
+                            sample.rotate_left(2);
+                        }
+                    }
+                    let mut bytes = stretch(&pcm, frames);
+                    assert_eq!(bytes.len(), frames * FRAME);
+                    let out = bytes.make_contiguous().as_chunks::<FRAME>().0;
+                    assert_eq!(out[..INTRO], pcm[..INTRO]);
+                    assert_eq!(out[frames - GUARD..], pcm[n - GUARD..]);
+                    let pos = if frames < n { at } else { frames - (n - at) };
+                    for (i, &sample) in out.iter().enumerate() {
+                        let value = stereo(sample)[usize::from(!swap)];
+                        assert_eq!(
+                            value,
+                            if (pos..pos + 88).contains(&i) {
+                                20000.
+                            } else {
+                                0.
+                            }
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]

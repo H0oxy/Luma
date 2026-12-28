@@ -1,142 +1,77 @@
-# Cue and filter trials
+# Choosing an entrance on cached recordings
 
-The two screen recordings supplied on 2026-12-26 show distinct volume,
-bass EQ and filter controls. In 14 of 28 sampled panels the visible filter
-was enabled together with beat matching; other panels use smooth level
-curves or independent EQ. This is a sample of the recordings, not a
-description of Spotify's internal algorithm or exact cutoff frequencies.
+## Source positions
 
-## Search and evaluation
+The playback start of the incoming track and the musical accent used
+for the handoff are separate positions. Starting before the accent can
+keep the instrumental pickup audible. The graph reports the cue on the
+recording's original timeline.
 
-The verified local cue index now admits early sustained landmarks from
-one second onward. An unmetered entrance may compare a different overlap
-length around a measured landmark while preserving the original entry
-exactly. A verified rhythm lock is not replaced by an unmetered candidate.
-The prior centred search still has four attempts and at most two rendered
-candidates. A distinct integer-beat window can move the exchange between
-32 and 68 percent of the overlap, after the incumbent searches. At most
-one additional rendered whole-bar candidate is considered. Supported
-matching bar phases rank above mismatched phases; unknown metre is neutral.
+With fixed gains and enough local audio, the player can index up to
+41 seconds of the incoming recording. The index belongs to the cached
+file and gain. It keeps measurements in 10 ms steps, including the case
+where no usable entrance was found. A different file or gain requires
+a new index.
 
-An outgoing alternative can remove at most one second (and no more than
-two beats) of demonstrably weak runout at a supported bar boundary.
-Check the full-band and low/high envelopes, recent pulse support, the
-preceding body and a returning attack. A more pronounced improvement in
-the actual rendered mix is required before shortening the source. The
-sync check reads the selected outgoing frames rather than the old EOF.
-Requests, protected leads, imported references, loops, stale prepares and
-existing short-budget paths retain their existing restrictions. No new
-decoder, setting, playlist scan or callback analysis is introduced.
+The search considers sustained changes in bass or energy, supported bar
+starts and possible lead entrances. It checks local pulses around the
+events. The first prominent hit may still be part of a build. A distinct
+later event can compete against the current choice. The planner also
+checks whether it can approach a cue from the original start.
 
-After the existing spectral comparison, a verified rhythmic winner with
-a regular sweep can compare one additional logarithmic cutoff movement.
-The cutoff control progresses linearly and the wet filter engages rapidly;
-the independently measured bass and main faders remain unchanged. Reject
-worse peak, masking, collision, low-band dip or level steps with the
-existing stereo trial. If accepted, the graph labels the purple control
-as cutoff position, not wet strength or exact Hertz. Late plain fallback
-clears that marker. Tone shading, special airy exits and protected leads
-do not inherit this experimental curve.
+## Protecting the opening
 
-## Offline band relay
+The [pair registration test](../src/engine/playback/endings/pairs/tests.rs)
+checks both sides of the same playlist row when a viewer request or
+donation takes its place. The track ID alone cannot authorize a cut.
 
-The ignored local renderer accepts the test-only environment variable
-LUMA_BASS_RELAY with values instruments_first, bass_first, mirrored,
-mirrored_early, mirrored_sharp, mirrored_balanced, adaptive_relay,
-hybrid_bass, hybrid_mirror or adaptive_hybrid.
-The first opens the incoming mid/high bands ahead of a short complementary
-bass exchange; the second introduces bass before opening those bands.
-The mirrored test brings incoming mids/highs up to 30% of their native
-control gain before a smooth 400-800 ms transfer centred at the bass
-handoff. The outgoing mids/highs retain a matching 30% tail after the
-transfer; neither band is boosted above unity. The exact bass exchange,
-source clocks, overlap, headroom and gain recovery remain unchanged.
-Forced auditions return to the exact dry incoming source, are not available
-in live playback and do not establish listener preference.
+The extra search is disabled for viewer orders and donations, resumed
+entrances, protected source edges and explicit reference transitions.
+On eligible personal tracks, a later start must be within both 30 seconds
+and one sixth of the incoming duration. A candidate needs sufficient
+material for the overlap and evidence that the earlier passage can be
+skipped. A confirmed earlier lead limits the cut.
 
-## Verification and limits
+An additional check looks for sustained centre-band activity in a passage
+that would newly be omitted. It compares two separate seconds of that
+passage with the music at the proposed cue. Both rounds of the search
+use the original entrance as their starting point, so small successive
+cuts cannot reset the comparison. A rejected cut leaves the preceding
+plan in place. An instrument can occupy the same frequencies as a voice,
+and short or quiet words can escape detection.
 
-The final comparison used four previously supplied pairs, eight
-preselected random-library pairs and four cross-library pairs selected
-by a seeded near-tempo sampling rule. All sixteen retained identical
-rendered transition PCM (including one-second shoulders), source positions, and confirmed synchronization compared with
-the original build on these inputs. The intermediate search missed a
-previously confirmed lock; restoring the centred shortlist before the
-additional candidates corrected it. The early-entry and safe-runout
-synthetic tests verify that the wider search can offer real alternatives.
-No audible improvement has yet been established across the real test set.
+## When the handoff is late
 
-The forced relay audition used two matched and one unmatched pair.
-Their source clocks and overlap lengths were identical across A/B/C;
-maximum adjacent full-band RMS changes generally increased with the
-forced treatments. These variants remain offline until listening and
-further measured comparisons justify a live policy.
-The mirrored addition preserved the same source clocks on the three
-audition pairs. Its 400 ms / one-second maximum full-band RMS steps were
-6.38/6.75, 2.88/2.84 and 4.83/3.88 dB versus the bass-first variant's
-4.18/4.65, 4.26/4.15 and 5.32/4.08 dB. It improves that metric on two
-examples and worsens it on the first; listener preference remains open.
+The device cursor can advance while the engine checks the next song.
+An indexed cue, a verified interval or a local musical pickup that skips
+part of B is valid only through 40 ms of delay. That limit comes from
+the original samples available for the splice. It is not a hearing
+threshold. On a later handoff, the player retains both buffers, finishes
+A and rechecks the queue. A normal start of B can still remove verified
+padding. See the [handoff regression](bugs-playback-recovery.md#a-missed-local-pickup-could-still-discard-the-introduction).
 
-Four near-tempo end-to-end offline renders took about 288-770 ms with
-the revised build (326-799 ms before); the timings include process,
-analysis, PCM render and disk I/O, not isolated planning latency.
+A relative level change can also suggest a cut without a cue. If a
+timed mix degrades to a plain fade after the deadline, that cut must
+fit the ordinary EOF permission. Otherwise the engine restores the
+incoming recording. When gapless playback permits it, both this path
+and a missed local pickup can remove independently verified padding
+from an exact tail. The device cursor and listening credit exclude
+the skipped frames. See the
+[late entrance tests](crossfade-late-entrances.md).
 
+## Shorter overlap with the original opening
 
-### Early and sharper offline relay trials
+The background worker can also check an unretimed transition that already
+starts the next track at zero. This comparison requires at least 36 seconds
+in the outgoing recording and 45 in the incoming recording. It excludes
+synchronized, looped, effect and explicit cue plans.
 
-The early mirror preserves the original 30% instrumental shoulders but
-completes the complementary bass transfer ahead of the selected cue:
-a quarter beat, bounded to 70-160 ms, or 100 ms without confirmed rhythm.
-The bass transfer itself is 60% of a beat, bounded to 140-360 ms, or 270 ms
-without confirmed rhythm. The earlier audition sampled five unconfirmed
-pairs; listening feedback preferred the current automatic plan on three
-(one uncertain) and the early mirror on two. The user also noted a poor
-cue on one pair. This motivates an adaptive comparison rather than a
-mandatory EQ shape.
+The alternative keeps the incoming opening, shortens the overlap and
+cannot skip more of the outgoing ending. The worker checks the proposed
+position and positions 10 ms earlier and later. Each must preserve the
+first supported attack and pass the stereo level and source contribution
+checks. Missing evidence, a failed check or an expired comparison budget
+keeps the existing Smart plan. A cancelled job cannot publish a replacement.
 
-The sharp variant uses short, continuous piecewise-linear instrumental
-shoulders with a 30% pickup and tail around the main transfer (220-400 ms
-on a verified beat, 320 ms otherwise). The balanced variant keeps 55%
-of the incumbent main-fader envelope, retaining the same time and band
-controls. The experimental adaptive audition compares these two variants
-and the early mirror against the incumbent stereo render, measuring
-listening-band level steps, foreground movement, masking, bass overlap,
-bass dip and peak. It retains the incumbent if no alternative passes the
-guards and improves the score. It uses no artist or track-identity rules.
-
-A new five-pair audition used one previously measured but unauditioned
-rhythm-confirmed pair and four seeded new pairs. Two had confirmed rhythm.
-All 25 output renders retain their source clocks, overlap length and dry
-suffix. In all five cases the adaptive trial retained the incumbent:
-there is no demonstrated general improvement yet. The sharp and balanced
-variants can produce severe short-term level holes on weak or misaligned
-sections (up to 32.65 dB adjacent 400 ms RMS difference in the fourth
-example), so forcing them is unsuitable. Preserve these as listening
-experiments only; no live strategy, portable or user-facing mode has
-changed. The next comparison needs to account for actual musical
-landmarks as well as the curve shape.
-
-
-### Incumbent-preserving hybrid
-
-Listening on the next five pairs again favored A, sometimes tied with a
-mirror variant. Rather than force a new master envelope, retain A's
-main faders, filter sweeps, bass splitter and source clocks. Hybrid I
-blends 70% of the early complementary bass exchange into A's bass cuts.
-Unmetered pairs inherit A's measured pivot rather than inventing a beat.
-Hybrid J adds up to 30% of the mirrored mid/high attenuation locally
-around the handoff; outside that window the existing controls are
-unchanged. K auditions these two with the same guarded stereo comparison
-and retains A unless the candidate improves the score.
-
-Seven pairs were checked: the five last listened to, plus two previous
-pairs on which the listener preferred the early mirror. I reduced the
-400 ms maximum full-band RMS step versus forced E on all seven; its
-worst step was 8.28 dB versus E's 15.99 dB. K selected I on one pair and
-A on the other six. This supports retaining the incumbent faders, not
-unconditionally preferring the hybrid. All 21 additional callback renders
-passed the dry suffix assertion; A's fader and sweep envelope samples
-are identical for I and J, with the same source clocks and overlap.
-The two original recording files no longer existed at their supplied
-paths during this run; the earlier recorded visual analysis was reused.
-No live or portable change was made.
+See [queue lookahead](crossfade-preview.md#queue-lookahead) for reuse
+after a pause, queue edit or seek.

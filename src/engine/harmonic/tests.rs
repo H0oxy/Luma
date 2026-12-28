@@ -3,7 +3,7 @@ mod fast;
 mod refresh;
 use std::f64::consts::TAU;
 
-fn synthetic(hz: [f64; 3], bpm: usize, lead: usize, tail: usize) -> Vec<u8> {
+pub(super) fn synthetic(hz: [f64; 3], bpm: usize, lead: usize, tail: usize) -> Vec<u8> {
     let mut pcm = vec![0; lead * 16000];
     for i in 0..8000 * 12 {
         let t = i as f64 / 8000.;
@@ -311,6 +311,27 @@ async fn saved_mix_can_toggle_while_another_playlist_owns_the_scanner() {
     assert!(stale["error"].is_string());
     assert!(!e.lib.get(&pid).unwrap().smart_mix());
     assert_eq!(e.harmonic_cancel(job)["state"], "cancelled");
+}
+
+#[tokio::test]
+async fn swapping_two_occurrences_of_one_recording_cancels_the_old_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let pid = "copies";
+    {
+        let mut e = app.inner.lock();
+        let rows = ["a", "b"].map(
+            |id| json!({"url":"https://example.test/a","row_id":id,"mix_bpm":120,"mix_intro":0.2}),
+        );
+        e.lib.save_broadcast(pid, "Copies", rows.to_vec());
+        assert_eq!(e.harmonic_start(app.inner.clone(), pid)["state"], "running");
+        e.lib.move_track(pid, 0, 1, "");
+    }
+    assert_eq!(finished(&app.inner).await["state"], "error");
+    let e = app.inner.lock();
+    let list = e.lib.get(pid).unwrap();
+    assert!(!list.smart_mix());
+    assert_eq!(list.tracks[0]["row_id"], "b");
 }
 
 #[tokio::test]

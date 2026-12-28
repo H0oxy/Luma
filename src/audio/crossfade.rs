@@ -11,6 +11,8 @@ mod ending;
 pub(crate) use ending::{CueHints, estimate_ending};
 #[cfg(test)]
 mod generalization;
+mod interval;
+pub(crate) use interval::render_cached_pair;
 #[cfg(test)]
 mod musical;
 mod prepared;
@@ -28,6 +30,7 @@ mod stretch;
 mod switching;
 pub(crate) use analysis::{Plan, bpm, preview};
 pub(super) use switching::Edges;
+pub(crate) use switching::Switch;
 #[cfg(test)]
 mod tests;
 #[cfg(test)]
@@ -117,6 +120,7 @@ impl Playback {
     // The incoming source reopens at the same frame through the normal seek.
     pub(crate) fn park(&self) -> (f64, Parked) {
         let mut b = self.buffers.lock();
+        b.parked = true;
         let frames = if b.stream_required {
             b.stream_position
         } else {
@@ -137,6 +141,11 @@ impl Playback {
     #[cfg(test)]
     pub(crate) fn crossfade_active(&self) -> bool {
         self.buffers.lock().fade.as_ref().is_some_and(|f| !f.done())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn reserved_bytes(&self) -> usize {
+        self.buffers.lock().limit
     }
 
     pub(crate) fn reserve_tail(&self, seconds: f64) {
@@ -286,6 +295,28 @@ impl Playback {
         self.buffers.lock().planned_graph.clone()
     }
 
+    // Called only after restoring B for ordinary playback at EOF. Never
+    // count the discarded padding as played or drop a queued mirror block.
+    pub(crate) fn trim_missed_padding(&self, plan: &Plan) -> f64 {
+        let Some(padding) = plan.missed_padding.filter(|&n| n > 0) else {
+            return 0.;
+        };
+        let mut b = self.buffers.lock();
+        let frames = b.pcm.len() / FRAME;
+        if frames >= plan.target().saturating_sub(RATE / 25)
+            || !b.pcm.len().is_multiple_of(FRAME)
+            || b.stream_required
+            || b.edges.release_started(b.frames)
+            || b.fade.as_ref().is_some_and(|f| !f.done())
+        {
+            return 0.;
+        }
+        let remove = padding.min(frames);
+        b.edges.clear_release();
+        b.pcm.truncate((frames - remove) * FRAME);
+        remove as f64 / RATE as f64
+    }
+
     pub(crate) async fn wait_fade(&self, window: (usize, usize)) {
         self.wait_fade_graph(window, None, None).await;
     }
@@ -423,6 +454,17 @@ impl Plan {
         strategy::focus_bass(&mut plan, tail, head, &levels);
         strategy::spectral_mix(&mut plan, tail, head, &levels);
         plan.record_envelope();
+        // A local pickup and a relative fade cut both need the natural
+        // ending if the mix expires. Verify both channels off the device
+        // thread before authorizing any removal from A.
+        if hints.deep_entry
+            && hints.reference.is_none()
+            && plan.leading > 0
+            && plan.leading * FRAME > hints.fallback_bytes(head, true)
+        {
+            let padding = ending::hidden_ending(tail, 15 * (RATE / 100) * FRAME).unwrap_or(0);
+            plan.missed_padding = Some(padding.min(plan.trailing));
+        }
         Some(plan)
     }
 
@@ -670,8 +712,13 @@ impl Plan {
     ) -> Option<(usize, f64)> {
         let remaining = (old.pcm.len() / FRAME).checked_sub(self.trailing)?;
         let late = self.source_frames().checked_sub(remaining)?;
-        // A musical entrance is authorized only as part of the planned mix.
-        if late > RATE / 25 && self.info.get("cue_at").is_some() {
+        // A local pickup can skip music without an indexed cue. Its cut
+        // belongs to the reviewed overlap, never to a late fallback.
+        if late > RATE / 25
+            && (self.info.get("cue_at").is_some()
+                || self.info["interval_verified"] == true
+                || (self.leading > 0 && self.info["musical_entry"] == true))
+        {
             return None;
         }
         let available = (head.len() / FRAME).checked_sub(self.leading)?;
@@ -684,6 +731,9 @@ impl Plan {
             || self.info.get("contour_db").is_some()
             || self.info.get("dj_strategy").is_some();
         let stalled = late > RATE / 25 && timed;
+        if stalled && self.missed_padding.is_some() {
+            return None;
+        }
         let frames = if stalled {
             remaining.min(available).min(self.frames)
         } else {
@@ -701,6 +751,7 @@ impl Plan {
             || new.stream_required && (old.bridge.is_none() && old.mirror.is_none())
             || old.failure.is_some()
             || old.warning.is_some()
+            || old.transport.pausing()
             || old.edges.release_started(old.frames)
             || old.fade.as_ref().is_some_and(|f| !f.done())
             || old
@@ -754,6 +805,9 @@ impl Plan {
                 "rhythmic_exit",
                 "musical_entry",
                 "cue_at",
+                "bass_cue_at",
+                "bass_relay",
+                "natural_drop_db",
                 "cue_quiet_entry",
                 "entry_section",
                 "section_db",
@@ -816,6 +870,9 @@ impl Plan {
         // A standby release is only a fallback, never an extra contour on a successful blend.
         old.edges.clear_release();
         head.drain(..self.leading * FRAME);
+        // The output may have advanced since successor() allocated the
+        // incoming buffers. Take the exact Play phase under the device lock.
+        new.transport = old.transport.successor();
         new.broadcast_stream = old.broadcast_stream;
         new.reconnect_bridge = old.reconnect_bridge;
         new.mirror = old.mirror.take();
@@ -916,7 +973,7 @@ impl Fade {
             if let Some(level) = &mut gain {
                 outgoing = level.apply(outgoing);
             }
-            outgoing = edges.apply(outgoing, *index as u64);
+            outgoing = edges.outgoing(outgoing, *index as u64);
             // Catch up within the first quarter second. Start on the
             // original gain and finish the bass swap on the planned beat.
             let catch_up = (*index as f32 / (RATE / 4) as f32).min(1.) * *advance as f32;

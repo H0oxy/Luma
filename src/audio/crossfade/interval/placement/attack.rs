@@ -1,7 +1,9 @@
 //! Confirm a local low-frequency return on the incoming source before
 //! advancing any bass automation. The measured instant is relative to
 //! the start of this exact overlap, after removing the existing lead.
-use super::{FRAME, Plan, RATE};
+#[cfg(test)]
+use super::Plan;
+use super::{FRAME, RATE};
 
 const STEP: usize = RATE / 100;
 // 25 Hz high pass and two 130 Hz low passes, stereo Butterworth sections.
@@ -18,7 +20,7 @@ const LP: [f64; 4] = [
     0.9741462159262573,
 ];
 
-pub(in crate::audio::crossfade::render_pair) fn low(pcm: &[u8]) -> Vec<f64> {
+pub(in crate::audio::crossfade) fn low(pcm: &[u8]) -> Vec<f64> {
     let mut state = [[[0.; 2]; 3]; 2];
     pcm.as_chunks::<{ FRAME * STEP }>()
         .0
@@ -42,7 +44,11 @@ pub(in crate::audio::crossfade::render_pair) fn low(pcm: &[u8]) -> Vec<f64> {
         .collect()
 }
 
-fn find(power: &[f64], center: usize, radius: usize) -> Option<usize> {
+pub(in crate::audio::crossfade) fn find(
+    power: &[f64],
+    center: usize,
+    radius: usize,
+) -> Option<usize> {
     let mean = |i: usize, n: usize| power[i..i + n].iter().sum::<f64>() / n as f64;
     let left = center.saturating_sub(radius).max(40);
     let right = (center + radius).min(power.len().checked_sub(100)?);
@@ -68,7 +74,8 @@ fn find(power: &[f64], center: usize, radius: usize) -> Option<usize> {
     (edge - 4..=edge + 6).find(|&i| mean(i, 2) > threshold && mean(i - 3, 3) < threshold)
 }
 
-pub(super) fn locate(p: &Plan, head: &[u8]) -> Option<f32> {
+#[cfg(test)]
+pub(in crate::audio::crossfade) fn locate(p: &Plan, head: &[u8]) -> Option<f32> {
     let pivot = p.info["pivot"].as_f64()?;
     let span = p.frames as f64 / STEP as f64;
     let center = (pivot * span).round() as usize;

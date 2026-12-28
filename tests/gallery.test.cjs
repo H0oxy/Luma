@@ -5,8 +5,10 @@ const test = require("node:test");
 const vm = require("node:vm");
 const pack = require("../gallery/pack.cjs");
 
-const source = ["../web/designs/illustrations.js","../web/designs/face.js","widgets.js"]
-  .map(file => fs.readFileSync(path.join(__dirname,"../gallery",file),"utf8")).join("\n");
+// Load the demo's actual dependencies in browser order, before DOM setup.
+const read = file => fs.readFileSync(path.join(__dirname,"../gallery",file),"utf8");
+const scripts = Array.from(read("index.html").matchAll(/<script defer src="([^"]+)">/g), m => m[1]);
+const source = scripts.slice(0, scripts.indexOf("widgets.js")+1).map(read).join("\n");
 const {themes, tracks, widgetMarkup, miniature, outcomeIcon} = vm.runInNewContext(
   source + "\n({themes, tracks, widgetMarkup, miniature, outcomeIcon})"
 );
@@ -69,9 +71,10 @@ test("deck shows the next two covers in order, including wraparound", () => {
 test("portable gallery includes all styles, executable scripts and local artwork", () => {
   const page = pack();
   assert.doesNotMatch(page, /<script[^>]+src=|rel="stylesheet"|art\/[\w-]+\.webp/);
-  const scripts = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)];
-  assert.equal(scripts.length, 7);
-  for (const [,script] of scripts) new vm.Script(script);
+  const embedded = [...page.matchAll(/<script>([\s\S]*?)<\/script>/g)];
+  assert.deepEqual(scripts.slice(-4), ["clips.js","../web/designs/changes.js","../web/designs/motion.js","gallery.js"]);
+  assert.equal(embedded.length, scripts.length);
+  for (const [,script] of embedded) new vm.Script(script);
   assert.equal(page.match(/<style>/g).length, 4);
   for (const style of ["solid","mist","glass"]) assert.ok(page.includes('data-material="'+style+'"'));
   assert.equal(page.match(/data:image\/webp;base64,UklGR/g).length, tracks.length+1);

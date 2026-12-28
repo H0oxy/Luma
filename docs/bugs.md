@@ -4,7 +4,17 @@
 
 [Luma reliability checks and import measurements](audit-fixes-luma.md)
 
+[Integrated player, queue, storage and panel checks](audit-integrated-playback.md)
+
 [Paid requests, reconnects and duplicates](donations.md)
+
+[Playback recovery and transition state](bugs-playback-recovery.md)
+
+[Navigation and stale panel settings](bugs-navigation.md)
+
+[Library recovery, likes and the stop list](bugs-library-recovery.md)
+
+[Twitch and donation recovery](bugs-requests-recovery.md)
 
 [Dock settings and music providers](bugs-settings.md)
 
@@ -155,7 +165,7 @@ Setup and ZIP builds still used the old filename. Cargo, Setup and Portable now 
 - The primary device paces playback and sends a copy to the second device. The mirror drops old audio above 250 ms of backlog down to 100 ms and pads silence on underrun. Only rendered source frames advance the playback clock.
 
 ## Resume after pause needs HTTP Range on the source
-- Pause stops FFmpeg. Resume reopens the cached or remote audio with `-ss <pos>`. HTTP fixtures for remote seeking must support Range requests.
+- A [completed pause](bugs-playback-recovery.md#play-and-pause-could-cut-a-waveform-abruptly) stops FFmpeg. Resume reopens the cached or remote audio with `-ss <pos>`. HTTP fixtures for remote seeking must support Range requests.
 
 ## Local server is reachable by any web page
 - Any site open in the streamer's browser can send requests to `127.0.0.1:8735`. The server rejects a foreign Host and every POST with a foreign Origin. Writes require `X-Luma: 1` or the earlier client header.
@@ -261,33 +271,5 @@ Numbers below refer to the December 20 audit of commit `6675d74`. See [Local lat
 
 ## 0.7.4 track transitions
 
-- **Symptom** Even a cached song left a gap after a skip or a normal ending. A slow response could add most of its startup time to the gap. Track titles on the panel and in the widget lagged behind the sound.
-- **Cause** The queue predicted upcoming files but launched the decoder at selection. Each track waited for device timestamps and closed its own streams. Direct files were opened for inspection and then again for playback. Browsers waited for their next state poll. The player also recompiled the blacklist patterns at every policy check.
-- **Fix** Prepare a single decoder for the predicted next file. If the file is unavailable, start the resolved remote stream when the current decoder reaches EOF and up to two seconds of PCM are still playing. A different file, position, gain or remote stream invalidates the prediction. Recheck policy on activation. No speculative decoder advances a playlist or answers a redemption.
-- **Fix** Transfer a healthy pair of CPAL streams to the next playback in the same engine. The device continues playing submitted frames. A normal ending waits for both output queues to consume the source frames. Each playback has separate buffers, positions and order counters. Release idle devices after three seconds. A failed, stale or changed route requires a fresh open.
-- **Fix** A direct file on an allowed host can continue from its probe for up to one second on an unfiltered start at offset zero. Use sequential HTTP for the initial WAV read. Retain normal seeking on resume. Merge simultaneous identical catalogue checks. A repeat can use a matching eligible signed stream for 30 seconds on the same route while the cache is incomplete. Keep the five-minute limit for completed files. Each order still has its own queue position, final policy check and redemption decision. Reuse compiled rules while their source patterns match.
-- **Fix** The panel subscribes to `/api/updates`. The widget receives state, levels and order notices on `/api/orders?updates=true`. Clock refreshes and fallback polling handle stale or lost connections.
-- **Verification** See [Track transition measurements](latency.md#track-transitions-in-074). Tests cover two device clocks, direction changes in the queue, late gain measurements, a stalled cache request, release after idle, rejection of a stale response and independent decisions after a shared lookup.
-
-## Previous track loses the crossfade plan
-
-- **Symptom:** After returning to the previous song, its successor's
-  transition is missing or changes. A trimmed entrance can also make a
-  newly started track look more than three seconds old.
-- **Cause:** Previous requeued an interrupted personal song with its old
-  resume position and listening counters, disabling a fresh natural
-  overlap. The previously confirmed graph was scoped to the old track
-  epoch.
-- **Fix:** Restart a personal successor from zero with new gain state,
-  preserve viewer-request listening credit and resume position, retain
-  one verified previous recording pair with the same cache identities,
-  gain and marks, and scope the actual mix graph to its playback epoch.
-  Measure the Previous/Restart threshold from the audible entry.
-- **Verification:** Targeted engine policy, graph epoch and local
-  cached-pair regression tests.
-
-## Crossfade preview waits after rapid queue navigation
-
-- **Cause:** pair lookahead was limited to the nearest edge; completed pairs removed by navigation were discarded, and a cached file without a gain could wait without a measurement job. A finished preload could also retain an evicted copy's slot.
-- **Fix:** [bounded multi-pair lookahead and recent verified plans](crossfade-preview.md#queue-lookahead), local gain recovery, and explicit waiting/fallback statuses. Playback never waits for speculative work.
-- **Verification:** the offline five-pair fixture preserves plan identities on Next/Previous and pause; the gain and eviction fixtures verify recovery and invalidation.
+See [gaps and delayed titles between tracks](bugs-playback-recovery.md#gaps-and-delayed-titles-between-tracks)
+for standby decoder reuse, device continuity and panel updates.

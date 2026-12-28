@@ -4,6 +4,13 @@ use super::*;
 use crate::twitch::{Decision, Reward};
 use std::fs;
 
+// Both outcomes have a current snapshot. Only an Err from persist_history
+// means the decisions could not be saved for the next launch.
+enum HistorySave {
+    Complete,
+    Retry(anyhow::Error),
+}
+
 fn decision(row: &Value) -> Decision {
     // Older players only saved the redemption ID.
     let reward = match (row["broadcaster_id"].as_str(), row["reward_id"].as_str()) {
@@ -125,7 +132,7 @@ impl Engine {
         !self.history_blocked
     }
 
-    fn persist_history(&self) -> Result<()> {
+    fn persist_history(&mut self) -> Result<HistorySave> {
         let path = self.dir.join("history.json");
         let rescue = self.dir.join("history.pending.json");
         // Completing a pending payment in the receipt journal depends on its
@@ -153,15 +160,18 @@ impl Engine {
                     "Could not save the backup either. Request decisions are only in memory",
                 ))?;
             }
-            return Err(e.context(crate::i18n::text(
+            return Ok(HistorySave::Retry(e.context(crate::i18n::text(
                 "Решения в history.pending.json",
                 "Request decisions saved to history.pending.json",
-            )));
+            ))));
         }
-        if recovering {
-            fs::remove_file(rescue)?;
+        if recovering && let Err(e) = fs::remove_file(rescue) {
+            return Ok(HistorySave::Retry(e.into()));
         }
-        Ok(())
+        Ok(match self.finish_donation_receipts() {
+            Ok(()) => HistorySave::Complete,
+            Err(e) => HistorySave::Retry(e),
+        })
     }
 
     pub(crate) fn donation_recorded(&self, id: &str) -> bool {
@@ -192,12 +202,9 @@ impl Engine {
             return;
         }
         let was_dirty = self.history_dirty;
-        match self
-            .persist_history()
-            .and_then(|_| self.finish_donation_receipts())
-        {
-            Ok(()) => self.history_dirty = false,
-            Err(e) => {
+        match self.persist_history() {
+            Ok(HistorySave::Complete) => self.history_dirty = false,
+            Ok(HistorySave::Retry(e)) | Err(e) => {
                 self.history_dirty = true;
                 if !was_dirty {
                     self.notice(crate::tr!(
@@ -213,6 +220,32 @@ impl Engine {
         if self.history_dirty && !self.history_blocked {
             self.save_history();
         }
+    }
+
+    fn check_history_on_exit(&mut self) -> Result<()> {
+        if self.history_dirty && !self.history_blocked {
+            self.history_dirty = matches!(self.persist_history()?, HistorySave::Retry(_));
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn flush_history_on_exit(inner: &Shared) -> Result<()> {
+        if inner.lock().check_history_on_exit().is_ok() {
+            return Ok(());
+        }
+        tokio::time::sleep(Duration::from_millis(250)).await;
+        inner.lock().check_history_on_exit().context(crate::i18n::text(
+            "Не удалось сохранить решения по заказам. Перед следующим запуском проверьте свободное место и права на запись",
+            "Could not save request decisions. Check disk space and write permissions before restarting",
+        ))
+    }
+
+    pub(crate) fn closed_redemption(&self, oid: &str) -> bool {
+        self.log
+            .iter()
+            .rev()
+            .take(200)
+            .any(|row| row["status"] != "pending" && row["oid"] == oid)
     }
 
     pub(super) fn pending_rows(&self) -> impl Iterator<Item = (&str, &Value)> {
@@ -273,5 +306,91 @@ impl Engine {
             ),
         );
         self.save_history();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::App;
+
+    #[tokio::test]
+    async fn shutdown_reports_missing_history_but_accepts_a_current_rescue() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let data = dir.path().join("data");
+        let offline = dir.path().join("offline");
+        fs::create_dir(&data)?;
+        let (app, _) = App::new(&data);
+        fs::rename(&data, &offline)?;
+        {
+            let mut e = app.inner.lock();
+            let item = e.entry(Origin::Order("played".into()), json!({}), "u".into());
+            e.record("played", &item, "");
+            e.save_history();
+            assert!(e.history_dirty);
+        }
+        let result = tokio::time::timeout(
+            Duration::from_secs(3),
+            Engine::flush_history_on_exit(&app.inner),
+        )
+        .await?;
+        assert!(result.is_err());
+        // Poll the failed write first, then restore access during the retry delay.
+        let (flush, repair) = tokio::join!(
+            biased;
+            Engine::flush_history_on_exit(&app.inner),
+            async {
+                assert!(app.inner.try_lock().is_some());
+                fs::rename(&offline, &data)?;
+                fs::create_dir(data.join("history.json"))
+            }
+        );
+        repair?;
+        flush?;
+        assert!(app.inner.lock().history_dirty);
+        drop(app);
+        let (reboot, _) = App::new(&data);
+        assert_eq!(
+            reboot.inner.lock().pending_answers(),
+            [("played".to_string(), true)]
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn shutdown_accepts_saved_donation_when_receipt_completion_needs_a_retry() -> Result<()> {
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("donation-receipts.json");
+        let backup = dir.path().join("original");
+        let pending = json!([{
+            "id":"d", "name":"source", "label":"tip", "user":"u", "query":"song", "test":false
+        }]);
+        store::write_json(&path, &pending)?;
+        let (app, _) = App::new(dir.path());
+        fs::rename(&path, &backup)?;
+        fs::create_dir(&path)?;
+        {
+            let mut e = app.inner.lock();
+            let mut item = e.entry(
+                Origin::Donation(Donation {
+                    label: "tip".into(),
+                    test: false,
+                }),
+                json!({}),
+                "u".into(),
+            );
+            item.donation_receipt = Some("d".into());
+            e.record("played", &item, "");
+            e.save_history();
+            assert!(e.history_dirty && e.donation_recorded("d"));
+        }
+        Engine::flush_history_on_exit(&app.inner).await?;
+        drop(app);
+        fs::remove_dir(&path)?;
+        fs::rename(&backup, &path)?;
+        let (reboot, _) = App::new(dir.path());
+        assert!(!reboot.inner.lock().donation_recorded("d"));
+        assert_eq!(store::read_json(&path, Value::Null), json!(["d"]));
+        Ok(())
     }
 }

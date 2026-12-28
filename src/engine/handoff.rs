@@ -141,7 +141,9 @@ impl Engine {
         } else if let Some((pl, i)) = self.lib.peek() {
             let index = previous
                 .and_then(|item| match &item.origin {
-                    Origin::Playlist(pid) if pid == &pl.id => self.lib.find(pid, item.url()),
+                    Origin::Playlist(pid) if pid == &pl.id => {
+                        self.lib.find_row(pid, item.url(), &item.meta["row_id"])
+                    }
                     _ => None,
                 })
                 .map_or(i, |at| (at + 1) % pl.tracks.len());
@@ -167,6 +169,9 @@ impl Engine {
         let mut view = item.view();
         if let Origin::Playlist(pid) = &item.origin {
             view["playlist_id"] = json!(pid);
+            if let Some(id) = item.meta.get("row_id") {
+                view["row_id"] = id.clone();
+            }
             view["url"] = json!(item.url());
         }
         Some(view)
@@ -174,7 +179,7 @@ impl Engine {
 
     fn discard_choice(&mut self, item: &Entry, reason: &str) {
         if let Origin::Playlist(pid) = &item.origin {
-            if let Some(i) = self.lib.find(pid, item.url()) {
+            if let Some(i) = self.lib.find_row(pid, item.url(), &item.meta["row_id"]) {
                 self.lib.set_pos(pid, i + 1);
             }
             self.clear_resume(item);
@@ -185,7 +190,7 @@ impl Engine {
 
     fn clear_resume(&mut self, item: &Entry) {
         self.resume.take_if(|(e, _)| e.id == item.id);
-        self.earlier.remove(item.url());
+        self.earlier.remove(crate::store::row_key(&item.meta));
     }
 
     pub(super) fn valid_choice(&self, choice: &Selection) -> bool {
@@ -196,7 +201,9 @@ impl Engine {
             // A history selection is prepared directly, without enqueuing a copy.
             Origin::Manual if choice.mode == Mode::History => true,
             Origin::Playlist(pid) if choice.mode != Mode::Restart => {
-                self.lib.find(pid, choice.item.url()).is_some()
+                self.lib
+                    .find_row(pid, choice.item.url(), &choice.item.meta["row_id"])
+                    .is_some()
                     && (choice.mode != Mode::Next || *pid == self.lib.active)
             }
             Origin::Order(_)

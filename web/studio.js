@@ -376,7 +376,20 @@ const Studio = (() => {
     $("mixpanel").classList.toggle("hidden",graphOpen);
     $("active-transition-panel").classList.toggle("hidden",!graphOpen);
   }
-  function graphPlaceholder(state,message){
+  function crossfadeSwitch(){
+    const input=h("input",{id:"mix-enable",type:"checkbox",role:"switch","aria-label":tr("Умный кроссфейд")});
+    input.onchange=async()=>{
+      // Only a new player snapshot can replace the disabled view with a plan.
+      input.checked=false;
+      if(input.getAttribute("aria-disabled")==="true" || S?.crossfade_seconds!==0)return;
+      input.setAttribute("aria-disabled","true");
+      try{await queueEdit(input,"crossfade_seconds",SMART_ON,0);}
+      finally{input.removeAttribute("aria-disabled");}
+    };
+    return h("label",{class:"check current-mix-enable"},
+      h("span",{text:L("Кроссфейд выключен","Crossfade is off")}),input);
+  }
+  function graphPlaceholder(state,message,off=false){
     const labels={
       idle:L("Нет трека","Nothing playing"),
       no_next:L("Нет следующего трека","No next track"),
@@ -397,8 +410,10 @@ const Studio = (() => {
       live:L("Загружаем схему…","Loading graphâ¦")
     };
     const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title,title})):null;
-    return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:"status"},icon("transition"),
-      h("span",{text:message||labels[state?.status]||labels.idle})),song(state?.title_in)].filter(Boolean);
+    const content=off ? crossfadeSwitch() :
+      [icon("transition"),h("span",{text:message||labels[state?.status]||labels.idle})];
+    return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:off?null:"status"},content),
+      song(state?.title_in)].filter(Boolean);
   }
   async function currentGraph(s){
     const host=$("active-transition-panel");
@@ -407,21 +422,24 @@ const Studio = (() => {
       return;
     }
     const state=s?.active_transition;
-    const key=JSON.stringify([s?.instance,state?.key,PanelI18n.lang]);
+    const off=s?.crossfade_seconds===0;
+    const key=JSON.stringify([s?.instance,off,off?[state?.title_out,state?.title_in]:state?.key,PanelI18n.lang]);
     if(key===graphKey)return;
     graphKey=key;
     const seq=++graphRequest;
     // A confirmed plan becomes preliminary while its exact PCM is
     // reopened after seeking. The underlying report is still identical.
-    const reportKey=state?.ready&&state.plan_revision?JSON.stringify([s.instance,state.plan_revision,state.title_out,state.title_in]):"";
+    const reportKey=!off&&state?.ready&&state.plan_revision?JSON.stringify([s.instance,state.plan_revision,state.title_out,state.title_in]):"";
     if(reportKey&&reportKey===graphReportKey&&graphReport){
       host.replaceChildren(...transitionNodes(graphReport,state.status));
       clock(s.now?.elapsed||0,false);
       return;
     }
     graphReportKey="";graphReport=null;graphCursor=null;
-    host.replaceChildren(...graphPlaceholder(state));
-    if(!state?.ready)return;
+    const focused=document.activeElement?.id==="mix-enable";
+    host.replaceChildren(...graphPlaceholder(state,null,off));
+    if(focused)$(off?"mix-enable":"mix-graph-toggle").focus({preventScroll:true});
+    if(off||!state?.ready)return;
     let data;
     try{data=await api("active_transition",{key:state.key});}catch{}
     if(!graphOpen||tab!=="now"||seq!==graphRequest||S?.active_transition?.key!==state.key||S?.instance!==s.instance)return;
@@ -645,14 +663,15 @@ const Studio = (() => {
       if(row.etaLabel.textContent!==title)row.etaLabel.textContent=title;
     });
   }
-  function jam(result,instance){
+  function jam(result,instance,active){
     const start=$("jam-loop");
     start.classList.remove("hidden");
     start.disabled=false;
     start.onclick=async()=>{
       start.disabled=true;
       const r=await cmd("mix_start",{instance,search_id:result.search_id});
-      if(r.ok && S?.instance===instance) {
+      if(!active())return;
+      if(r.ok) {
         menu.close();
         toast(L("Бесконечный джем включён","Endless Jam started"));
       }
@@ -1050,6 +1069,12 @@ const Studio = (() => {
     showStream(data);
   }
   function state(s){
+    const edit=edits.get("crossfade_seconds");
+    if(s.crossfade_seconds!=null && s.crossfade_seconds!==prefs.crossfade_seconds && (!edit || edit.error)){
+      prefs.crossfade_seconds=s.crossfade_seconds;
+      badges();
+      if(active("fade"))fadeTools($("extra-tools"));
+    }
     if(air&&tab==="hist")history();
     if(active("duck"))duckLabel(s.ducking_status);
     showJam(s);
@@ -1067,7 +1092,7 @@ const Studio = (() => {
       graphOpen=!graphOpen;graphChrome();return currentGraph(S);
     };
     $("air-tab").onclick=()=>{air=true;return history(true);};
-    $("orders-tab").onclick=()=>{air=false;history();};
+    $("orders-tab").onclick=()=>{air=false;history();return loadHistory();};
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }

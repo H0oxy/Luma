@@ -68,11 +68,7 @@ fn parse(html: &str, kind: &str, id: &str) -> Option<Playlist> {
     } else {
         entity["trackList"].as_array()?.as_slice()
     };
-    let songs: Vec<_> = rows
-        .iter()
-        .take(super::api::MAX_ITEMS)
-        .filter_map(song)
-        .collect();
+    let songs: Vec<_> = rows.iter().filter_map(song).collect();
     if songs.is_empty() || title.is_empty() {
         return None;
     }

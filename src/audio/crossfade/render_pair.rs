@@ -1,5 +1,6 @@
 //! Optional offline check using local, already normalized stereo PCM.
 //! Feed the same planner, transfer and output callback as live playback.
+use super::interval::placement as release;
 use super::*;
 use std::{
     fs,
@@ -9,8 +10,10 @@ use std::{
 };
 
 mod audition;
-mod release;
-mod tone;
+mod presence;
+pub(super) mod tone;
+#[cfg(test)]
+mod transfer_tests;
 
 #[test]
 #[ignore = "Set LUMA_PAIR_DIR to a folder containing outgoing.s16 and incoming.s16"]
@@ -122,15 +125,15 @@ fn render_local_pair() {
     pair.write(&dir, plan, false);
 }
 
-struct Pair<'a> {
-    first: &'a [u8],
-    head: &'a [u8],
-    second: &'a [u8],
-    track_frames: usize,
+pub(super) struct Pair<'a> {
+    pub(super) first: &'a [u8],
+    pub(super) head: &'a [u8],
+    pub(super) second: &'a [u8],
+    pub(super) track_frames: usize,
 }
 
 impl Pair<'_> {
-    fn transfer(&self, plan: &mut Plan) -> (Buffers, f64) {
+    pub(super) fn transfer(&self, plan: &mut Plan) -> (Buffers, f64) {
         let join = self.first.len() / FRAME - plan.target();
         let mut old = Buffers {
             pcm: self.first[join * FRAME..].to_vec().into(),
@@ -141,9 +144,9 @@ impl Pair<'_> {
             volume: [1., 1.],
             ..Default::default()
         };
-        let (_, seconds) = plan
-            .transfer(&mut old, &mut next, self.head.to_vec().into())
-            .unwrap();
+        let (_, seconds) =
+            presence::residual::transfer(plan, &mut old, &mut next, self.head.to_vec().into())
+                .unwrap();
         (next, seconds)
     }
 

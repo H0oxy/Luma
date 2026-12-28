@@ -1,7 +1,8 @@
 // Public IDs survive settings upgrades. "vinyl" belongs to a retired design.
 const variants = {
   deck:"deck", snapshot:"print", turntable:"vinyl", garden:"garden",
-  pulse:"pulse", pulse_mist:"pulse", pulse_glass:"pulse", jelly:"jelly", cat:"cat"
+  pulse:"pulse", pulse_mist:"pulse", pulse_glass:"pulse", jelly:"jelly", cat:"cat",
+  thorns:"neo", thorns_ink:"neo", shards:"relic", zine:"zine"
 };
 
 function mountDesign(host,frame,video,name) {
@@ -20,6 +21,8 @@ function mountDesign(host,frame,video,name) {
   cover.alt = "";
   cover.dataset.now = "";
   screen.append(cover);
+  const clipReady = () => paintShardFrame(screen);
+  if (theme==="relic") video?.addEventListener("loadeddata",clipReady);
   frame.className = video ? "frame" : "frame sample";
   frame.style.marginTop = "";
   frame.replaceChildren(widget);
@@ -46,6 +49,7 @@ function mountDesign(host,frame,video,name) {
   function build(mode) {
     layout = mode;
     widget.className = "widget "+theme+" "+mode;
+    if (name==="thorns_ink") widget.classList.add("ink");
     const template = document.createElement("template");
     template.innerHTML = widgetFace(theme,mode,picture);
     const markup = template.content;
@@ -66,6 +70,7 @@ function mountDesign(host,frame,video,name) {
         if (video.getAttribute("src")) video.play().catch(()=>{});
       }
     }
+    if (theme==="relic") arrangeShards(screen,mode);
     details = lower.querySelector(".details");
     request = lower.querySelector(".request");
     request.querySelector("img").removeAttribute("data-next");
@@ -180,7 +185,8 @@ function mountDesign(host,frame,video,name) {
     const percent = duration>0 ? Math.max(0,Math.min(1,elapsed/duration))*100 : 0;
     widget.style.setProperty("--played",percent+"%");
     for(const time of details.querySelectorAll("time")) {
-      const t = time.className==="elapsed" ? stamp(elapsed) : (duration ? stamp(duration) : "");
+      const t = time.className==="elapsed" ? stamp(elapsed) : !duration ? "" :
+        time.className==="remaining" ? "−"+stamp(duration-elapsed) : stamp(duration);
       if(time.textContent!==t) time.textContent = t;
     }
     if (fx && playing && !status && performance.now()>=scrollAt) {
@@ -195,7 +201,7 @@ function mountDesign(host,frame,video,name) {
     const peak = Math.max(...levels);
     if(theme==="pulse") drawWave(details.querySelector(".wave"),fx ? performance.now()*.004 : 0,.07+peak);
     if(theme==="vinyl") details.querySelector(".needle").style.rotate = (-46+peak*85)+"deg";
-    if(theme==="cat" || theme==="deck") {
+    if(theme==="cat" || theme==="deck" || theme==="neo" || theme==="zine") {
       const bars = details.querySelectorAll(".bars i");
       bars.forEach((bar,i) => {
         const f = i*(levels.length-1)/(bars.length-1);
@@ -272,6 +278,7 @@ function mountDesign(host,frame,video,name) {
     clearTimeout(closing);
     stopEffects();
     slots = [];
+    if (theme==="relic") video?.removeEventListener("loadeddata",clipReady);
     if (video && screen.contains(video)) {
       video.hidden = false;
       document.getElementById("clipbox").append(video);

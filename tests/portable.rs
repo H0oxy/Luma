@@ -15,6 +15,8 @@ use tokio::{
 };
 use windows_sys::{Win32::UI::WindowsAndMessaging::*, core::w};
 
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
 fn close_tray(pid: u32) -> Result<()> {
     // Limit WM_CLOSE to the test process and the Luma window class.
     unsafe {
@@ -51,6 +53,7 @@ async fn extract_portable(dir: &Path) -> Result<PathBuf> {
             ))
         });
     let extract = Command::new("tar.exe")
+        .creation_flags(CREATE_NO_WINDOW)
         .arg("-xf")
         .arg(zip)
         .arg("-C")
@@ -87,6 +90,7 @@ async fn portable_with_bundled_tools() -> Result<()> {
     let source = TcpListener::bind("127.0.0.1:0").await?;
     let url = format!("http://{}/sample.mp4", source.local_addr()?);
     let sample = Command::new(root.join("tools/ffmpeg.exe"))
+        .creation_flags(CREATE_NO_WINDOW)
         .args([
             "-hide_banner",
             "-loglevel",
@@ -127,7 +131,7 @@ async fn portable_with_bundled_tools() -> Result<()> {
     let base = format!("http://127.0.0.1:{port}");
     fs::write(
         root.join("player.json"),
-        json!({"port":port,"volume_self":0.0,"volume_stream":0.0,"widget_mode":"clip"}).to_string(),
+        json!({"port":port,"volume_self":0.0,"volume_stream":0.0,"widget_mode":"clip","obs_bridge":false}).to_string(),
     )?;
     // A saved playlist can still play a local recording. New imports
     // must reject unlisted domains even when the file is on loopback.
@@ -176,6 +180,12 @@ async fn portable_with_bundled_tools() -> Result<()> {
     for (page, original) in [
         ("panel", &include_bytes!("../web/panel.html")[..]),
         ("widget", &include_bytes!("../web/widget.html")[..]),
+        ("downloads.js", &include_bytes!("../web/downloads.js")[..]),
+        ("spotify.js", &include_bytes!("../web/spotify.js")[..]),
+        (
+            "mix-preview.js",
+            &include_bytes!("../web/mix-preview.js")[..],
+        ),
     ] {
         let content = get(page).send().await?.bytes().await?;
         ensure!(content.as_ref() == original, "{page} bytes differ");
@@ -403,7 +413,7 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     let port = reserve.local_addr()?.port();
     let base = format!("http://127.0.0.1:{port}");
     fs::write(root.join("player.json"),json!({"port":port,"volume_self":0.0,"volume_stream":0.0,
-        "widget_mode":"off","crossfade_seconds":5,"switch_fade_ms":5000,"normalize":false,"crossfade_gapless":true}).to_string())?;
+        "widget_mode":"off","obs_bridge":false,"crossfade_seconds":5,"switch_fade_ms":5000,"normalize":false,"crossfade_gapless":true}).to_string())?;
     fs::write(
         root.join("playlists.json"),
         json!({"active":"1","lists":[{"id":"1","name":"Fixture","tracks":[
@@ -560,7 +570,37 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
         title_is(&last["preview"]["title_out"], "a") && title_is(&last["preview"]["title_in"], "b"),
         "{last}"
     );
-    let old_key = second["active_transition"]["key"].clone();
+    // Interrupt Smart through the same HTTP commands as the panel. Its
+    // cover can still name B after the first command has committed A.
+    let eid = &second["now"]["eid"];
+    let skip = cmd(json!({"cmd":"skip","instance":instance,"eid":eid})).await?;
+    let destination = &skip["navigation_eid"];
+    ensure!(
+        skip["ok"] == true && destination.is_number() && destination != eid,
+        "{skip}"
+    );
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let s = state().await?;
+            if &s["now"]["eid"] == destination && s["now"]["playing"] == true {
+                ensure!(title_is(&s["now"]["title"], "a"));
+                return Ok::<(), anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .context("Next did not start A")??;
+    sleep(Duration::from_millis(70)).await;
+    let back =
+        cmd(json!({"cmd":"back","instance":instance,"eid":eid,"after_eid":destination})).await?;
+    ensure!(
+        back["ok"] == true && back["navigation_eid"].is_number(),
+        "{back}"
+    );
+    let resumed = wait_graph("b", "a").await?;
+    ensure!(resumed["now"]["eid"] == back["navigation_eid"]);
+    let old_key = resumed["active_transition"]["key"].clone();
     let result = cmd(json!({"cmd":"pl_remove","instance":instance,"id":"1","url":a})).await?;
     ensure!(result["ok"] == true, "{result}");
     let stale = cmd(json!({"cmd":"active_transition","instance":instance,"key":old_key})).await?;

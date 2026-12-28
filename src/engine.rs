@@ -110,8 +110,18 @@ struct Entry {
 }
 
 impl Entry {
+    fn playlist_id(&self) -> Option<&str> {
+        match &self.origin {
+            Origin::Playlist(pid) => Some(pid),
+            _ => None,
+        }
+    }
+
     fn url(&self) -> &str {
         string(&self.meta, "url")
+    }
+    fn matches_row(&self, row: &Value) -> bool {
+        row["url"] == self.url() && row["row_id"] == self.meta["row_id"]
     }
     fn key(&self) -> String {
         url_key(self.url())
@@ -125,10 +135,13 @@ impl Entry {
             Origin::Order(_) | Origin::Donation(_) | Origin::Test
         )
     }
+    fn total_heard(&self, playback: &Playback) -> f64 {
+        crate::audio::frame_time(self.heard + playback.heard())
+    }
     fn credit_audio(&mut self, start: f64, playback: &Playback) {
         let cursor = playback.resume_position();
         let seconds = playback.heard();
-        self.heard += seconds;
+        self.heard = crate::audio::frame_time(self.heard + seconds);
         if self.heard >= REFUND_BEFORE {
             self.heard_ranges.clear();
         } else if seconds > 0. && seconds >= cursor && self.is_request() {
@@ -148,7 +161,7 @@ impl Entry {
             covered += (to.min(end) - cursor.max(from)).max(0.);
             cursor = cursor.max(to);
         }
-        covered > 0. && covered + 0.05 >= end
+        covered > 0. && crate::audio::frame_time(covered + 0.05) >= crate::audio::frame_time(end)
     }
 
     fn remember_stream(&self, track: &Arc<Track>, settings: &Value) {
@@ -486,9 +499,63 @@ impl Engine {
         self.position + self.playback.played()
     }
 
+    fn toggle_pause(&mut self) {
+        self.fails = 0;
+        if self.paused {
+            self.paused = false;
+            if self.playback.reverse_pause() {
+                // Still the same source, decoder, mix and device clocks.
+                self.wake();
+            } else {
+                self.park_playback();
+                self.playback.fade_in();
+            }
+        } else {
+            self.remember_live_mix();
+            self.freeze_display_mix();
+            self.paused = true;
+            self.selection = None;
+            self.youtube_prompt = None;
+            if self.current.is_some() && self.playback.begin_pause() {
+                self.wake();
+            } else {
+                self.park_playback();
+            }
+        }
+    }
+
+    fn stop_paused(&self) -> bool {
+        if !self.paused {
+            return false;
+        }
+        self.playback.stop_output();
+        self.draining && self.playback.at_end()
+    }
+
+    fn park_playback(&mut self) {
+        // A short final tail can reach verified EOF during the release. Do
+        // not reopen the last half second or charge a second request.
+        if self.stop_paused() {
+            self.finish(true);
+            return;
+        }
+        let (played, fade) = self.playback.park();
+        let auto = self.auto_mix.take();
+        let entry_mix = self.entry_mix;
+        let frozen = self.frozen_mix.take();
+        self.interrupt(self.position + played);
+        self.frozen_mix = frozen;
+        self.entry_mix = entry_mix;
+        self.auto_mix = auto;
+        self.playback.resume_fade(fade);
+    }
+
     // A previous decoder finishing after a seek or replacement must never
     // finish the new entry, even when both entries refer to the same URL.
     fn interrupt(&mut self, pos: f64) {
+        if self.paused {
+            self.playback.stop_output();
+        }
         self.youtube_prompt = None;
         self.auto_attack_ms = 0;
         self.entry_mix = None;
@@ -593,8 +660,8 @@ impl Engine {
         };
         row["status"] = json!(status);
         if let Some(map) = row.as_object_mut() {
+            // Only the redemption ID is needed to reject a replay after restart.
             map.remove("decision");
-            map.remove("oid");
             map.remove("broadcaster_id");
             map.remove("reward_id");
         }
@@ -664,6 +731,16 @@ impl Engine {
         self.wake();
     }
 
+    fn retract_requests(&mut self, ids: &[u64]) {
+        if self.added["id"]
+            .as_u64()
+            .is_some_and(|id| ids.contains(&id))
+        {
+            self.added = Value::Null;
+        }
+        self.events.removed(ids);
+    }
+
     fn answer(&mut self, e: &Entry, accepted: bool, reason: &str) {
         self.answer_batch(std::slice::from_ref(e), accepted, reason);
     }
@@ -675,13 +752,7 @@ impl Engine {
                 .filter(|e| e.is_request())
                 .map(|e| e.id)
                 .collect();
-            if self.added["id"]
-                .as_u64()
-                .is_some_and(|id| ids.contains(&id))
-            {
-                self.added = Value::Null;
-            }
-            self.events.removed(&ids);
+            self.retract_requests(&ids);
         }
         // Persist the entire batch before sending the first Twitch decision.
         let before = self.log.len();
@@ -758,6 +829,7 @@ impl Engine {
         let key = url_key(string(&meta, "url"));
         if let Some(job) = self.upcoming.iter().find(|job| {
             job.item.key() == key
+                && job.item.meta["row_id"] == meta["row_id"]
                 && matches!(&job.item.origin,Origin::Playlist(id) if id==pid)
                 && self.current.as_ref().is_none_or(|e| e.id != job.item.id)
         }) {
@@ -776,7 +848,11 @@ impl Engine {
 
     fn next_playlist_entry(&mut self, pid: &str, index: usize) -> Option<Entry> {
         let mut item = self.playlist_entry(pid, index)?;
-        if let Some(point) = self.earlier.get(item.url()).filter(|p| p.pid == pid) {
+        if let Some(point) = self
+            .earlier
+            .get(store::row_key(&item.meta))
+            .filter(|p| p.pid == pid)
+        {
             item.resume_at = point.at;
             item.heard = point.heard;
             item.gain = point.gain;
@@ -788,7 +864,7 @@ impl Engine {
 
     fn select_entry(&mut self, e: Entry, pos: f64) {
         if let Origin::Playlist(id) = &e.origin
-            && let Some(i) = self.lib.find(id, e.url())
+            && let Some(i) = self.lib.find_row(id, e.url(), &e.meta["row_id"])
         {
             self.lib.set_pos(id, i + 1);
         }
@@ -890,12 +966,15 @@ impl Engine {
         };
         if let Some((song, _)) = &self.resume
             && (!matches!(&song.origin, Origin::Playlist(id) if id == &p.id)
-                || !p.tracks.iter().any(|t| t["url"] == song.url()))
+                || !p
+                    .tracks
+                    .iter()
+                    .any(|t| store::row_key(t) == store::row_key(&song.meta)))
         {
             self.resume = None;
         }
         if !self.earlier.is_empty() {
-            let urls: HashSet<_> = p.tracks.iter().map(|t| string(t, "url")).collect();
+            let urls: HashSet<_> = p.tracks.iter().map(store::row_key).collect();
             self.earlier
                 .retain(|url, point| point.pid == p.id && urls.contains(url.as_str()));
         }
@@ -909,13 +988,14 @@ impl Engine {
             self.select_entry(o, at);
         } else if let Some((pl, i)) = self.lib.peek() {
             let pid = pl.id.clone();
-            let url = string(&pl.tracks[i], "url");
+            let row = store::row_key(&pl.tracks[i]);
             if let Some((e, at)) = self.resume.take_if(|(e, _)| {
-                e.url() == url && matches!(&e.origin, Origin::Playlist(id) if id == &pid)
+                store::row_key(&e.meta) == row
+                    && matches!(&e.origin, Origin::Playlist(id) if id == &pid)
             }) {
                 self.select_entry(e, at);
             } else if let Some(e) = self.next_playlist_entry(&pid, i) {
-                self.earlier.remove(e.url());
+                self.earlier.remove(store::row_key(&e.meta));
                 let at = e.resume_at;
                 self.select_entry(e, at);
             }
@@ -941,7 +1021,7 @@ impl Engine {
     fn predict_song(&mut self, pid: &str, index: usize) -> Option<Entry> {
         if let Some((song, at)) = &self.resume
             && matches!(&song.origin, Origin::Playlist(id) if id == pid)
-            && song.url() == string(self.lib.get(pid)?.tracks.get(index)?, "url")
+            && store::row_key(&song.meta) == store::row_key(self.lib.get(pid)?.tracks.get(index)?)
         {
             let mut item = song.clone();
             item.resume_at = *at;
@@ -966,20 +1046,25 @@ impl Engine {
         next
     }
 
-    fn can_interrupt(&self) -> bool {
-        !self.paused
-            && self.s["orders_first"] == true
-            && self
-                .current
-                .as_ref()
-                .is_some_and(|e| matches!(e.origin, Origin::Playlist(_) | Origin::Replay(_)))
-    }
-
-    fn immediate(&self) -> Option<&Entry> {
-        if !self.can_interrupt() {
+    // A paused forecast predicts the next Play without starting a handoff.
+    fn priority_request(&self) -> Option<&Entry> {
+        if self.s["orders_first"] != true
+            || !matches!(
+                self.current.as_ref()?.origin,
+                Origin::Playlist(_) | Origin::Replay(_)
+            )
+        {
             return None;
         }
         self.orders.iter().find(|e| e.is_request())
+    }
+
+    fn immediate(&self) -> Option<&Entry> {
+        if self.paused {
+            None
+        } else {
+            self.priority_request()
+        }
     }
 
     fn refresh_route(&mut self) {
@@ -1249,6 +1334,7 @@ impl Engine {
     }
 
     fn finish_current(&mut self, completed: bool) {
+        let completed = self.stop_paused() || completed;
         self.close_airtime_segment();
         let Some(mut e) = self.current.take() else {
             return;
@@ -1328,6 +1414,10 @@ impl Engine {
         }
     }
     fn requeue(&mut self, at: f64, restart_personal: bool) {
+        if self.stop_paused() {
+            self.finish_current(true);
+            return;
+        }
         self.close_airtime_segment();
         if let Some(mut e) = self.current.take() {
             // Previous deliberately starts the interrupted personal song
@@ -1359,7 +1449,7 @@ impl Engine {
                     if restart_personal
                         && (self.personal_start() < self.orders.len()
                             || *pid != self.lib.active
-                            || self.lib.find(pid, e.url()).is_none()) =>
+                            || self.lib.find_row(pid, e.url(), &e.meta["row_id"]).is_none()) =>
                 {
                     // A playlist resume would run after every manual addition
                     // or disappear altogether if the playlist had changed.
@@ -1367,7 +1457,7 @@ impl Engine {
                 }
                 Origin::Playlist(pid) => {
                     if *pid == self.lib.active
-                        && let Some(index) = self.lib.find(pid, e.url())
+                        && let Some(index) = self.lib.find_row(pid, e.url(), &e.meta["row_id"])
                     {
                         self.lib.set_pos(pid, index);
                         let at = if at > 3. { at - 1. } else { 0. };
@@ -1377,7 +1467,7 @@ impl Engine {
                             && *pid == self.lib.active
                         {
                             self.earlier.insert(
-                                prior.url().to_owned(),
+                                store::row_key(&prior.meta).to_owned(),
                                 PlaylistPosition {
                                     pid: pid.clone(),
                                     at,
@@ -1473,6 +1563,15 @@ impl Engine {
             self.select_previous(1);
         }
     }
+
+    fn playing_in(&self, pid: &str) -> &str {
+        self.current
+            .as_ref()
+            .filter(|item| item.playlist_id() == Some(pid))
+            .map(|item| store::row_key(&item.meta))
+            .unwrap_or_default()
+    }
+
     fn play_at(&mut self, pid: &str, index: usize) {
         let Some(next) = self.playlist_entry(pid, index) else {
             return;
@@ -1552,27 +1651,12 @@ impl Engine {
         let mut result = json!({});
         // Keep old clients working, but never play a stale row index if a URL was supplied.
         let track_index = |field: &str| match d["url"].as_str() {
-            Some(url) => self.lib.find(&pid, url),
+            Some(url) if cmd == "pl_play" => self.lib.requested_row(&pid, url, &d["row_id"]),
+            Some(url) => self.lib.find_row(&pid, url, &d["row_id"]),
             None => d[field].as_u64().map(|n| n as usize),
         };
         match cmd {
-            "pause" => {
-                if !self.paused {
-                    self.remember_live_mix();
-                    self.freeze_display_mix();
-                }
-                self.paused = !self.paused;
-                self.fails = 0;
-                let (played, fade) = self.playback.park();
-                let auto = self.auto_mix.take();
-                let entry_mix = self.entry_mix;
-                let frozen = self.frozen_mix.take();
-                self.interrupt(self.position + played);
-                self.frozen_mix = frozen;
-                self.entry_mix = entry_mix;
-                self.auto_mix = auto;
-                self.playback.resume_fade(fade);
-            }
+            "pause" => self.toggle_pause(),
             "seek" => {
                 if let Some(e) = &self.current {
                     let t = d["t"].as_f64()?.max(0.);
@@ -1635,7 +1719,7 @@ impl Engine {
             }
             "like" => {
                 if let Some(e) = &self.current {
-                    result = self.lib.keep(&e.meta, name);
+                    result = self.lib.keep(&e.meta, name, e.playlist_id());
                 }
             }
             "hist_like" => {
@@ -1647,6 +1731,7 @@ impl Engine {
                         } else {
                             name
                         },
+                        None,
                     )
                 } else {
                     error("Нет в истории", "Not in history")
@@ -1723,8 +1808,15 @@ impl Engine {
                         "The playlist queue has changed",
                     ));
                 };
-                let index = |field: &str| urls.iter().position(|u| *u == d[field]);
-                let (Some(from), Some(target)) = (index("url"), index("target")) else {
+                let index = |field: &str, id: &str| {
+                    self.lib
+                        .upcoming()
+                        .zip(urls)
+                        .position(|(t, u)| *u == d[field] && d[id] == t["row_id"])
+                };
+                let (Some(from), Some(target)) =
+                    (index("url", "row_id"), index("target", "target_row"))
+                else {
                     return Some(error(
                         "Трека нет в очереди плейлиста",
                         "The track is not in the playlist queue",
@@ -1740,21 +1832,19 @@ impl Engine {
                         "The track has already been removed from the playlist",
                     ));
                 };
-                let url = self
-                    .current
-                    .as_ref()
-                    .filter(|e| matches!(&e.origin,Origin::Playlist(p) if p==&pid))
-                    .map(Entry::url)
-                    .unwrap_or_default();
+                let playing = self.playing_in(&pid).to_owned();
                 let to = if let Some(target) = d.get("target") {
-                    let Some(j) = target.as_str().and_then(|u| self.lib.find(&pid, u)) else {
+                    let Some(j) = target
+                        .as_str()
+                        .and_then(|u| self.lib.find_row(&pid, u, &d["target_row"]))
+                    else {
                         return Some(error("Плейлист уже изменился", "The playlist has changed"));
                     };
                     move_to(from, j, d["after"] == true)
                 } else {
                     d["to"].as_u64()? as usize
                 };
-                self.lib.move_track(&pid, from, to, url);
+                self.lib.move_track(&pid, from, to, &playing);
             }
             "pl_play" => {
                 let Some(index) = track_index("index") else {
@@ -1779,6 +1869,16 @@ impl Engine {
             .as_ref()
             .filter(|e| e.id == eid)
             .map(|e| &e.meta)
+    }
+
+    pub(crate) fn shuffle_playlist(&mut self, pid: &str) {
+        let previous = self.orders.back().or(self.current.as_ref());
+        self.lib.shuffle(
+            pid,
+            previous
+                .filter(|_| pid == self.lib.active)
+                .map(|row| &row.meta),
+        );
     }
 
     pub fn queued_keys(&self) -> HashSet<String> {
@@ -1829,11 +1929,17 @@ impl Engine {
             }
             if let Origin::Playlist(pid) = &e.origin {
                 view["playlist_id"] = json!(pid);
+                if let Some(id) = e.meta.get("row_id") {
+                    view["row_id"] = id.clone();
+                }
                 // The cursor follows the playing song even when Smart mix
                 // is toggled mid-track. Never scan the list on each tick.
                 if let Some(p) = playlist.filter(|p| p.smart_mix())
                     && let Some(i) = p.pos.checked_sub(1)
-                    && let Some(row) = p.tracks.get(i).filter(|t| t["url"] == e.url())
+                    && let Some(row) = p
+                        .tracks
+                        .get(i)
+                        .filter(|t| store::row_key(t) == store::row_key(&e.meta))
                 {
                     for field in ["mix_bpm", "mix_key"] {
                         if let Some(value) = row.get(field) {
@@ -1869,7 +1975,7 @@ impl Engine {
             let liked = match self.like_cache.get() {
                 Some((id, rev, value)) if id == e.id && rev == self.lib.rev => value,
                 _ => {
-                    let value = self.lib.liked(e.url());
+                    let value = self.lib.liked(&e.meta, e.playlist_id());
                     self.like_cache.set(Some((e.id, self.lib.rev, value)));
                     value
                 }
@@ -1927,7 +2033,10 @@ impl Engine {
             }
             json!({"thumbnail":url,"request":request})
         };
-        let first = self.immediate();
+        // An explicitly played pair keeps its second song ahead of the
+        // personal queue. That same row is also the playlist cursor.
+        let pair = self.auto_successor();
+        let first = pair.or_else(|| self.priority_request());
         first
             .into_iter()
             .chain(
@@ -1936,7 +2045,12 @@ impl Engine {
                     .filter(|e| first.is_none_or(|f| f.id != e.id)),
             )
             .map(|e| card(&e.meta, e.is_request()))
-            .chain(self.lib.upcoming().map(|meta| card(meta, false)))
+            .chain(
+                self.lib
+                    .upcoming()
+                    .skip(usize::from(pair.is_some()))
+                    .map(|meta| card(meta, false)),
+            )
             .take(2)
             .collect()
     }
@@ -1963,8 +2077,12 @@ impl Engine {
             .lib
             .upcoming()
             .map(|t| {
-                json!({"url":t["url"], "title":t["title"], "artist":t["artist"],
-                "thumbnail":t["thumbnail"], "duration":t["duration"]})
+                let mut row = json!({"url":t["url"], "title":t["title"], "artist":t["artist"],
+                "thumbnail":t["thumbnail"], "duration":t["duration"]});
+                if let Some(id) = t.get("row_id") {
+                    row["row_id"] = id.clone();
+                }
+                row
             })
             .collect();
         let next = upcoming
@@ -2131,7 +2249,7 @@ async fn run_playback(inner: Shared) {
                 e.cache.prime(Vec::new());
                 e.endings.pause();
             }
-            (!e.paused && e.current.is_some()).then_some(e.generation)
+            ((!e.paused || e.playback.pausing()) && e.current.is_some()).then_some(e.generation)
         };
         let Some(generation) = generation else {
             changed.notified().await;
@@ -2144,13 +2262,33 @@ async fn run_playback(inner: Shared) {
         let mut candidate = None;
         let mut preparing = None;
         loop {
-            let target = {
+            let (target, pausing) = {
                 let e = inner.lock();
                 if e.generation != generation {
                     break;
                 }
-                e.target().map(|id| (id, e.proxy.clone()))
+                (
+                    e.target().map(|id| (id, e.proxy.clone())),
+                    e.paused.then(|| e.playback.clone()),
+                )
             };
+            if let Some(output) = pausing {
+                // Keep the output alive for its callbacks. Don't poll a new
+                // decoder or allow a queued handoff to overtake the click.
+                preparing = None;
+                candidate = None;
+                tokio::select! {
+                    biased;
+                    _ = changed.notified() => {}
+                    _ = output.wait_for_pause() => {
+                        let mut e = inner.lock();
+                        if e.generation == generation && e.paused && e.playback.pause_ready() {
+                            e.park_playback();
+                        }
+                    }
+                }
+                continue;
+            }
             if target != candidate {
                 preparing = target
                     .as_ref()
@@ -2162,7 +2300,7 @@ async fn run_playback(inner: Shared) {
                 _=changed.notified()=>{
                     let mut e = inner.lock();
                     if e.generation != generation {break}
-                    e.prefetch_next();
+                    if !e.paused { e.prefetch_next(); }
                 },
                 ended=&mut play=>{
                     if let Some((token, next_generation)) = ended

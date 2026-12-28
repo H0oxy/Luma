@@ -25,6 +25,7 @@ mod devices;
 pub(crate) mod duck;
 mod normalize;
 mod spectrum;
+mod transport;
 use devices::Devices;
 pub use normalize::LiveGain;
 
@@ -70,6 +71,10 @@ pub(crate) fn pcm_bytes(seconds: f64) -> usize {
     (seconds * RATE as f64).round() as usize * FRAME
 }
 
+pub(crate) fn frame_time(seconds: f64) -> f64 {
+    (seconds * RATE as f64).round() / RATE as f64
+}
+
 pub fn pcm_time(bytes: usize) -> (f64, bool) {
     (
         (bytes / FRAME) as f64 / RATE as f64,
@@ -97,17 +102,20 @@ pub fn filter(gain: f64) -> Option<String> {
 
 struct Buffers {
     pcm: VecDeque<u8>,
+    parked: bool,
     limit: usize,
     fade: Option<crossfade::Fade>,
     planned_exit: Option<(f64, f64, f64)>,
     planned_graph: Option<crossfade::TransitionGraph>,
     planned_pair: Option<(Arc<crossfade::PreparedPair>, crossfade::CueHints)>,
     edges: crossfade::Edges,
+    transport: transport::Transport,
     mirror: Option<VecDeque<[i16; 2]>>,
     bridge: Option<crate::bridge::Sender>,
     reconnect_bridge: bool,
     bridge_offset: u64,
     tail: VecDeque<[i16; 2]>,
+    padded: bool,
     frames: u64,
     broadcast_stream: bool,
     audible_frames: u64,
@@ -133,17 +141,20 @@ impl Default for Buffers {
     fn default() -> Self {
         Self {
             pcm: VecDeque::with_capacity(CAPACITY),
+            parked: false,
             limit: CAPACITY,
             fade: None,
             planned_exit: None,
             planned_graph: None,
             planned_pair: None,
             edges: Default::default(),
+            transport: Default::default(),
             mirror: None,
             bridge: None,
             reconnect_bridge: false,
             bridge_offset: 0,
             tail: VecDeque::with_capacity(WINDOW),
+            padded: false,
             frames: 0,
             broadcast_stream: false,
             audible_frames: 0,
@@ -169,7 +180,12 @@ impl Buffers {
     // Обработчик устройства не читает ffmpeg. Незавершённый кадр останется
     // в очереди до следующей порции, тишина не сдвигает позицию трека.
     fn render(&mut self, out: &mut [i16]) -> usize {
-        let n = (self.pcm.len() / FRAME).min(out.len() / 2);
+        let n = self
+            .transport
+            .limit((self.pcm.len() / FRAME).min(out.len() / 2));
+        if !out.is_empty() {
+            self.padded = n * 2 < out.len();
+        }
         out[n * 2..].fill(0);
         if n == 0 {
             return 0;
@@ -205,7 +221,7 @@ impl Buffers {
             }
             self.tail.push_back(meter);
             let frame = self.edges.apply(frame, self.frames + i as u64);
-            let (own, frame) = duck.split(frame);
+            let (own, frame) = duck.split(self.transport.apply(frame));
             if let Some(copy) = &mut self.mirror {
                 if copy.len() == MAX_LAG {
                     copy.drain(..MAX_LAG - KEEP);
@@ -270,7 +286,12 @@ impl Playback {
             planner: self.planner.clone(),
             ..Self::new()
         };
-        next.buffers.lock().duck = self.ducker();
+        {
+            let old = self.buffers.lock();
+            let mut new = next.buffers.lock();
+            new.duck = old.duck.clone();
+            new.transport = old.transport.successor();
+        }
         next
     }
 
@@ -331,10 +352,8 @@ impl Playback {
     }
 
     pub fn live(&self) -> bool {
-        self.buffers
-            .lock()
-            .last_frame
-            .is_some_and(|t| t.elapsed() < Duration::from_millis(250))
+        let b = self.buffers.lock();
+        !b.transport.pausing() && b.recent_output()
     }
 
     pub fn volume(&self, own: f64, stream: f64) {
@@ -363,6 +382,10 @@ impl Playback {
 
     fn render_output(&self, out: &mut [i16], mirror: bool, timestamp: OutputStreamTimestamp) {
         let mut b = self.buffers.lock();
+        if b.parked {
+            out.fill(0);
+            return;
+        }
         let first = mirror == b.stream_required
             && if mirror {
                 b.stream_frames == 0
@@ -385,7 +408,7 @@ impl Playback {
             b.render(out)
         };
         let mut ack = false;
-        if let Some(bridge) = &b.bridge {
+        if let Some(bridge) = &mut b.bridge {
             if let Some(heard) = bridge.flush() {
                 ack = heard > 0 && b.stream_frames == 0;
                 b.stream_frames = heard;
@@ -428,7 +451,7 @@ impl Playback {
         }
         let copied = mirror
             && n > 0
-            && b.pcm.is_empty()
+            && (b.pcm.is_empty() || b.transport.pausing())
             && b.mirror.as_ref().is_some_and(VecDeque::is_empty);
         let end = &mut b.pending[usize::from(mirror)];
         let drained = n == 0 && end.is_some_and(|t| timestamp.callback >= t);
@@ -545,16 +568,9 @@ impl Output {
                     buf.pcm.is_empty(),
                     crate::i18n::text("Неполный кадр PCM", "Incomplete PCM frame")
                 );
-                let mirror_done = if buf.bridge.is_some() {
-                    buf.stream_position == buf.frames
-                } else {
-                    buf.mirror
-                        .as_ref()
-                        .map_or(!buf.stream_required, VecDeque::is_empty)
-                };
                 // Reused devices keep playing already-submitted frames during
                 // the handoff. A one-shot output must wait before closing.
-                if mirror_done && (keep_open || buf.pending == [None; 2]) {
+                if buf.stream_drained() && (keep_open || buf.pending == [None; 2]) {
                     return Ok(());
                 }
                 if time::Instant::now() >= deadline {

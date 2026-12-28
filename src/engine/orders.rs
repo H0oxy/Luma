@@ -42,6 +42,10 @@ impl Entry {
 }
 
 impl Engine {
+    pub(crate) fn already_fulfilled(&self, oid: &str) -> bool {
+        self.checking.get(oid).is_some_and(|item| item.fulfilled)
+    }
+
     pub fn order_count(&self) -> usize {
         self.checking.len()
             + self
@@ -134,17 +138,19 @@ impl Engine {
             }
         } else {
             let removed = if let Some(item) = self.checking.remove(oid) {
+                self.event(&item, "rejected");
                 Some(item)
             } else if let Some(i) = self.orders.iter().position(|e| e.matches_order(oid)) {
+                self.retract_requests(&[self.orders[i].id]);
                 self.orders.remove(i)
-            } else if self.current.as_ref().is_some_and(|e| e.matches_order(oid)) {
+            } else if let Some(item) = self.current.as_ref().filter(|e| e.matches_order(oid)) {
+                self.retract_requests(&[item.id]);
                 self.interrupt(0.);
                 self.current.take()
             } else {
                 None
             };
             if let Some(item) = removed {
-                self.event(&item, "rejected");
                 self.record(
                     "refund",
                     &item,
@@ -403,20 +409,16 @@ pub async fn test_order(inner: Shared, text: String) -> Result<()> {
     .await
 }
 
-pub async fn donation(
-    inner: Shared,
-    text: String,
-    user: String,
-    label: String,
-    test: bool,
-    receipt_id: Option<String>,
-) -> Result<()> {
+pub async fn donation(inner: Shared, request: &crate::donations::Request) -> Result<()> {
     local_request(
         inner,
-        text,
-        user,
-        Origin::Donation(Donation { label, test }),
-        receipt_id,
+        request.query.clone(),
+        request.user.clone(),
+        Origin::Donation(Donation {
+            label: request.label.clone(),
+            test: request.test,
+        }),
+        Some(request),
     )
     .await
 }
@@ -488,7 +490,7 @@ async fn local_request(
     text: String,
     user: String,
     origin: Origin,
-    receipt_id: Option<String>,
+    receipt: Option<&crate::donations::Request>,
 ) -> Result<()> {
     let item = {
         let mut e = inner.lock();
@@ -499,7 +501,7 @@ async fn local_request(
             );
         }
         let mut item = e.entry(origin, json!({"title":text}), user);
-        item.donation_receipt = receipt_id;
+        item.donation_receipt = receipt.map(|r| r.id.clone());
         if let Origin::Donation(donation) = &item.origin
             && let Err(error) = check_donation(&e.s, donation).and_then(|_| e.check_viewer(&item))
         {
@@ -513,12 +515,18 @@ async fn local_request(
     };
     let chosen = {
         let e = inner.lock();
-        if matches!(item.origin, Origin::Donation(_) | Origin::Test)
-            && roulette_trigger(&e.s, &text, "donations")
-        {
-            e.spin()
-        } else {
-            Ok(text)
+        // Only a whole message could select roulette. A stripped command
+        // can leave an identical song title. Old receipts lack that bit.
+        match (
+            receipt.and_then(|r| r.roulette),
+            roulette_trigger(&e.s, &text, "donations"),
+        ) {
+            (Some(false), _) | (None, false) => Ok(text),
+            (_, true) => e.spin(),
+            (Some(true), false) => Err(anyhow::anyhow!(crate::i18n::text(
+                "Правила рулетки изменились. Заказ не принят",
+                "Roulette rules changed. Request declined",
+            ))),
         }
     };
     let (text, result) = match chosen {
@@ -602,6 +610,65 @@ pub async fn order(inner: Shared, oid: String, user: String, text: String) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_recovered_donation_keeps_the_original_message_kind() {
+        for (message, enabled, queued) in [("!трек !spin", true, true), ("!spin", false, false)]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, _) = crate::App::new(dir.path());
+            let hub = &app.donations;
+            let token = "local-test-key-outside-of-settings-012345";
+            hub.configure(&json!({"action":"connect","provider":"local","token":token}))
+                .unwrap();
+            {
+                let mut e = app.inner.lock();
+                e.s["donation_rules"] = json!({"enabled":true,"priority":true,"mode":"command","command":"!трек",
+                    "ranges":[{"currency":"RUB","min":"1","max":""}]});
+                e.s["interaction"]["roulette"] = json!({"trigger":"!spin","donations":true});
+                e.try_save_settings().unwrap();
+            }
+            let data =
+                json!({"id":"one","currency":"RUB","amount":10,"username":"Ana","message":message});
+            let auth = format!("Bearer {token}");
+            assert_eq!(hub.local(&auth, &data).unwrap()["accepted"], true);
+            drop(app);
+            let (restored, _) = crate::App::new(dir.path());
+            let check = {
+                let mut e = restored.inner.lock();
+                e.s["interaction"]["roulette"]["donations"] = enabled.into();
+                let query = music::query("!spin", &e.s).unwrap();
+                e.check_for(query)
+            };
+            // A literal search has a local result. Roulette has no eligible pool.
+            let meta = json!({"title":"Literal","url":"https://www.youtube.com/watch?v=abcdef12345","duration":120});
+            assert!(check.result.set(Ok((meta, None))).is_ok());
+            let hub = &restored.donations;
+            let worker = hub.start();
+            tokio::time::timeout(Duration::from_secs(2), async {
+                loop {
+                    {
+                        let e = restored.inner.lock();
+                        if !e.orders.is_empty() || !e.log.is_empty() {
+                            assert_eq!(!e.orders.is_empty(), queued, "{message}");
+                            if queued {
+                                assert_eq!(e.orders[0].meta["title"], "Literal");
+                            } else {
+                                assert_eq!(e.log[0]["status"], "refused");
+                            }
+                            break;
+                        }
+                    }
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            restored.inner.lock().s["interaction"]["roulette"]["donations"] = true.into();
+            assert_eq!(hub.local(&auth, &data).unwrap()["duplicate"], true);
+            hub.shutdown(worker).await.unwrap();
+        }
+    }
 
     #[tokio::test]
     async fn shutdown_cancels_an_inflight_donation_lookup_without_losing_the_request() {
@@ -790,12 +857,14 @@ mod tests {
         let meta = json!({"title":"Forbidden song", "url":"https://www.youtube.com/watch?v=abcdef12345", "duration":60.});
         assert!(check.result.set(Ok((meta, None))).is_ok());
         let order = || {
-            donation(
+            local_request(
                 app.inner.clone(),
                 "Song".into(),
                 "Alice".into(),
-                "Тест DonateX".into(),
-                true,
+                Origin::Donation(Donation {
+                    label: "Тест DonateX".into(),
+                    test: true,
+                }),
                 None,
             )
         };

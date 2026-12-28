@@ -49,6 +49,7 @@ fn pulse(old: &[f64], off: usize, level: f64, period: f64) -> Option<Pulse> {
     })
 }
 
+#[cfg(test)]
 pub(super) fn matched_period(
     old: &[f64],
     off: usize,
@@ -99,6 +100,7 @@ fn require_local_pulse_evidence_before_resolving_a_half_tempo() {
 // A breath or other pickup can precede the repeated low attacks by half
 // a beat. Verify the following pulse train and a real second attack.
 // An octave relationship between two global tempo estimates is insufficient.
+#[cfg(test)]
 pub(super) fn verified_pickup(low: &[f64], full: &[f64], first: usize, period: f64) -> bool {
     if !(27.0..=110.0).contains(&period) {
         return false;

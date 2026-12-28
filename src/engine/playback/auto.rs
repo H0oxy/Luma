@@ -18,6 +18,35 @@ pub(in crate::engine) struct AutoMix {
 }
 
 impl AutoSource {
+    const END_LIMIT: u32 = 48;
+
+    fn ending_seek(expected: f64) -> f64 {
+        (expected - 46.).max(0.)
+    }
+
+    fn ending_duration(seek: f64, span: f64, expected: f64) -> Option<f64> {
+        if span >= f64::from(Self::END_LIMIT) {
+            return None;
+        }
+        crate::media::check_duration(seek + span, expected).ok()?;
+        Some(seek + span)
+    }
+
+    // Two adjacent planned edges can share the very same local decoder
+    // only when the ending would also have been opened at frame zero.
+    // The caller preserves the original head length for the first plan.
+    pub(super) async fn shared_ending(&mut self, expected: f64) -> Option<f64> {
+        if self.seek != 0. || expected <= 0. || Self::ending_seek(expected) != 0. {
+            return None;
+        }
+        let bytes = self.pcm.mix_window(Self::END_LIMIT).await?;
+        let (span, aligned) = crate::audio::pcm_time(bytes.len());
+        if !aligned || span <= 0. {
+            return None;
+        }
+        Self::ending_duration(self.seek, span, expected)
+    }
+
     // Background analysis and an explicit click must decode the same window.
     pub(crate) async fn window(
         mut source: Source,
@@ -29,7 +58,7 @@ impl AutoSource {
         // Two seconds of margin for rounded catalogue durations. Never
         // present a truncated download or an arbitrary middle as the end.
         let (seek, limit) = if outgoing {
-            ((expected - 46.).max(0.), 48)
+            (Self::ending_seek(expected), Self::END_LIMIT)
         } else {
             (0., 41)
         };
@@ -40,11 +69,7 @@ impl AutoSource {
             return None;
         }
         let duration = if outgoing {
-            if span >= f64::from(limit) {
-                return None;
-            }
-            check_duration(seek + span, expected).ok()?;
-            seek + span
+            Self::ending_duration(seek, span, expected)?
         } else {
             if expected > 0. {
                 check_duration(span, expected.min(f64::from(limit))).ok()?;
@@ -134,7 +159,7 @@ impl Engine {
 
     // The pair is one explicit selection, even with other personal songs
     // queued. A priority request or a reordered playlist supersedes it.
-    pub(super) fn auto_successor(&self) -> Option<&Entry> {
+    pub(in crate::engine) fn auto_successor(&self) -> Option<&Entry> {
         let mix = self.auto_mix.as_ref()?;
         if mix.normalized != (self.s["normalize"] == true) || mix.proxy != self.proxy {
             return None;
@@ -146,8 +171,8 @@ impl Engine {
         let (p, i) = self.lib.peek()?;
         (p.id == *pid
             && p.smart_mix()
-            && p.tracks[i]["url"] == next.url()
-            && self.immediate().is_none())
+            && next.matches_row(&p.tracks[i])
+            && self.priority_request().is_none())
         .then_some(next)
     }
 
@@ -177,4 +202,33 @@ impl Engine {
             self.take_next();
         }
     }
+}
+
+#[test]
+fn removing_one_copy_cancels_the_explicit_join_to_that_occurrence() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = vec![
+        json!({"url":"https://example.test/a"}),
+        json!({"url":"https://example.test/b","row_id":"b1"}),
+        json!({"url":"https://example.test/b","row_id":"b2"}),
+    ];
+    e.lib.import_list(&pid).unwrap().tracks = Arc::new(rows.clone());
+    e.lib.apply_mix(&pid, rows, vec![0, 1, 2], "", false);
+    e.take_next();
+    let next = e.playlist_entry(&pid, 1).unwrap();
+    e.auto_mix = Some(Box::new(AutoMix {
+        next: next.clone(),
+        ready: None,
+        normalized: e.s["normalize"] == true,
+        proxy: e.proxy.clone(),
+    }));
+    assert!(e.auto_successor().is_some());
+    e.lib.remove_row(&pid, next.url(), &next.meta["row_id"]);
+    assert!(e.auto_successor().is_none());
+    e.take_next();
+    assert_eq!(e.current.as_ref().unwrap().meta["row_id"], "b2");
+    assert_eq!(e.lib.peek().unwrap().1, 0);
 }

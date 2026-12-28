@@ -8,20 +8,21 @@ a playlist or updating track metadata keeps the job. Publication checks
 the URL sequence and applies the permutation to the latest rows so new
 titles and durations survive. Changing the sequence cancels publication.
 
-For playlists longer than 50 tracks, or smaller lists after selecting
-Limit analysis, enter any positive track count (at least two), a listening-time limit in hours (fractional hours are
-supported), or choose the whole playlist. The scope preview reports the number
-of source rows and an upper bound on new scans using local saved measures.
-The initial ETA starts with a rough 2 to 12 seconds per new scan, not playback time.
-After a real scan it uses the observed effective rate (including parallelism);
-it becomes the measured ETA during the job. Unknown track durations use
-the known average or four minutes. At least two tracks are required. If fewer fit the listening-time budget,
-choose a larger scope instead of exceeding the selected limit.
-A failed scope estimate can be retried without leaving the playlist.
-Only the chosen prefix is analyzed and rearranged; the remaining rows,
-including their original order, are preserved. A partial job never marks
-the full list as scanned. Turn Smart mix off and select a larger scope
-to continue using the same measurement cache.
+For lists longer than 50 tracks the panel offers a choice of scope.
+On a shorter list, choose **Limit analysis** to see the same options.
+Select the whole list, a track count or a time limit in hours. Fractional
+hours are allowed. The limit must include at least two tracks. Unknown
+durations use the average of known lengths, or four minutes when none
+are known.
+
+The preview shows the selected count and estimates the work still
+needed after checking saved measurements. The initial estimate uses
+2 to 12 seconds per new scan. During analysis the estimate follows
+the measured rate. A failed estimate can be retried in the playlist.
+
+Only the selected prefix is analyzed and rearranged. Later rows keep
+their original positions. To extend a partial analysis, disable Smart
+mix and select a larger scope. The measurement cache remains available.
 
 The playlist file keeps a permutation in `original_order` only while the
 mix is on. Each entry maps one playing slot to its original position.
@@ -122,9 +123,7 @@ unchanged. The dock displays these fields only while the mix is on.
   seven-track paths with both outside neighbors (128 by seven entries),
   then revisit up to 24 costly joins. Version 2 trades adjacent runs
   without reversing them, up to 24 times using a 65 by 65 cost table
-  for the 64 costliest joins and free end. Across 5,076 synthetic joins
-  on older profiles, 6 dB jumps fell from 290 to 151, tempo jumps over
-  8% from 42 to 21 and distant Camelot pairs from 211 to 201.
+  for the 64 costliest joins and free end.
   Version 3 checks the 24 worst slots for a direct nonadjacent swap.
   Each linear scan evaluates all four affected joins. Up to 64 tracks,
   also try ascending and descending tempos from the fixed opening,
@@ -138,10 +137,6 @@ unchanged. The dock displays these fields only while the mix is on.
   Existing mixes are ranked from saved measurements once. At version 4, audio
   measurements remained unchanged. Version 5 enriches them on playback.
 
-  Against the previous build on 5,076 synthetic joins, the new pass
-  changed tempo jumps above 8% from 24 to 23, distant keys from 187 to
-  185 and level steps of at least 6 dB from 143 to 143.
-  The test counts profile differences. It cannot establish listener preference.
   Ordering never changes audio. At playback, [Smart crossfade](crossfade.md#automatic-transitions-on-rhythmic-material)
   can temporarily adjust the outgoing tempo using the decoded audio.
 
@@ -258,57 +253,14 @@ the normal retry action and appears in analysis status.
 
 ## Verification
 
-Before the [second pass](harmonic-tempo.md#long-lists), versions 3 and 2 were compared
-on 805 numeric profiles, shuffled deterministically before each run. Each row
-counts a join once if the five-second relative level gap was at least
-6 dB, local tempo differed by over 8% after octave folding, or the local
-Camelot distance exceeded one step. Only joins with both edge profiles
-count. Missing keys or tempos contribute no flag for that criterion.
+The ordering tests cover generated chords and beats, ties, missing
+measurements and octave errors. The refresh tests cover old saved mixes,
+a second launch, inactive mixes and restoration of the original order.
+A cancelled analysis must leave the current playlist untouched.
 
-| Runs × tracks | Version 2 | Version 3 |
-|---|---:|---:|
-| 50 × 30 | 360/1184 (30.4%) | 309/1187 (26.0%) |
-| 20 × 100 | 286/1562 (18.3%) | 204/1561 (13.1%) |
-| 10 × 424 | 397/3358 (11.8%) | 257/3378 (7.6%) |
-| 5 × 805 | 375/3239 (11.6%) | 239/3275 (7.3%) |
-
-Across the 424-track runs, median/95th-percentile level gaps went from
-2/7 to 2/6 dB, Camelot distances from 1/2 to 1/1 and tempo differences
-from 1.77/6.74% to 1.88/6.59%. Average ordering time in an optimized
-standalone run grew from about 14 to 16 ms. Across 12 synthetic sets of
-424 profiles with octave errors and missing measurements, flagged joins
-fell from 413 to 291 out of 5,076. These are proxies from overlapping
-samples of one index and numerical fixtures. No listening test was run.
-
-Tests cover recognition on synthetic chords and beats, stable ordering,
-unknown rows, stale edits, cancellation, shutdown and write failure.
-Refresh tests cover old saved mixes, a second launch, inactive mixes,
-current and next tracks, viewer requests and restoration of the original
-order after saving.
-The ignored FFmpeg tests use loopback WAV files and a cached recording
-with separate intro and outro windows. Run them with
-`cargo test --locked engine::harmonic -- --include-ignored`.
-
-Historical loopback measurements with `CP_PLAYER_MIX_SAMPLES=424`
-fell from 67.87 s with separate probes and two slots to 17.56/17.35 s
-(BPM/Smart) with one request per file and four slots. Reordering the
-snapshot took 15 ms, 38–39 ms on restart offline. Native debug and
-release took 15.86/12.87 s, 15/16 ms to reorder and 18/15 ms on restart
-after deleting the annotated playlists. Network delays were simulated.
-Range tests cover concurrent reads, changed entity tags, gaps and
-FFmpeg fallback. To time a public YouTube recording longer than 48 s,
-set `CP_PLAYER_MIX_PROBE` to its URL and run the ignored
-`time_public_recording` test with `--nocapture`. One 213 s recording
-took 9.86 s to resolve, 175 ms to analyze natively and 390 ms through
-sequential FFmpeg reads in release mode. Both returned 114 BPM, 4A and
-a 0.6 s opening. Ending estimates were 10.4 and 10.9 s. Other requests
-timed out. These measurements do not predict provider latency.
-
-A 149 s stereo AAC (ordinary and fragmented MP4), WebM Opus and MP3
-fixture checks local and ranged reads against FFmpeg. Both paths must
-agree on tempo and key and place quiet boundaries within 0.1 s. Real
-recordings and rounded catalogue durations can differ.
-
-The cancellation test blocks one file until another is analyzed, then
-restarts without publishing an incomplete playlist. The browser check
-covered narrow and wide layouts, both languages and a simulated 424-song job.
+The optional FFmpeg fixtures compare local and ranged reads, including
+a changed entity tag or an incomplete response. The profile tests check
+whether separate intro and outro measurements survive a restart.
+See [tempo checks](harmonic-tempo.md#verification) for the limits of
+edge estimates and [development](development.md#verification) for test
+commands.

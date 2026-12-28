@@ -7,13 +7,14 @@ use std::{
 };
 
 use anyhow::{Context, Result};
-use rand::seq::SliceRandom;
 use regex::Regex;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
 use url::Url;
 
+mod imports;
 mod playlists;
+mod shuffle;
 
 pub fn read_json(path: &Path, default: Value) -> Value {
     fs::read(path)
@@ -121,6 +122,10 @@ pub fn widget_theme(value: &Value) -> bool {
                 | "pulse"
                 | "pulse_mist"
                 | "pulse_glass"
+                | "thorns"
+                | "thorns_ink"
+                | "shards"
+                | "zine"
         )
     )
 }
@@ -602,6 +607,10 @@ pub struct Playlist {
     // An edit or a saved-only reorder can leave new inputs unscanned.
     #[serde(default, skip_serializing)]
     mix_pending: bool,
+    // Private recovery data belongs to the exact playlist revision on disk.
+    // Never include catalogue rows or job state in the client library view.
+    #[serde(default, skip_serializing)]
+    pub(crate) import: Option<Arc<Value>>,
 }
 
 fn mix_flag<S: serde::Serializer>(
@@ -609,6 +618,13 @@ fn mix_flag<S: serde::Serializer>(
     serializer: S,
 ) -> Result<S::Ok, S::Error> {
     serializer.serialize_bool(order.is_some())
+}
+
+pub(crate) fn row_key(track: &Value) -> &str {
+    track["row_id"]
+        .as_str()
+        .or_else(|| track["url"].as_str())
+        .unwrap_or_default()
 }
 
 pub fn track_keys(tracks: &[Value]) -> Vec<String> {
@@ -634,6 +650,24 @@ impl Playlist {
 
     pub fn smart_mix(&self) -> bool {
         self.original_order.is_some()
+    }
+
+    fn playing_slot(&self, key: &str) -> Option<usize> {
+        if key.is_empty() {
+            return None;
+        }
+        self.pos
+            .checked_sub(1)
+            .filter(|&i| self.tracks.get(i).is_some_and(|t| row_key(t) == key))
+            .or_else(|| self.tracks.iter().position(|t| row_key(t) == key))
+    }
+
+    pub(crate) fn preserve_mix_order(&mut self) {
+        if self.original_order.is_none() {
+            self.original_order = Some(Arc::new((0..self.tracks.len()).collect()));
+            self.mix_pending = true;
+        }
+        self.mix_version = Self::MIX_VERSION;
     }
 
     pub(crate) fn original_slots(&self) -> Option<Arc<Vec<usize>>> {
@@ -676,12 +710,13 @@ impl Playlist {
     // Positions from the import are hints. A drag, shuffle or removal may
     // move the track while it waits for a lookup or a batch to complete.
     pub fn pending_index(&self, index: usize, url: &str) -> Option<usize> {
-        let index = if self.tracks.get(index).is_some_and(|t| t["url"] == url) {
-            index
+        let pending =
+            |t: &Value| t["url"] == url && t["duration"].as_f64().unwrap_or_default() <= 0.;
+        if self.tracks.get(index).is_some_and(pending) {
+            Some(index)
         } else {
-            self.tracks.iter().position(|t| t["url"] == url)?
-        };
-        (self.tracks[index]["duration"].as_f64().unwrap_or_default() <= 0.).then_some(index)
+            self.tracks.iter().position(pending)
+        }
     }
 }
 
@@ -748,7 +783,16 @@ impl Library {
     }
 
     fn publish(&mut self, prepared: Result<playlists::Pending>) {
-        let result = prepared.and_then(|batch| batch.commit(self));
+        let result = prepared.and_then(|batch| {
+            if !batch.commit(self)? {
+                let retry = playlists::prepare(self, self.path.as_ref().unwrap())?;
+                anyhow::ensure!(
+                    retry.commit(self)?,
+                    "Playlist files changed during publication"
+                );
+            }
+            Ok(())
+        });
         if result.is_ok() {
             self.changed.clear();
         }
@@ -791,10 +835,19 @@ impl Library {
         }
     }
 
-    pub fn flush_on_exit(&mut self) {
+    pub fn flush_on_exit(&mut self) -> Result<()> {
         if self.dirty || self.can_retry() {
             self.persist();
         }
+        // A protected library is deliberately read-only after a failed load.
+        anyhow::ensure!(
+            !self.can_retry(),
+            crate::i18n::text(
+                "Не удалось сохранить плейлисты при выходе. Проверьте доступ к playlists.json и папке Playlists.",
+                "Could not save playlists on exit. Check access to playlists.json and the Playlists folder."
+            )
+        );
+        Ok(())
     }
 
     pub fn save_error(&self) -> Option<&str> {
@@ -835,6 +888,15 @@ impl Library {
     }
 
     pub fn create(&mut self, name: &str, select: bool, source: &str) -> String {
+        let id = self.insert_playlist(name, source);
+        if select {
+            self.active.clone_from(&id);
+        }
+        self.save();
+        id
+    }
+
+    fn insert_playlist(&mut self, name: &str, source: &str) -> String {
         let id = self.allocate_id();
         let name = name.trim();
         self.lists.push(Playlist {
@@ -847,14 +909,11 @@ impl Library {
             pos: 0,
             source: source.into(),
             tracks: Arc::default(),
+            import: None,
             original_order: None,
             mix_version: 0,
             mix_pending: false,
         });
-        if select {
-            self.active.clone_from(&id);
-        }
-        self.save();
         id
     }
 
@@ -868,9 +927,9 @@ impl Library {
     ) {
         let Some(p) = self.get_mut(pid) else { return };
         debug_assert_eq!(order.len(), p.tracks.len());
-        p.pos = tracks
-            .iter()
-            .position(|t| t["url"] == playing)
+        p.pos = p
+            .playing_slot(playing)
+            .and_then(|slot| order.iter().position(|&old| old == slot))
             .map(|i| i + 1)
             .or_else(|| {
                 if p.pos == 0 {
@@ -903,9 +962,7 @@ impl Library {
         };
         p.mix_pending = false;
         p.pos = p
-            .tracks
-            .iter()
-            .position(|t| t["url"] == playing)
+            .playing_slot(playing)
             .map(|i| order[i] + 1)
             .unwrap_or_else(|| {
                 if p.pos == 0 {
@@ -941,6 +998,7 @@ impl Library {
             pos: 0,
             source: String::new(),
             tracks: Arc::new(tracks),
+            import: None,
             original_order: None,
             mix_version: 0,
             mix_pending: false,
@@ -949,18 +1007,35 @@ impl Library {
         count
     }
 
-    pub fn collection(&mut self, pid: &str, name: &str, source: &str) -> Option<String> {
-        let p = self.get_mut(pid)?;
-        if !p.tracks.is_empty() {
-            return Some(self.create(name, false, source));
+    pub fn collection(
+        &mut self,
+        pid: Option<&str>,
+        name: &str,
+        source: &str,
+        tracks: Vec<Value>,
+    ) -> Option<(String, usize)> {
+        let keys = track_keys(&tracks);
+        if keys.iter().all(String::is_empty) {
+            return pid.map(|id| (id.to_owned(), 0));
         }
-        p.source = source.into();
-        if !name.trim().is_empty() {
-            p.name = name.trim().chars().take(60).collect();
-        }
-        self.changed.insert(pid.to_owned());
-        self.save();
-        Some(pid.to_string())
+        // None means an explicitly new collection, even when the active
+        // playlist is empty. Publish the name and first tracks in one save.
+        let id = if let Some(pid) = pid {
+            let p = self.get_mut(pid)?;
+            if p.tracks.is_empty() {
+                p.source = source.into();
+                if !name.trim().is_empty() {
+                    p.name = name.trim().chars().take(60).collect();
+                }
+                pid.to_owned()
+            } else {
+                self.insert_playlist(name, source)
+            }
+        } else {
+            self.insert_playlist(name, source)
+        };
+        let added = self.add_with_keys(&id, tracks, &keys);
+        Some((id, added))
     }
 
     pub fn rename(&mut self, pid: &str, name: &str) {
@@ -988,6 +1063,23 @@ impl Library {
         }
     }
 
+    pub(crate) fn find_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
+        self.get(pid)?
+            .tracks
+            .iter()
+            .position(|t| t["url"] == url && &t["row_id"] == row)
+    }
+
+    pub(crate) fn requested_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
+        // A pre-existing untagged row wins over imported copies of the same URL.
+        // Older players can still start a track by URL alone.
+        let exact = self.find_row(pid, url, row);
+        if exact.is_none() && row.is_null() {
+            return self.find(pid, url);
+        }
+        exact
+    }
+
     pub fn find(&self, pid: &str, url: &str) -> Option<usize> {
         let tracks = &self.get(pid)?.tracks;
         // Most playback requests use the exact saved URL. Avoid reparsing the
@@ -1001,9 +1093,13 @@ impl Library {
     }
 
     pub fn add(&mut self, pid: &str, tracks: Vec<Value>) -> usize {
-        let Some(p) = self.get_mut(pid) else { return 0 };
         let keys = track_keys(&tracks);
-        let mut missing = p.missing_keys(&keys);
+        self.add_with_keys(pid, tracks, &keys)
+    }
+
+    fn add_with_keys(&mut self, pid: &str, tracks: Vec<Value>, keys: &[String]) -> usize {
+        let Some(p) = self.get_mut(pid) else { return 0 };
+        let mut missing = p.missing_keys(keys);
         let added = missing.len();
         if added > 0 {
             // Delay copy-on-write until we know the import changes the list.
@@ -1013,7 +1109,7 @@ impl Library {
                 Arc::make_mut(order).extend(saved.len()..saved.len() + added);
             }
             saved.reserve(added);
-            for (track, key) in tracks.into_iter().zip(&keys) {
+            for (track, key) in tracks.into_iter().zip(keys) {
                 if missing.remove(key.as_str()) {
                     saved.push(track);
                 }
@@ -1050,47 +1146,57 @@ impl Library {
         }
     }
 
+    #[cfg(test)]
     pub fn remove(&mut self, pid: &str, url: &str) {
         if let Some(i) = self.find(pid, url) {
-            let p = self.get_mut(pid).unwrap();
-            Arc::make_mut(&mut p.tracks).remove(i);
-            if p.tracks.len() < 2 {
-                p.original_order = None;
-            } else if let Some(order) = &mut p.original_order {
-                p.mix_pending = true;
-                let order = Arc::make_mut(order);
-                let removed = order.remove(i);
-                for index in order {
-                    if *index > removed {
-                        *index -= 1;
-                    }
-                }
-            }
-            if i < p.pos {
-                p.pos -= 1;
-            }
-            self.changed.insert(pid.to_owned());
-            self.save();
+            self.remove_slot(pid, i);
         }
     }
 
-    pub fn move_track(&mut self, pid: &str, from: usize, to: usize, playing_url: &str) {
+    pub(crate) fn remove_row(&mut self, pid: &str, url: &str, row: &Value) {
+        // Repeating a removal must never fall back to another occurrence.
+        if let Some(i) = self.find_row(pid, url, row) {
+            self.remove_slot(pid, i);
+        }
+    }
+
+    fn remove_slot(&mut self, pid: &str, i: usize) {
+        let p = self.get_mut(pid).unwrap();
+        Arc::make_mut(&mut p.tracks).remove(i);
+        if p.tracks.len() < 2 {
+            p.original_order = None;
+        } else if let Some(order) = &mut p.original_order {
+            p.mix_pending = true;
+            let order = Arc::make_mut(order);
+            let removed = order.remove(i);
+            for index in order {
+                if *index > removed {
+                    *index -= 1;
+                }
+            }
+        }
+        if i < p.pos {
+            p.pos -= 1;
+        }
+        self.changed.insert(pid.to_owned());
+        self.save();
+    }
+
+    pub fn move_track(&mut self, pid: &str, from: usize, to: usize, playing_key: &str) {
         let Some(p) = self.get_mut(pid) else { return };
         let n = p.tracks.len();
         if from == to || from >= n || to >= n {
             return;
         }
-        let next = p.tracks[p.pos % n]["url"].clone();
+        let next = row_key(&p.tracks[p.pos % n]).to_owned();
         let tracks = Arc::make_mut(&mut p.tracks);
         let item = tracks.remove(from);
         tracks.insert(to, item);
         // Follow the playing track in the new order, otherwise preserve the previous next item.
         p.pos = p
-            .tracks
-            .iter()
-            .position(|t| t["url"] == playing_url)
+            .playing_slot(playing_key)
             .map(|i| i + 1)
-            .or_else(|| p.tracks.iter().position(|t| t["url"] == next))
+            .or_else(|| p.tracks.iter().position(|t| row_key(t) == next))
             .unwrap_or(0);
         self.changed.insert(pid.to_owned());
         self.save();
@@ -1122,9 +1228,9 @@ impl Library {
         self.save();
     }
 
-    pub fn shuffle(&mut self, pid: &str) {
+    pub(crate) fn shuffle(&mut self, pid: &str, previous: Option<&Value>) {
         if let Some(p) = self.get_mut(pid) {
-            Arc::make_mut(&mut p.tracks).shuffle(&mut rand::rng());
+            shuffle::apply(Arc::make_mut(&mut p.tracks), previous, &mut rand::rng());
             p.pos = 0;
             self.changed.insert(pid.to_owned());
             self.save();
@@ -1150,21 +1256,46 @@ impl Library {
             .min_by_key(|p| (p.id != self.active, p.id != self.liked))
     }
 
-    pub fn liked(&self, url: &str) -> bool {
+    fn like_slot(&self, p: &Playlist, track: &Value, origin: Option<&str>) -> Option<usize> {
+        if origin == Some(&p.id) {
+            p.playing_slot(row_key(track))
+        } else {
+            self.find(&p.id, track["url"].as_str()?)
+        }
+    }
+
+    pub fn liked(&self, track: &Value, origin: Option<&str>) -> bool {
         self.like_target()
-            .and_then(|p| self.find(&p.id, url))
+            .and_then(|p| self.like_slot(p, track, origin))
             .is_some()
     }
 
-    pub fn keep(&mut self, track: &Value, name: &str) -> Value {
+    pub fn keep(&mut self, track: &Value, name: &str, origin: Option<&str>) -> Value {
         let Some(url) = track["url"].as_str().filter(|u| !u.is_empty()) else {
             return json!({});
         };
         let pid = if let Some(p) = self.like_target() {
             let pid = p.id.clone();
-            if self.find(&pid, url).is_some() {
+            if let Some(i) = self.like_slot(p, track, origin) {
                 let result = json!({"removed": p.name});
-                self.remove(&pid, url);
+                self.remove_slot(&pid, i);
+                return result;
+            }
+            if origin == Some(&pid) {
+                // Toggle this occurrence even when the playlist still contains
+                // the same recording. Restoring it keeps its own ID and cues.
+                let result = json!({"added": p.name});
+                let p = self.get_mut(&pid).unwrap();
+                // Restoring the playing last row must still wrap to the
+                // first song. A late new import at this cursor is different.
+                let at_end = p.pos == p.tracks.len();
+                p.insert_import(p.tracks.len(), track.clone());
+                if at_end {
+                    p.pos = p.tracks.len();
+                }
+                self.liked.clone_from(&pid);
+                self.changed.insert(pid);
+                self.save();
                 return result;
             }
             pid
@@ -1383,7 +1514,7 @@ mod tests {
         lib.commit_pending(stale.rev, temp);
         assert_eq!(Library::load(dir.path()).lists[0].name, "Other");
         assert_eq!(saved(), 2);
-        lib.flush_on_exit();
+        lib.flush_on_exit().unwrap();
         assert_eq!(saved(), 3);
     }
 
@@ -1440,7 +1571,7 @@ mod tests {
         let more = json!({
             "ducking":true,"ducking_device":"Test mic","ducking_threshold":-60,
             "ducking_reduction":30,"ducking_monitor":true,"ducking_hold_ms":4000,"ducking_release_ms":100,
-            "widget_mode":"clip","widget_theme":"poster","widget_expand":0,"normalize":false,
+            "widget_mode":"clip","widget_theme":"deck","widget_expand":0,"normalize":false,
             "orders_first":false,"obs_bridge":true,"obs_canvas":true,"obs_port":65535,
             "cover_transition":false,"music_glow":true,"prefetch_count":3,
             "blacklist":["https://youtu.be/123456789ab"],"blacklist_titles":{"https://youtu.be/123456789ab":"Song"},
@@ -1575,6 +1706,10 @@ mod tests {
             "pulse",
             "pulse_mist",
             "pulse_glass",
+            "thorns",
+            "thorns_ink",
+            "shards",
+            "zine",
         ] {
             assert!(widget_theme(&json!(name)));
             write_json(&path, &json!({"widget_theme":name})).unwrap();
@@ -1661,7 +1796,7 @@ mod tests {
             .map(|(i, url)| (i, url.to_string(), json!({"duration":i+1})))
             .collect();
         lib.update_tracks(&pid, rows);
-        lib.flush_on_exit();
+        lib.flush_on_exit().unwrap();
         let saved = Library::load(dir.path());
         let tracks = &saved.get(&pid).unwrap().tracks;
         assert_eq!(tracks.len(), 2);
@@ -1718,10 +1853,12 @@ mod tests {
         let own = lib.active.clone();
         let t = json!({"url":"https://x/song","title":"song","artist":"A"});
         lib.add(&own, vec![t.clone()]);
-        let mix = lib.collection(&own, "Микс", "https://x/list").unwrap();
+        let (mix, added) = lib
+            .collection(Some(&own), "Микс", "https://x/list", vec![t.clone()])
+            .unwrap();
+        assert_eq!(added, 1);
         assert_ne!(own, mix);
         assert_eq!(lib.active, own);
-        lib.add(&mix, vec![t.clone()]);
         lib.update_tracks(
             &mix,
             vec![(
@@ -1734,11 +1871,11 @@ mod tests {
         let (p, i) = lib.peek().unwrap();
         assert_eq!(p.tracks[i]["title"], "Песня");
         assert_eq!(p.tracks[i]["artist"], "A");
-        assert!(lib.liked("https://x/song"));
+        assert!(lib.liked(&t, Some(&mix)));
         lib.delete(&own);
-        assert_eq!(lib.keep(&t, "")["need_playlist"], true);
-        assert_eq!(lib.keep(&t, "Мой")["added"], "Мой");
+        assert_eq!(lib.keep(&t, "", None)["need_playlist"], true);
+        assert_eq!(lib.keep(&t, "Мой", None)["added"], "Мой");
         assert_eq!(lib.active, mix);
-        assert_eq!(lib.keep(&t, "")["removed"], "Мой");
+        assert_eq!(lib.keep(&t, "", None)["removed"], "Мой");
     }
 }

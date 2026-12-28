@@ -1,15 +1,18 @@
 //! Test a longer natural decay after restoring a full incoming opening.
 //! The hold and power releases keep the same clock and incoming automation.
-use super::{FRAME, HOP, Landing, Plan, average, db, energy, percentile, preroll};
+#[cfg(test)]
+use super::{FRAME, HOP, Landing, Plan, energy, percentile, preroll};
+use super::{average, db};
 
-pub(in super::super) struct Decay {
+#[cfg(test)]
+pub(in crate::audio::crossfade) struct Decay {
     edge: Landing,
     last: usize,
     accent: Option<usize>,
 }
 
 // Separate groups of renewed high-frequency activity from one broad hit.
-fn echo(power: &[f64], release: usize) -> Option<usize> {
+pub(super) fn echo(power: &[f64], release: usize) -> Option<usize> {
     let high: Vec<_> = power.windows(10).map(|w| db(average(w))).collect();
     let mut groups = 0;
     let mut previous = None;
@@ -30,6 +33,7 @@ fn echo(power: &[f64], release: usize) -> Option<usize> {
     (groups >= 2 && peak.0 > release + 30).then_some(peak.0)
 }
 
+#[cfg(test)]
 fn extent(levels: &[f64], release: usize, finish: usize) -> Option<usize> {
     // The energy array is indexed by the start of each 100 ms window.
     // Report its center, but do not test trailing silence beyond that window.
@@ -52,8 +56,13 @@ fn extent(levels: &[f64], release: usize, finish: usize) -> Option<usize> {
     Some(last)
 }
 
+#[cfg(test)]
 impl Decay {
-    pub(in super::super) fn locate(edge: Landing, base: &Plan, pcm: &[u8]) -> Option<Self> {
+    pub(in crate::audio::crossfade) fn locate(
+        edge: Landing,
+        base: &Plan,
+        pcm: &[u8],
+    ) -> Option<Self> {
         let levels: Vec<_> = energy(pcm).windows(10).map(|w| db(average(w))).collect();
         let release = edge.end / HOP;
         let last = extent(&levels, release, edge.finish / HOP)?;
@@ -73,7 +82,12 @@ impl Decay {
         })
     }
 
-    pub(in super::super) fn variant(&self, base: &Plan, len: usize, name: &str) -> Option<Plan> {
+    pub(in crate::audio::crossfade) fn variant(
+        &self,
+        base: &Plan,
+        len: usize,
+        name: &str,
+    ) -> Option<Plan> {
         let mut edge = self.edge;
         match name {
             "hold_tail" => edge.end = self.last,

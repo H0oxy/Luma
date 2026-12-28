@@ -27,6 +27,68 @@ fn setup(dir: &std::path::Path, host: &str) -> (Server, Value) {
     (Server::new(app), req)
 }
 
+#[test]
+fn a_warmed_preview_follows_the_current_verified_interval() {
+    let pair = Pair {
+        rows: [json!({"url":"a"}), json!({"url":"b"})],
+        settings: json!({"normalize":true}),
+        intro: 0.,
+        outro: 0.,
+    };
+    let mut reversed = pair.clone();
+    reversed.rows.reverse();
+    for play in [false, true] {
+        for (saved, current) in [(None, Some(4)), (Some(4), Some(5)), (Some(4), None)] {
+            assert_eq!(reuse(&pair, &pair, saved, current, play), Reuse::Expired);
+        }
+        for revision in [None, Some(4)] {
+            assert_eq!(
+                reuse(&pair, &pair, revision, revision, play),
+                if play { Reuse::Play } else { Reuse::Display }
+            );
+        }
+        assert_eq!(
+            reuse(&pair, &reversed, Some(4), None, play),
+            Reuse::OtherPair
+        );
+    }
+}
+
+#[tokio::test]
+async fn profile_edges_refresh_the_graph_and_click_key_without_editing_the_playlist() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, request) = setup(dir.path(), "127.0.0.1");
+    let e = server.app.inner.lock();
+    let old = Pair::select(&e, &request).unwrap();
+    let rev = e.lib.rev;
+    assert_eq!((old.hints().outro, old.hints().intro), (0., 0.));
+    e.seed_test_profile(&json!({
+        "url":request["from"], "duration":16, "mix_outro":0.7, "mix_intro":2.4,
+    }));
+    e.seed_test_profile(&json!({
+        "url":request["to"], "duration":60, "mix_intro":1.2,
+    }));
+    let first = Pair::select(&e, &request).unwrap();
+    assert_eq!((first.hints().outro, first.hints().intro), (0.7, 0.));
+    e.seed_test_profile(&json!({
+        "url":request["to"], "duration":16, "mix_intro":1.2, "mix_outro":3.1,
+    }));
+    let current = Pair::select(&e, &request).unwrap();
+    assert_eq!((current.hints().outro, current.hints().intro), (0.7, 1.2));
+    assert_eq!(current.rows, old.rows);
+    assert_eq!(e.lib.rev, rev);
+    for play in [false, true] {
+        for (before, after) in [(&old, &first), (&first, &current)] {
+            assert_eq!(reuse(before, after, None, None, play), Reuse::OtherPair);
+        }
+    }
+    let mut row = current.rows[1].clone();
+    row["mix_intro"] = json!(2.5);
+    assert_eq!(e.playlist_edge_hint(&row, true), 2.5);
+    row["mix_intro"] = json!(25.);
+    assert_eq!(e.playlist_edge_hint(&row, true), 1.2);
+}
+
 #[tokio::test]
 async fn only_current_adjacent_smart_mix_rows_are_eligible() {
     let dir = tempfile::tempdir().unwrap();
@@ -145,13 +207,42 @@ async fn graphs_are_read_only_and_an_explicit_click_consumes_the_warmed_pair() {
     eprintln!("warm click {:?}", now.elapsed());
     assert_eq!(played["ok"], true, "{}", played["error"]);
     assert_eq!(played["preview"], auto["preview"]);
-    let e = server.app.inner.lock();
+    let mut e = server.app.inner.lock();
     assert_eq!(
         e.current_track(played["eid"].as_u64().unwrap()).unwrap()["url"],
         req["from"]
     );
     assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
     assert!(server.previews.last.lock().is_none());
+    e.s["orders_first"] = true.into();
+    e.s["widget_theme"] = json!("deck");
+    let thumb = "https://example.test/manual.jpg";
+    let manual = json!({"title":"M","url":text(&req["from"]).replace("0.wav","manual.wav"),"duration":120,"thumbnail":thumb});
+    assert!(e.enqueue_manual(manual)["error"].is_null());
+    let pair = json!([{"request":false,"thumbnail":""},{"request":false,"thumbnail":thumb}]);
+    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+    e.command(&json!({"cmd":"pause"}));
+    let prior = e.active_transition(true);
+    assert_eq!(prior["title_in"], "Song 1");
+    let url = text(&req["from"]).replace("0.wav", "request.wav");
+    let request = json!({"title":"R","url":url,"duration":120});
+    e.received("r", "Viewer", &url);
+    e.commit_order("r".into(), url, Ok((request, None)));
+    assert_eq!(e.order_count(), 1);
+    let after = e.active_transition(true);
+    assert_eq!(e.snapshot()["paused"], true);
+    assert_eq!(after["title_in"], "R");
+    assert_ne!(after["key"], prior["key"]);
+    assert!(after.get("preview").is_none());
+    assert_eq!(e.widget_snapshot()["poster_cards"][0]["request"], true);
+    assert_eq!(e.widget_snapshot()["poster_cards"][1]["thumbnail"], thumb);
+    assert!(e.pending_answers().is_empty());
+    e.external_status("r", false);
+    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+    assert_eq!(e.snapshot()["personal_queue"][0]["title"], "M");
+    assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
 }
 
 #[tokio::test]
@@ -206,8 +297,18 @@ async fn auto_on_main_output_hands_off_and_continues_beyond_the_graph() {
                 eprintln!("cold click to A {:?}, source {elapsed:.3}s", now.elapsed());
                 assert!(elapsed > 5.);
                 tokio::time::sleep(Duration::from_millis(300)).await;
+                let before = inner.lock().snapshot()["now"]["elapsed"].as_f64().unwrap();
                 inner.lock().command(&json!({"cmd":"pause"}));
+                assert_eq!(inner.lock().snapshot()["paused"], true);
+                tokio::time::timeout(Duration::from_secs(2), async {
+                    while inner.lock().meter().pausing() {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
                 let at = inner.lock().snapshot()["now"]["elapsed"].clone();
+                assert!((at.as_f64().unwrap() - before - 0.1).abs() < 0.04);
                 tokio::time::sleep(Duration::from_millis(180)).await;
                 assert_eq!(inner.lock().snapshot()["now"]["elapsed"], at);
                 inner.lock().command(&json!({"cmd":"pause"}));
@@ -252,4 +353,35 @@ async fn superseded_click_cannot_replace_a_newer_selection() {
     drop(hold);
     assert_eq!(run.await.unwrap()["ok"], false);
     assert!(text(&inner.lock().snapshot()["now"]["url"]).ends_with("/2.wav"));
+}
+
+#[tokio::test]
+async fn preview_and_click_reject_stale_occurrences_on_either_side() {
+    let dir = tempfile::tempdir().unwrap();
+    let (server, mut req) = setup(dir.path(), "127.0.0.1");
+    {
+        let mut e = server.app.inner.lock();
+        let p = e.lib.import_list(req["pid"].as_str().unwrap()).unwrap();
+        let rows = Arc::make_mut(&mut p.tracks);
+        rows[0]["row_id"] = json!("left");
+        rows[1]["row_id"] = json!("right");
+    }
+    req["from_row"] = json!("left");
+    req["to_row"] = json!("right");
+    assert_eq!(
+        command(State(server.clone()), Json(req.clone()))
+            .await
+            .unwrap()
+            .0["pending"],
+        true
+    );
+    for cmd in ["mix_preview", "play_transition"] {
+        for field in ["from_row", "to_row"] {
+            let mut stale = req.clone();
+            stale["cmd"] = json!(cmd);
+            stale[field] = json!("removed");
+            let reply = command(State(server.clone()), Json(stale)).await.unwrap().0;
+            assert!(reply["error"].is_string(), "{reply}");
+        }
+    }
 }

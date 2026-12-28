@@ -23,11 +23,20 @@ fn now() -> u64 {
         .as_secs()
 }
 
+// Old bans stored the translated service name. Compare stable keys even
+// when the active language differs from the one used for the payment.
+fn service_key(label: &str) -> &str {
+    match label {
+        "Бот" => "Bot",
+        "Тест DonateX" => "DonateX test",
+        service => service,
+    }
+}
+
 fn source(label: &str) -> &str {
-    if label.is_empty() {
-        "Twitch"
-    } else {
-        label.split(" · ").next().unwrap_or(label)
+    match label.split(" · ").next().unwrap_or(label) {
+        "" => "Twitch",
+        service => service_key(service),
     }
 }
 
@@ -36,7 +45,7 @@ fn active(row: &Value, time: u64) -> bool {
 }
 
 fn same_user(row: &Value, name: &str, id: &str, platform: &str) -> bool {
-    if row["source"] != "*" && row["source"] != platform {
+    if row["source"] != "*" && service_key(string(row, "source")) != platform {
         return false;
     }
     let uid = string(row, "uid");
@@ -65,8 +74,20 @@ impl Engine {
     }
     pub fn interaction_view(&self) -> Value {
         let time = now();
-        let bans:Vec<_>=self.s["request_bans"].as_array().into_iter().flatten()
-            .filter(|r|active(r,time)).map(|r|json!({"key":r["key"],"source":r["source"],"name":r["name"],"until":r["until"]})).collect();
+        let bans: Vec<_> = self.s["request_bans"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|r| active(r, time))
+            .map(|r| {
+                let label = match service_key(string(r, "source")) {
+                    "Bot" => text("Бот", "Bot"),
+                    "DonateX test" => text("Тест DonateX", "DonateX test"),
+                    name => name,
+                };
+                json!({"key":r["key"],"source":label,"name":r["name"],"until":r["until"]})
+            })
+            .collect();
         let lists: Vec<_> = self
             .lib
             .lists
@@ -206,7 +227,9 @@ impl Engine {
                     "Check the name and duration"
                 )
             );
-            rows.retain(|r| r["source"] != platform || !same_user(r, user, uid, platform));
+            rows.retain(|r| {
+                service_key(string(r, "source")) != platform || !same_user(r, user, uid, platform)
+            });
             ensure!(
                 rows.len() < 2048,
                 text("Список блокировок заполнен", "The blocklist is full")
@@ -323,6 +346,10 @@ impl Engine {
 
     pub fn chat_track(&self) -> Option<u64> {
         self.current.as_ref().map(|_| self.track_epoch)
+    }
+
+    pub(crate) fn paused(&self) -> bool {
+        self.paused
     }
 
     pub fn chat_response(

@@ -6,8 +6,9 @@ const MixPreview = (() => {
   const rail=()=>$("pair-rail");
   let list, rows, session, pinned, selected, following, lastKey;
   let liveRequest, live, refresh, request;
+  const sameRow=(a,b)=>a?.url===b.url && a?.row_id===b.row_id;
   function isNext(card){
-    return following===card.i && S.active===list.id && S.upcoming?.[0]?.url===card.b.url &&
+    return following===card.i && S.active===list.id && sameRow(S.upcoming?.[0],card.b) &&
       !S.queue?.length && !S.personal_queue?.length && S.crossfade_seconds>0;
   }
   const button=(label,action,cls,...children)=>h("button",{type:"button",class:cls,
@@ -16,7 +17,7 @@ const MixPreview = (() => {
   // Time for one pass, without wrapping back to the first song. Refine
   // the estimate as plans arrive. A title or cover change is immaterial.
   const timings=new Map();
-  const timingKey=(a,b)=>JSON.stringify([a.url,b.url,a.duration,b.duration,a.mix_outro,b.mix_intro,a.spotify_mix,b.spotify_mix?.slot]);
+  const timingKey=(a,b)=>JSON.stringify([a.url,a.row_id,b.url,b.row_id,a.duration,b.duration,a.mix_outro,b.mix_intro,a.spotify_mix,b.spotify_mix?.slot]);
   function summary(){
     const node=$("pl-mix-time");
     node.textContent=node.title="";
@@ -98,8 +99,8 @@ const MixPreview = (() => {
       btn.setAttribute("aria-pressed","false");
     });
     if(selected){
-      const i=p.tracks.findIndex(t=>t.url===selected.a.url);
-      if(i<0||!same(selected,i)||i!==selected.i||items[i].pairButton!==selected.button||
+      const i=selected.i;
+      if(i>=p.tracks.length||!same(selected,i)||items[i].pairButton!==selected.button||
         p.tracks[i].mix_outro!==selected.a.mix_outro||position(p,i+1).mix_intro!==selected.b.mix_intro){
         stop();
         pinned=selected=live=null;
@@ -111,19 +112,19 @@ const MixPreview = (() => {
     state(S);
   }
   function same(pair,i){
-    return pair.a.url===position(list,i).url && pair.b.url===position(list,i+1).url;
+    return sameRow(pair.a,position(list,i)) && sameRow(pair.b,position(list,i+1));
   }
   function state(s){
     if(!list || !s || viewPl!==list.id || tab!=="lists" || !detail)return;
     const n=s.now;
     const mixing=["mixing","mixing_paused"].includes(s.active_transition?.status);
-    const key=JSON.stringify([s.instance,s.active,n?.eid,n?.url,s.transition_rev,mixing,s.upcoming?.[0]?.url,
+    const key=JSON.stringify([s.instance,s.active,n?.eid,n?.url,n?.row_id,s.transition_rev,mixing,s.upcoming?.[0]?.url,s.upcoming?.[0]?.row_id,
       !!s.queue?.length,!!s.personal_queue?.length,s.crossfade_seconds,s.paused]);
     if(key===lastKey)return;
     if(!lastKey || s.crossfade_seconds!==selected?.secondsSetting)summary();
     lastKey=key;
     following=n?.kind==="playlist" && n.playlist_id===list.id ?
-      list.tracks.findIndex(t=>t.url===n.url):-1;
+      list.tracks.findIndex(t=>sameRow(t,n)):-1;
     if(pinned)return;
     if(!mixing || live?.eid_in!==n?.eid || live?.rev!==s.transition_rev)live=null;
     if(live)return;
@@ -143,7 +144,7 @@ const MixPreview = (() => {
       if(check.signal.aborted||pinned||!list)return;
       const r=data.preview;
       if(!data.ok || r?.eid_in!==n.eid || r.rev!==s.transition_rev || !r.envelope?.length ||
-        r.playlist_out!==list.id || r.url_out!==list.tracks[i].url ||
+        r.playlist_out!==list.id || r.url_out!==list.tracks[i].url || r.row_out!==list.tracks[i].row_id ||
         (S.now?.elapsed||0)>=(r.intro||0)+r.seconds)return show(following);
       live=r;
       show(i,true);
@@ -219,7 +220,7 @@ const MixPreview = (() => {
       (innerWidth>1050 || rail().classList.contains("expanded"));
     const cachedOnly=!play && !(attempt>0 && active);
     const res=await post("/api/cmd",{cmd:play?"play_transition":"mix_preview",pid:list.id,instance:S.instance,index:card.i,
-      from:card.a.url,to:card.b.url,auto:cachedOnly},false,controller.signal);
+      from:card.a.url,to:card.b.url,from_row:card.a.row_id,to_row:card.b.row_id,auto:cachedOnly},false,controller.signal);
     if(controller.signal.aborted||selected!==card)return;
     if(play)pinned=null;
     if(res.cancelled)return;
@@ -277,7 +278,7 @@ const MixPreview = (() => {
       ? " · ≈ "+Math.round(beats/4)+L(" такт."," bars"):"";
     const hint=live||card.eid?null:S.crossfade_seconds===0?L("Умное сведение выключено в настройках.","Smart crossfade is off in settings."):
       !pinned && following===card.i && (S.queue?.length || S.personal_queue?.length ||
-        S.upcoming?.length && S.upcoming[0].url!==card.b.url)
+        S.upcoming?.length && !sameRow(S.upcoming[0],card.b))
         ?L("В очереди есть другие треки. Показана пара из плейлиста.","Other songs are queued. Showing playlist neighbors."):null;
     card.content.replaceChildren(
       label(card.a,r.bpm_out,start!=null?L("Сведение с ","Mix at ")+fmt(start):null),

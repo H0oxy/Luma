@@ -45,6 +45,10 @@ function createWidgetMotion() {
         {opacity:0,translate:dx*1.25+"px 62px",rotate:"315deg"}],930+i*40,delay+65*i);
     });
 
+    if (theme==="neo" || theme==="relic" || theme==="zine") {
+      nocturneMotion(widget,theme,event,old,{effect,reveal,lift,spring,swift});
+      return;
+    }
     if (event === "skip" || event === "enter") {
       changeScene(widget,theme,old,{effect, reveal, lift, smooth, spring, swift, scatter});
       return;

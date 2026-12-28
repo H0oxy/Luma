@@ -100,7 +100,7 @@ impl Engine {
         }
     }
 
-    pub(crate) fn save_airtime_on_exit(&mut self) {
+    pub(crate) fn save_airtime_on_exit(&mut self) -> Result<()> {
         let a = &mut self.airtime;
         if !a.blocked && (a.dirty || a.live()) {
             a.sample(
@@ -109,7 +109,10 @@ impl Engine {
                 now(),
             );
             let (path, rows) = a.snapshot(&self.dir);
-            a.written(store::write_compact_json(&path, &rows).is_ok());
+            let result = store::write_compact_json(&path, &rows);
+            a.written(result.is_ok());
+            result.with_context(|| path.display().to_string())?;
         }
+        Ok(())
     }
 }

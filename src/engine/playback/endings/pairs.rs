@@ -2,11 +2,13 @@
 //! ordered edge of the predicted queue until either end changes.
 use super::*;
 use crate::{
-    audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_preview_with_cues},
+    audio::crossfade::{CueHints, PairInputs, PreparedPair, Reference, render_cached_pair},
     media::Cached,
 };
 use std::sync::Weak;
-use tokio::sync::Semaphore;
+
+mod edge;
+mod lane;
 
 #[derive(PartialEq, Clone)]
 struct Pair {
@@ -42,6 +44,10 @@ impl Pair {
     fn gains(&self, cache: &Cache) -> Option<[f64; 2]> {
         let [a, b] = self.gain_options(cache);
         Some([a?, b?])
+    }
+
+    fn available(&self, cache: &Cache) -> bool {
+        self.gains(cache).is_some() && self.keys.iter().all(|k| cache.file(k).is_some())
     }
 }
 
@@ -136,6 +142,7 @@ struct Retained {
     prepared: Arc<PreparedPair>,
 }
 
+#[derive(Default)]
 pub(super) struct Pairs {
     jobs: Vec<Job>,
     // A small verified history covers quick Next/Previous without pinning
@@ -144,20 +151,7 @@ pub(super) struct Pairs {
     retained: Option<Retained>,
     previous: Option<(Pair, Ready)>,
     live: Option<(u64, [String; 2], Weak<()>)>,
-    lane: Arc<Semaphore>,
-}
-
-impl Default for Pairs {
-    fn default() -> Self {
-        Self {
-            jobs: Vec::new(),
-            recent: Vec::new(),
-            retained: None,
-            previous: None,
-            live: None,
-            lane: Arc::new(Semaphore::new(1)),
-        }
-    }
+    lane: Arc<lane::Lane>,
 }
 
 impl Pairs {
@@ -399,9 +393,13 @@ impl Engine {
             let result = Arc::new(OnceLock::new());
             let attempted = Arc::new(OnceLock::new());
             let alive = Arc::new(());
+            let ready = key.clone();
+            let cache = self.cache.clone();
             let work = prepare_pair(
                 self.cache.clone(),
-                queue.lane.clone(),
+                queue
+                    .lane
+                    .register(&alive, &key.keys[0], move || ready.available(&cache)),
                 key.clone(),
                 attempted.clone(),
                 result.clone(),
@@ -427,6 +425,7 @@ impl Engine {
         // or reorders the queue. They never hold cache files open. Bound
         // retained audio (a retimed overlap may contain several MiB).
         let queue = &mut self.endings.1;
+        queue.lane.reorder(queue.jobs.iter().map(|j| &j.alive));
         queue.recent = previous
             .into_iter()
             .filter(|j| {
@@ -442,20 +441,9 @@ impl Engine {
     }
 }
 
-async fn read(file: Cached, gain: f64, outgoing: bool) -> Option<(Vec<u8>, f64)> {
-    let source = Source {
-        track: file.track,
-        local: Some(file.path),
-        gain,
-        expected: file.seconds,
-    };
-    let mut window = AutoSource::window(source, outgoing, None).await?;
-    Some((window.pcm.take_head(), window.source.expected))
-}
-
 async fn prepare_pair(
     cache: Arc<Cache>,
-    lane: Arc<Semaphore>,
+    ticket: lane::Ticket,
     key: Pair,
     attempted: Arc<OnceLock<Attempt>>,
     result: Arc<OnceLock<Ready>>,
@@ -475,7 +463,15 @@ async fn prepare_pair(
         }
     };
     let (permit, inputs, a, b, slot) = loop {
-        let (left, right) = tokio::join!(wait(&key.keys[0]), wait(&key.keys[1]));
+        let (left, right) = if key.available(&cache) {
+            (true, true)
+        } else {
+            ticket.defer();
+            tokio::select! {
+                _ = ticket.recheck() => continue,
+                both = async { tokio::join!(wait(&key.keys[0]), wait(&key.keys[1])) } => both,
+            }
+        };
         if !left || !right {
             if let (Some(a), Some(b)) = (cache.file(&key.keys[0]), cache.file(&key.keys[1])) {
                 let attempt = Attempt::new(&a, &b, &key, &cache);
@@ -489,8 +485,13 @@ async fn prepare_pair(
         }
         // All prerequisites are ready. No unconditional one-second debounce
         // for cached successors; the single planner and analysis lane bound work.
-        let permit = lane.clone().acquire_owned().await.unwrap();
+        ticket.acquire().await;
         let slot = cache.analysis_slot().await;
+        // A loudness pass can hold every slot while the queue changes.
+        if !ticket.claim() {
+            ticket.defer();
+            continue;
+        }
         // A copy can have been evicted while awaiting the other file or
         // decoder slot. Release both permits and wait for the new copy.
         if let (Some(gains), Some(a), Some(b)) = (
@@ -503,21 +504,24 @@ async fn prepare_pair(
                 files: inputs.files.clone(),
                 gains: inputs.gains.map(Some),
             });
-            break (permit, inputs, a, b, slot);
+            break (ticket, inputs, a, b, slot);
         }
+        ticket.defer();
     };
     let cue_file = b.path.clone();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     let decode = async {
-        let left = read(a, inputs.gains[0], true).await?;
-        let right = read(b, inputs.gains[1], false).await?;
+        let left = edge::outgoing(&permit, a, inputs.gains[0]).await?;
+        let right = edge::Opening::read(b, inputs.gains[1]).await?;
         Some((left, right))
     };
-    let Ok(Some(((tail, duration), (head, span)))) =
-        tokio::time::timeout(Duration::from_secs(30), decode).await
+    let Ok(Some(((tail, duration), opening))) = tokio::time::timeout_at(deadline, decode).await
     else {
         return;
     };
+    let incoming = opening.finish(&permit, &key.keys[1], deadline).await;
     drop(slot);
+    let span = incoming.span;
     let hints = CueHints {
         intro: key.intro,
         outro: key.outro,
@@ -529,16 +533,18 @@ async fn prepare_pair(
     // An in-flight blocking render cannot be aborted. Keep the one-worker
     // permit with it, and publish only to this job's private result cell.
     let _ = tokio::task::spawn_blocking(move || {
-        let _lane = permit;
         if alive.strong_count() == 0 {
             return;
         }
+        let head = incoming.bytes();
         let cues = (hints.deep_entry && hints.reference.is_none() && span >= 45.)
-            .then(|| cue_file.cue_index(&head, inputs.gains[1]))
+            .then(|| cue_file.cue_index(head, inputs.gains[1]))
             .flatten();
         if let Some(plan) =
-            render_preview_with_cues(&tail, &head, duration, hints, [None, None], cues.as_deref())
-            && let Some(prepared) = PreparedPair::new(plan, &tail, &head)
+            render_cached_pair(&tail, head, duration, hints, cues.as_deref(), || {
+                alive.strong_count() > 0
+            })
+            && let Some(prepared) = PreparedPair::new(plan, &tail, head)
             && alive.strong_count() > 0
         {
             let _ = result.set(Ready {
@@ -547,6 +553,9 @@ async fn prepare_pair(
             // Push the new descriptor immediately, without a second
             // decoder, browser poll or speculative playback wake.
             let _ = state.send(());
+        }
+        if alive.strong_count() > 0 {
+            incoming.pass(&permit);
         }
     })
     .await;

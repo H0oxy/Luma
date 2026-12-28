@@ -1,9 +1,11 @@
 //! Two different reasons to preserve a tail. A second instrumental
 //! attack can follow a genuine rest. A fading drum pattern can provide
 //! a measured pulse even when the broad-band envelope has lost it.
-use super::{FRAME, HOP, Landing, Plan, RATE, average, db, energy, ramp};
-use crate::audio::crossfade::render_pair::tone::attack::low;
+#[cfg(test)]
+use super::{FRAME, HOP, Landing, Plan, RATE, attack::low, energy, ramp};
+use super::{average, db};
 
+#[cfg(test)]
 fn rest(input: &[f64]) -> Option<usize> {
     let opening = db(average(input.get(..15)?));
     if opening < -24. {
@@ -23,7 +25,7 @@ fn rest(input: &[f64]) -> Option<usize> {
 
 // Use actual low rises at regular intervals. Do not equate a louder
 // syllable, the largest peak or a single click with a pulse train.
-fn hits(power: &[f64]) -> Vec<usize> {
+pub(super) fn hits(power: &[f64]) -> Vec<usize> {
     let mut list = Vec::<(usize, f64)>::new();
     for i in 8..power.len().saturating_sub(8) {
         let before = db(average(&power[i - 8..i]));
@@ -46,6 +48,7 @@ fn hits(power: &[f64]) -> Vec<usize> {
     list.into_iter().map(|x| x.0).collect()
 }
 
+#[cfg(test)]
 fn next_pulse(hits: &[usize], release: usize, beat: f64) -> Option<usize> {
     hits.iter().copied().find(|&i| {
         (release + 5..=release + 55).contains(&i)
@@ -56,8 +59,9 @@ fn next_pulse(hits: &[usize], release: usize, beat: f64) -> Option<usize> {
     })
 }
 
+#[cfg(test)]
 impl Landing {
-    pub(in crate::audio::crossfade::render_pair) fn bridge(
+    pub(in crate::audio::crossfade) fn bridge(
         &self,
         base: &Plan,
         old: &[u8],

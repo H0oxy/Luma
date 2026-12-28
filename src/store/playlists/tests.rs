@@ -50,6 +50,43 @@ fn interrupted_first_write_retries_only_with_an_empty_directory() -> Result<()> 
 }
 
 #[test]
+fn moving_a_reused_file_during_import_cannot_publish_a_broken_index() -> Result<()> {
+    for replace in [false, true] {
+        let temp = tempdir()?;
+        let mut lib = Library::load(temp.path());
+        let a = lib.active.clone();
+        lib.add(&a, vec![json!({"url":"A"})]);
+        let b = lib.create("B", false, "");
+        let file = temp.path().join("Playlists").join(&lib.files[&a].file);
+        let prepare = |lib: &Library| {
+            let mut snapshot = lib.clone();
+            snapshot
+                .import_list(&b)
+                .unwrap()
+                .insert_import(0, json!({"url":"B"}));
+            snapshot.prepare_import()
+        };
+        let batch = prepare(&lib)?;
+        fs::rename(&file, temp.path().join("moved.json"))?;
+        if replace {
+            fs::write(&file, b"external")?;
+        }
+        assert!(lib.accepts_import(&batch));
+        assert!(lib.publish_import(batch)?.is_none());
+        assert!(lib.get(&b).unwrap().tracks.is_empty());
+        assert!(lib.publish_import(prepare(&lib)?)?.is_some());
+        let disk = Library::load(temp.path());
+        assert!(disk.save_error().is_none(), "{:?}", disk.save_error());
+        assert_eq!(disk.get(&a).unwrap().tracks[0]["url"], "A");
+        assert_eq!(disk.get(&b).unwrap().tracks[0]["url"], "B");
+        if replace {
+            assert_eq!(fs::read(&file)?, b"external");
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn saving_another_playlist_repairs_a_missing_or_replaced_file() -> Result<()> {
     for replaced in [true, false] {
         let temp = tempdir()?;
@@ -88,7 +125,7 @@ fn mix_survives_restart_and_restores_edits_and_cursor_in_place() -> Result<()> {
     let order = vec![0, 3, 1, 4, 2];
     let mixed = order.iter().copied().map(row).collect();
     lib.apply_mix(&pid, mixed, order, "https://example.test/1", false);
-    lib.flush_on_exit();
+    lib.flush_on_exit().unwrap();
     let mut lib = Library::load(temp.path());
     let playlist = lib.get(&pid).unwrap();
     assert_eq!(playlist.pos, 3);
@@ -103,7 +140,7 @@ fn mix_survives_restart_and_restores_edits_and_cursor_in_place() -> Result<()> {
         vec![(2, "https://example.test/4".into(), json!({"duration":123}))],
     );
     lib.restore_order(&pid, "https://example.test/1");
-    lib.flush_on_exit();
+    lib.flush_on_exit().unwrap();
     let lib = Library::load(temp.path());
     assert_eq!(lib.lists.len(), 1);
     let p = lib.get(&pid).unwrap();
@@ -153,7 +190,7 @@ fn check_migration(source: &[u8]) -> Result<()> {
     loaded.set_pos(&active, 17);
     let write = prepare(&loaded, &path)?;
     assert!(write.writes.is_empty());
-    loaded.flush_on_exit();
+    loaded.flush_on_exit()?;
     assert_eq!(Library::load(temp.path()).get(&active).unwrap().pos, 17);
     eprintln!(
         "{} playlists, {} tracks, {} bytes -> {} bytes per position snapshot",
@@ -233,7 +270,7 @@ fn locked_index_keeps_previous_mix_and_cursor_until_retry() -> Result<()> {
     let mixed = vec![song("A"), song("C"), song("B")];
     lib.add(&pid, original.clone());
     lib.set_pos(&pid, 1);
-    lib.flush_on_exit();
+    lib.flush_on_exit()?;
     let previous = dir.join(&lib.files[&pid].file);
     let before = fs::read(&path)?;
     let lock = fs::OpenOptions::new()
@@ -241,7 +278,7 @@ fn locked_index_keeps_previous_mix_and_cursor_until_retry() -> Result<()> {
         .share_mode(1)
         .open(&path)?;
     lib.apply_mix(&pid, mixed.clone(), vec![0, 2, 1], "", false);
-    lib.flush_on_exit();
+    assert!(lib.flush_on_exit().is_err());
     for _ in 0..2 {
         assert!(lib.can_retry());
         assert_eq!(fs::read(&path)?, before);
@@ -336,7 +373,7 @@ fn failed_migration_preserves_the_original_and_missing_tracks_block_writes() -> 
     let mut bad = Library::load(temp.path());
     assert!(bad.save_error().is_some() && !bad.can_retry());
     bad.create("ignored", true, "");
-    bad.flush_on_exit();
+    bad.flush_on_exit()?;
     assert_eq!(fs::read(index)?, saved);
     Ok(())
 }

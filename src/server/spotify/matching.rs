@@ -1,4 +1,4 @@
-//! Match public YouTube search results without using Spotify as an audio source.
+//! Match catalogue credits against enabled recording sources.
 use super::{api::Song, text};
 use crate::{music, store};
 use serde_json::Value;
@@ -163,7 +163,46 @@ pub(super) fn best(song: &Song, hits: Vec<Value>, route: &Value) -> Option<Value
         .map(|(_, hit)| hit)
 }
 
-pub(super) async fn lookup(song: Song, route: &Value) -> Result<Option<Value>, String> {
+pub(super) async fn lookup(
+    song: Song,
+    route: &Value,
+    current: impl Fn() -> bool,
+) -> Result<Option<Value>, String> {
+    if !current() {
+        return Ok(None);
+    }
+    let youtube = music::allow("https://youtube.com", route).is_ok();
+    let soundcloud = music::fallback::enabled(route);
+    let primary = if youtube {
+        search_youtube(&song, route).await
+    } else {
+        Ok(None)
+    };
+    if !soundcloud || matches!(primary, Ok(Some(_))) || !current() {
+        return primary;
+    }
+    let Some(artist) = song.artists.first() else {
+        return primary;
+    };
+    let fallback = music::fallback::lookup_catalog(artist, &song.title, song.seconds, route)
+        .await
+        .map(|hit| hit.map(|track| track.meta))
+        .map_err(|e| e.to_string());
+    after_miss(primary, fallback)
+}
+
+// An empty result is final only if neither enabled source failed.
+fn after_miss(
+    primary: Result<Option<Value>, String>,
+    fallback: Result<Option<Value>, String>,
+) -> Result<Option<Value>, String> {
+    match fallback {
+        Ok(None) => primary,
+        other => other,
+    }
+}
+
+async fn search_youtube(song: &Song, route: &Value) -> Result<Option<Value>, String> {
     let artists = song
         .artists
         .iter()
@@ -182,5 +221,40 @@ pub(super) async fn lookup(song: Song, route: &Value) -> Result<Option<Value>, S
             )
         })?
         .map_err(|err| err.to_string())?;
-    Ok(best(&song, hits, route))
+    Ok(best(song, hits, route))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_match_can_resolve_a_failed_catalogue_lookup() {
+        let failed = Err("offline".to_owned());
+        let found = Ok(Some(serde_json::json!({"url":"test"})));
+        assert_eq!(after_miss(failed.clone(), Ok(None)), failed);
+        assert_eq!(after_miss(Ok(None), failed.clone()), failed);
+        assert_eq!(after_miss(failed.clone(), failed.clone()), failed);
+        assert_eq!(after_miss(failed, found.clone()), found);
+        assert_eq!(after_miss(Ok(None), Ok(None)), Ok(None));
+    }
+
+    #[tokio::test]
+    async fn unsearchable_catalog_entries_are_skips_in_soundcloud_only_imports() {
+        let route = serde_json::json!({"music_sites":["soundcloud.com"]});
+        for (artists, title) in [
+            (vec!["A".into()], "a".repeat(299)),
+            (vec!["A".into()], "…".into()),
+            (vec!["…".into()], "Radio Edit".into()),
+            (vec![], "Night".into()),
+        ] {
+            let song = Song {
+                id: "1".into(),
+                artists,
+                title,
+                seconds: 180.,
+            };
+            assert!(lookup(song, &route, || true).await.unwrap().is_none());
+        }
+    }
 }

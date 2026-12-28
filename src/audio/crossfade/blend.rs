@@ -2,6 +2,9 @@
 use super::RATE;
 use serde_json::{Value, json};
 
+#[cfg(test)]
+mod opening;
+
 #[derive(Clone, Copy)]
 pub(super) enum Style {
     Drums { beats: usize },
@@ -203,6 +206,8 @@ impl Filter {
 
 #[derive(Clone)]
 pub(super) struct Sweep {
+    #[cfg(test)]
+    opening: Option<Box<opening::Opening>>,
     points: Vec<[f32; 2]>,
     highpass: [bool; 2],
     state: [[f32; 2]; 2],
@@ -226,6 +231,8 @@ impl Sweep {
             })
             .collect();
         Self {
+            #[cfg(test)]
+            opening: None,
             points,
             highpass: [false; 2],
             state: [[0.; 2]; 2],
@@ -281,6 +288,8 @@ impl Sweep {
             })
             .collect();
         Self {
+            #[cfg(test)]
+            opening: None,
             points,
             highpass,
             state: [[0.; 2]; 2],
@@ -311,6 +320,11 @@ impl Sweep {
         let wet = self.direct_cutoff.map_or(amount.abs(), |strength| {
             strength * smooth(amount.abs() / (0.18 * strength))
         });
+        #[cfg(test)]
+        let wet = match &mut self.opening {
+            Some(gate) => gate.limit(at as f32 + frac, ch, side, wet, remove),
+            None => wet,
+        };
         pair[side] -= wet * remove;
         pair
     }

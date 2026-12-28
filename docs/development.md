@@ -15,11 +15,11 @@ Run `build.bat` for the portable folder and ZIP or `build_installer.bat` to also
 
 Use the packaging scripts for public builds. They remap the checkout, home directory and custom Cargo home in compiler diagnostics. Before publishing, verify that the executable contains no local profile paths and that the archive contains no user data.
 
-The portable ZIP contains an explicit list of four executables and the standalone `guide/Гайд.html` next to the player. Keep the guide self-contained and save `build.ps1` as UTF-8 with BOM for Windows PowerShell 5.1. The portable test compares the extracted guide with its source.
+The portable ZIP contains the player, FFmpeg, Deno, the yt-dlp Windows bundle (including `tools/_internal`) and the standalone `Гайд.html` next to the player. Keep the guide self-contained and save `build.ps1` as UTF-8 with BOM for Windows PowerShell 5.1. The portable test compares the extracted guide with its source.
 
 The icon source is `assets/cp-player.png`. The Windows SDK resource compiler embeds `assets/cp-player.ico` as resource 101 via `build.rs`. Keep the 16 through 256 px representations when replacing the artwork. The tray loads the resource at the system small icon size. Inno Setup uses the same ICO.
 
-The build script verifies the pinned standalone Windows yt-dlp executable against its SHA-256 digest. It downloads the release from GitHub if missing. For offline packaging, place the verified executable under `build/rust-tools/yt-dlp.exe` and populate the Cargo cache first. Put standalone `ffmpeg.exe` and `deno.exe` there or install them on PATH. Only the four executables are included in the installer.
+The build script verifies the SHA-256 digest of the pinned yt-dlp Windows ZIP. It downloads the release from GitHub if missing. For offline packaging, cache the archive at `build/rust-tools/yt-dlp_2026.12.12_win.zip` and populate the Cargo cache first. Put standalone `ffmpeg.exe` and `deno.exe` in the same directory or install them on PATH. Keep the generated yt-dlp file list and its runtime files together when building the installer.
 
 ## GitHub release notes
 
@@ -35,12 +35,14 @@ Run the following checks from the project root.
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
-node --test tests/web.test.cjs tests/spotify.test.cjs
+node --test tests/web.test.cjs tests/spotify.test.cjs tests/gallery.test.cjs
 .\build_installer.bat
 cargo test --locked -- --include-ignored
 ```
 
 For a low-load Rust run, use `cargo test --locked --jobs 1 -- --test-threads=1`. The two options limit compilation and test execution separately.
+
+Run the standalone offline comparison fixtures with `python -B -m unittest discover -s tests/crossfade_audit` in an environment with NumPy and SciPy.
 
 The Node tests run the embedded panel, widget and Spotify scripts against local fixtures without npm packages. Node is only required for this developer check.
 
@@ -70,3 +72,4 @@ test reads the installed user's library.
 - `src/server.rs` and `src/store.rs` implement the loopback API, validation and persistent data.
 - `src/twitch.rs` and `src/twitch/` implement OAuth, Helix and EventSub. `redemptions.rs` handles pending purchase decisions, confirmations and reconnect recovery.
 - `web/panel.html` and `web/widget.html` are compiled into the binary with `include_str!`. The panel header and favicon share `web/icon.png`, a 96 px copy of the icon served at `/icon.png`. Rebuild after changing any of these files.
+- `web/designs/live.js` mounts the OBS designs shared by the dock, settings and viewer. Keep the options in `web/panel.html` and accepted theme IDs in `src/store.rs` in sync. Thorns (`thorns`, `thorns_ink`), Shards (`shards`) and Zine (`zine`) use `nocturne.js` and `nocturne.css`. The server embeds the two decorations from `ornaments.png`. Shards uses stills from the shared video during a transition.

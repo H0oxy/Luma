@@ -4,7 +4,8 @@
 use super::{FRAME, Plan, RATE, release, strategy};
 use crate::audio::crossfade::blend::{Filter, Sweep};
 
-pub(super) mod attack;
+pub(super) use release::attack;
+pub(super) mod exchange;
 mod tests;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -254,7 +255,7 @@ fn remove_sweep(p: &mut Plan) -> Option<()> {
 
 // Report the actual relative crossover of the resulting automation.
 // The measured source attack and the nominal probe center can both differ.
-fn record_crossing(p: &mut Plan) {
+pub(in crate::audio::crossfade) fn record_crossing(p: &mut Plan) {
     let signed = |[a, b, x, y]: [f32; 4]| x / a.max(1e-6) - y / b.max(1e-6);
     for (i, pair) in p.curve.windows(2).enumerate() {
         let u = signed(pair[0]);

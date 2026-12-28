@@ -1,5 +1,10 @@
-//! Unanalysed handoffs for viewer requests and other automatic transitions.
+//! Immediate handoffs for manual navigation and priority requests.
 use super::*;
+
+pub(crate) enum Switch {
+    Priority,
+    Manual { allow_stream: bool },
+}
 
 #[derive(Clone, Copy, Default)]
 pub(in crate::audio) struct Edges {
@@ -7,9 +12,27 @@ pub(in crate::audio) struct Edges {
     attack: u64,
     release: u64,
     end: u64,
+    interrupted: Option<[i16; 2]>,
 }
 
 impl Edges {
+    pub(super) fn outgoing(self, mut frame: [i16; 2], at: u64) -> [i16; 2] {
+        // Join from the last delivered stereo value, never from another
+        // track's queued samples. Apply the existing edge envelope once.
+        const JOIN: u64 = RATE as u64 / 200;
+        if at < JOIN
+            && let Some(last) = self.interrupted
+        {
+            let t = at as f32 / JOIN as f32;
+            let w = t * t * (3. - 2. * t);
+            frame = std::array::from_fn(|ch| {
+                let a = f32::from(last[ch]);
+                (a + w * (f32::from(frame[ch]) - a)).round() as i16
+            });
+        }
+        self.apply(frame, at)
+    }
+
     pub(super) fn release_started(self, frames: u64) -> bool {
         self.release > self.end.saturating_sub(frames + self.offset)
     }
@@ -47,6 +70,18 @@ impl Playback {
         self.buffers.lock().edges.attack > 0
     }
 
+    #[cfg(test)]
+    pub(crate) fn recent_peaks(&self) -> [u16; 2] {
+        let b = self.buffers.lock();
+        std::array::from_fn(|ch| {
+            b.tail
+                .iter()
+                .map(|f| f[ch].unsigned_abs())
+                .max()
+                .unwrap_or(0)
+        })
+    }
+
     // A priority request can interrupt a personal track before its natural
     // end. Transfer queued frames only after the new decoder is ready.
     pub(crate) fn priority_fade(
@@ -55,22 +90,22 @@ impl Playback {
         duration: f64,
         incoming: Option<&LiveGain>,
     ) -> Option<Fade> {
-        self.priority_fade_checked(ms, duration, incoming, false, None)
+        self.switch_fade(ms, duration, incoming, Switch::Priority, None)
     }
 
-    pub(crate) fn priority_fade_checked(
+    pub(crate) fn switch_fade(
         &self,
         ms: u64,
         duration: f64,
         incoming: Option<&LiveGain>,
-        allow_stream_overlap: bool,
+        switch: Switch,
         smart_head: Option<&[u8]>,
     ) -> Option<Fade> {
         if ms == 0 || !self.live() {
             return None;
         }
         let mut b = self.buffers.lock();
-        if b.stream_required && !allow_stream_overlap
+        if b.stream_required && !matches!(switch, Switch::Manual { allow_stream: true })
             || b.failure.is_some()
             || b.warning.is_some()
             || b.live_gain
@@ -85,7 +120,8 @@ impl Playback {
             count = count.min((duration * RATE as f64 / 3.) as usize);
         }
         let mixing = b.fade.as_ref().is_some_and(|f| !f.done());
-        if mixing {
+        let carry_mix = mixing && matches!(switch, Switch::Priority);
+        if carry_mix {
             count = count.min(RATE * 15 / 100);
         }
         let mut plan = Plan::plain(count)?;
@@ -124,9 +160,10 @@ impl Playback {
         let mut pcm = std::mem::take(&mut b.pcm);
         pcm.truncate(count * FRAME);
         let mut gain = b.live_gain.take();
+        let mut edges = b.edges.advanced(b.frames);
         // Freeze at most 150 ms of the actual mix. Do this before ducking
         // and volume, with no third decoder or nested mixer in the callback.
-        if mixing {
+        if carry_mix {
             let live = gain.take();
             let mut level = live.as_ref().map(|g| g.0.lock());
             let mut blend = b.fade.as_mut().unwrap().block();
@@ -140,11 +177,18 @@ impl Playback {
                 frame[..2].copy_from_slice(&left.to_le_bytes());
                 frame[2..].copy_from_slice(&right.to_le_bytes());
             }
+        } else if mixing {
+            edges.interrupted = if b.padded {
+                Some([0; 2])
+            } else {
+                b.tail.back().copied()
+            };
+            b.fade = None;
         }
         Some(Fade {
             pcm,
             gain,
-            edges: b.edges.advanced(b.frames),
+            edges,
             index: 0,
             advance: 0,
             frames: count,

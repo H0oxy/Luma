@@ -585,6 +585,9 @@ pub(crate) struct Plan {
     pub(super) recovery: usize,
     pub(super) trailing: usize,
     pub(super) leading: usize,
+    // A nontechnical skip belongs to this mix. On a missed handoff only
+    // this much independently verified padding may be removed from A.
+    pub(super) missed_padding: Option<usize>,
     pub(super) curve: Vec<[f32; 4]>,
     pub(super) sweep: Option<super::blend::Sweep>,
     pub(super) processing: super::strategy::Processing,
@@ -630,6 +633,7 @@ impl Plan {
             retimed: None,
             trailing: 0,
             leading: 0,
+            missed_padding: None,
             info: json!({"simple":true,"style":"plain","curve":"auto","bass":false,"intro":0.,"matched":false}),
         })
     }
@@ -915,6 +919,7 @@ impl Plan {
             retimed,
             trailing,
             leading,
+            missed_padding: None,
             curve,
             info,
         })

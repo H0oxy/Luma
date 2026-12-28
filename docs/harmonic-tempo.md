@@ -60,13 +60,8 @@ within 1.5 pulses per minute. Fold rates above 200 down one octave.
 Use the result only as a track-wide estimate for ordering. Never change
 the edge tempos, imply a matched beat or move a cue on this evidence.
 
-**Verification.** One local M4A with quiet ends had a strong internal
-pulse around 315.8 events per minute in an independent whole-file
-check. Both the native reader and the playback capture returned 158 BPM
-with no edge pulse. The reference screenshot listed 190 BPM. The
-recordings may be different edits. Tests also cover an abrupt change
-in the middle, a flat passage, partial packets, restart and range-only
-analysis.
+Tests cover a tempo change in the middle, a flat passage, partial packets,
+restart and range-only analysis.
 
 ## Updating cached measurements
 
@@ -98,12 +93,6 @@ the anchor. The usual refinement and directed edge costs decide whether
 to keep a change. Preserve the fixed prefix and the relative order of
 identical profiles. The extra passes are skipped on longer playlists.
 
-In the 30-recording check this lowered the total edge cost by 12.8%.
-Of 27 joins with both local tempos known, two exceeded 8% drift after
-the extra routes, down from four. Six had a level gap of at least 6 dB,
-up from five. Every gain in one measure can involve a trade-off in
-another. The test measures the sort, before the actual crossfade.
-
 ## Long lists
 
 The boundary search can examine at most 64 difficult joins at once.
@@ -112,18 +101,6 @@ were not among the first candidates. Run the existing insertion, window,
 exchange and reconnection steps once more without another greedy search.
 The first track and the protected opening pair remain fixed. Shorter
 lists keep the original pass count.
-
-On a separate deterministic sample of the same 805 cached profiles,
-count the [flagged joins](harmonic.md#verification) before and after the
-extra pass. Include only transitions with measurements at both edges.
-The estimated cost fell in all 15 long runs. The shorter control runs
-were unchanged. The runs overlap and do not represent listener ratings.
-
-| Runs × songs | One pass | Final | Total estimated cost change |
-|---|---:|---:|---:|
-| 20 × 100 | 245/1605 | 245/1605 | 0% |
-| 10 × 424 | 268/3388 | 238/3383 | −3.26% |
-| 5 × 805 | 228/3272 | 178/3257 | −5.29% |
 
 ## Reopening a saved mix
 
@@ -158,16 +135,6 @@ Regression tests cover two restarts across a ranking upgrade with one
 unmeasured row, edits, a site change, ties after a ranking upgrade and
 a second list using saved measurements while the scanner is busy.
 
-The Windows portable check used anonymized copies of two enabled
-version 2 lists with 456 and 448 songs. The local server logged no media
-requests. Both lists reported full progress at the first response on
-each of two launches. There were 452 and 411 usable measurements.
-The first refresh, the two toggles and the second launch produced
-identical sequences. Disabling restored the original slots each time.
-Using the same edge criteria as above, flagged joins changed from
-16/295 to 12/312 and from 72/362 to 44/362. The denominator varies
-because different neighbours can have both edge measurements.
-
 ## Verification
 
 The shared detector tests cover dotted accents, half time, short runs,
@@ -176,21 +143,3 @@ tests keep unrelated pulses on opposite ends separate. The persistence
 test `cached_tempo_is_usable_until_one_complete_playback_upgrades_it`
 loads an earlier row, completes a playback and verifies the updated
 measurement after a second restart.
-
-A separate local check decoded 30 user-supplied recordings from the
-15 example pairs. Compare integer BPM to the values on the supplied
-screenshots within 1%, accepting half and double time. For each pair
-the relevant edges are the first track's ending and the second track's
-opening. A missing value does not count as a match.
-
-| Measurement | Previous detector | Current detector |
-| --- | ---: | ---: |
-| Track tempo | 22 / 30 | 29 / 30 |
-| Relevant edge | 23 / 30 | 29 / 30 |
-| All edges | 46 / 60 | 57 / 60 |
-
-Both ends of one file were uncertain. Its interior estimate differs
-from the screenshot as described above. One other edge differed by
-slightly more than 1%. The files came from multiple providers and can
-differ from the editions in the screenshots. This is a development
-comparison. Agreement does not demonstrate exact beat alignment.

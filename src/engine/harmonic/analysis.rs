@@ -172,6 +172,24 @@ impl Profile {
         track
     }
 
+    // Jam has a relevant default already. Only use measured, steady local
+    // pulses on the two facing edges. A whole-song BPM alone is ambiguous.
+    pub(super) fn jam_cost(self, next: Self) -> Option<(f32, bool)> {
+        let (a, b) = (self.tail?, next.head?);
+        let (outgoing, incoming) = (a.shape?, b.shape?);
+        if self.measurement_version != MEASUREMENT_VERSION
+            || next.measurement_version != MEASUREMENT_VERSION
+            || !outgoing.steady
+            || !incoming.steady
+            || self.outro.is_none()
+            || next.intro.is_none()
+        {
+            return None;
+        }
+        let (grid, _) = outgoing.direct_fit(incoming, Some((a.bpm?, b.bpm?)));
+        Some((self.penalty(next), grid >= 1.))
+    }
+
     fn penalty(self, next: Self) -> f32 {
         // Support half/double time. Relative major/minor and adjacent
         // fifths are closer than more distant keys on the Camelot wheel.

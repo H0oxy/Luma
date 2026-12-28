@@ -55,12 +55,13 @@ pub(crate) fn render_preview_with_cues(
         .max(hints.outro + limit + 6.)
         .max(hints.reference.map_or(0., |r| r.reserve()));
     let tail_bytes = ((reserve + 1.) * RATE as f64) as usize * FRAME;
+    let length = ((duration * RATE as f64).round() as usize).max(tail.len() / FRAME);
+    let decoded = tail;
+    let (warmup, tail) = tail.split_at(tail.len().saturating_sub(tail_bytes));
     let lookahead = budget
         .min(HEAD_SECONDS)
         .max(hints.reference.map_or(0., |r| r.head()))
         .max((hints.intro + limit).min(hints.incoming_seconds - 1.25));
-    let length = ((duration * RATE as f64).round() as usize).max(tail.len() / FRAME);
-    let (warmup, tail) = tail.split_at(tail.len().saturating_sub(tail_bytes));
     // Prime the isolated meter on the available music before the analysis
     // window. A saved gain is already applied in the decoder.
     let [mut out, input] = live.map(|gain| gain.map(|_| Level::default()));
@@ -99,7 +100,9 @@ pub(crate) fn render_preview_with_cues(
         let base_harmony = has_candidates
             .then(|| super::analysis::dj::cue_harmony(&plan, tail, head))
             .flatten();
+        let original_leading = plan.leading;
         let prepare = |mut p: Plan, base_harmony: Option<f32>| {
+            cues.mark_cut(original_leading, &mut p);
             super::strategy::arrange(&mut p, tail, head);
             super::dynamics::adapt(&mut p, tail, head, None, None);
             if p.info.get("vocal_after").is_none() {
@@ -118,26 +121,36 @@ pub(crate) fn render_preview_with_cues(
         let candidates = candidates
             .into_iter()
             .filter_map(|p| prepare(p, base_harmony));
+        // A follow-up must account for the complete loss across both choices.
+        let mut kept_opening = false;
         if has_candidates
             && let Some(selected) =
                 super::strategy::best_pickup(&plan, candidates, tail, head, &levels)
         {
-            plan = selected;
+            if cues.keeps_foreground(original_leading, &selected) {
+                plan = selected;
+            } else {
+                // A veto retains the incumbent, including its original cue.
+                kept_opening = true;
+            }
         }
         // Keep the incumbent search and its confirmed rhythm first. Compare
         // one distinct later event against that actual winner, not against
         // an already discarded plan. No additional decode or playlist scan.
-        if let Some(extra) = cues.later_candidate(
-            &plan,
-            tail,
-            head,
-            (max, length, hints.incoming_seconds),
-            &tested,
-        ) {
+        if !kept_opening
+            && let Some(extra) = cues.later_candidate(
+                &plan,
+                tail,
+                head,
+                (max, length, hints.incoming_seconds),
+                &tested,
+            )
+        {
             let harmony = super::analysis::dj::cue_harmony(&plan, tail, head);
             if let Some(extra) = prepare(extra, harmony)
                 && let Some(selected) =
                     super::strategy::best_pickup(&plan, std::iter::once(extra), tail, head, &levels)
+                && cues.keeps_foreground(original_leading, &selected)
             {
                 plan = selected;
             }
@@ -147,6 +160,26 @@ pub(crate) fn render_preview_with_cues(
         }
     }
     super::strategy::foreground_release(&mut plan, tail, head, &(out.clone(), input.clone()));
+    // The late-standby emergency fade can start in silence when only the
+    // normal preview was empty. Move that same plain fade to the confirmed
+    // end without reopening the search, changing B, or cutting through A.
+    let available = &decoded[decoded.len().saturating_sub(48 * RATE * FRAME)..];
+    let tail = if !hints.preserve_edges
+        && hints.reference.is_none()
+        && live.iter().all(Option::is_none)
+        && plan.target() * FRAME == tail.len()
+        && plan.frames <= 2 * RATE
+        && plan.retimed.is_none()
+        && plan.info["style"] == "plain"
+        && let Some(safe) = super::ending::hidden_ending(available, tail_bytes)
+        && plan.source_frames() <= length.saturating_sub(safe) / 3
+    {
+        plan.trailing = safe;
+        plan.info["outro"] = (safe as f64 / RATE as f64).into();
+        available
+    } else {
+        tail
+    };
     // Drawing consumes a copy of the tempo-corrected tail. Keep the
     // original plan for the main player's exact first mixed frame.
     plan.info = render(plan.clone(), tail, head, length)?;
@@ -279,6 +312,61 @@ fn bands<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn long_silence_keeps_the_last_music_in_the_prepared_graph_and_seek() {
+        let mut tail = [8000i16.to_le_bytes(), [0; 2]].concat().repeat(14 * RATE);
+        let quiet = 3142 * (RATE / 100);
+        tail.resize(tail.len() + quiet * FRAME, 0);
+        let head = [[0; 2], 8000i16.to_le_bytes()].concat().repeat(20 * RATE);
+        let hints = CueHints {
+            incoming_seconds: 180.,
+            deep_entry: true,
+            ..Default::default()
+        };
+        let plan = render_preview_with_cues(&tail, &head, 180., hints, [None, None], None).unwrap();
+        assert_eq!(plan.trailing, quiet - 4 * (RATE / 100));
+        assert!(plan.target() > quiet);
+        let join = (plan.info["join"].as_f64().unwrap() * RATE as f64).round() as usize;
+        assert_eq!(join + plan.target(), 180 * RATE);
+        assert_eq!(plan.info["waveform"][0].as_array().unwrap().len(), 640);
+        let ready = super::super::PreparedPair::new(plan, &tail, &head).unwrap();
+        let start = tail.len() - (ready.plan.target() + RATE / 2) * FRAME;
+        assert!(
+            ready
+                .reuse_after_seek(&tail[start..], &head, 180., 180., None)
+                .is_some()
+        );
+        assert!(
+            ready
+                .reuse_after_seek(&tail[start + FRAME..], &head, 180., 180., None)
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn expanding_the_view_cannot_trim_a_soft_return_or_a_protected_edge() {
+        let body = [8000i16.to_le_bytes(), [0; 2]].concat().repeat(14 * RATE);
+        let mut tail = body.clone();
+        tail.resize(tail.len() + 3 * RATE / 10 * FRAME, 0);
+        tail.extend([[0; 2], 18i16.to_le_bytes()].concat().repeat(RATE / 10));
+        tail.resize(tail.len() + 31 * RATE * FRAME, 0);
+        let head = [vec![0; RATE * FRAME], body].concat();
+        for preserve_edges in [false, true] {
+            let hints = CueHints {
+                incoming_seconds: 180.,
+                preserve_edges,
+                ..Default::default()
+            };
+            let plan = render_preview(&tail, &head, 180., hints, [None, None]).unwrap();
+            if preserve_edges {
+                assert_eq!((plan.leading, plan.trailing), (0, 0));
+            } else {
+                assert_eq!(plan.trailing, 31 * RATE - 4 * (RATE / 100));
+                assert_eq!(plan.leading, RATE - 4 * (RATE / 100));
+            }
+        }
+    }
 
     #[test]
     fn stereo_cues_and_waveforms_follow_the_playable_clip() {

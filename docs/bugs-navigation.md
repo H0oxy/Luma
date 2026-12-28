@@ -49,18 +49,17 @@ block saving after switching the control off. Fill missing sections from
 defaults, keep saved commands and clear invalid hidden values. Web fixtures
 exercise the old profile format and the resulting save request.
 
-## Earlier audit records
+## Old results and hidden controls
 
-The December 20 report describes commit `6675d74`. Its 42 numbered items
-are grouped in the [0.7.3 follow-up](bugs.md#073-audit-follow-up).
-The [latency notes](latency.md) record the request measurements.
-The [December 25 report](audit-2026-12-25.md) describes the Twitch fixes
-and a remaining write durability concern. The
-[payment follow-up](bugs-requests-recovery.md) covers the new file sync
-and its limits. See also the [0.7.1 review](review-fixes.md),
-[0.8.1 fixes](audit-fixes-luma.md) and [0.8.3 notes](bugs-0.8.3.md).
+Deleting the open playlist from another panel left search controls for
+the old ID. Switching during a pending text lookup could also disable the
+new list's add button. Reset the editor, cancel only its text lookup and
+ignore a late response. A pending Jam start similarly checks that its
+original dialog still owns the button.
 
-On the original checkout, two parallel Rust runs terminated with Windows
-codes 0xc0000409 and 0xc0000005. The cause was not isolated. Use the
-[low-load test command](development.md#verification) for the serial check.
-The local tests do not certify live services, device output or package contents.
+The expansion slider could jump to the last saved value during a second
+drag. Release only the current gesture. The Pulse Glass preview now
+follows the drawing state and paused cards take queue changes immediately.
+Opening broadcast history skips hidden order rows until the user returns.
+The [browser checks](audit-integrated-playback.md) cover stale responses,
+timing, both queue positions and the number of hidden history reads.

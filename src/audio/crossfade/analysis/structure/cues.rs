@@ -47,6 +47,7 @@ pub(crate) struct CueIndex {
     points: Vec<(usize, Kind, f32, usize)>,
     energy_points: Vec<(usize, Kind, f32)>,
     protected: usize,
+    foreground: lead::Foreground,
     first_lead: Option<usize>,
 }
 
@@ -132,7 +133,7 @@ impl CueIndex {
         if unique.is_empty() && energy_points.is_empty() {
             return None;
         }
-        let protected = lead::protected_prefix(&edge);
+        let (protected, foreground) = lead::protected_prefix(&edge);
         #[cfg(test)]
         if std::env::var_os("LUMA_CUE_TRACE").is_some() {
             println!(
@@ -154,6 +155,7 @@ impl CueIndex {
             points: unique,
             energy_points,
             protected,
+            foreground,
             first_lead,
         })
     }
@@ -218,6 +220,43 @@ impl CueIndex {
             && self.levels[at..end]
                 .chunks(100)
                 .all(|part| rms(part) > 0.65 * body)
+    }
+
+    // Both rounds are evaluated against the same physical entrance. A
+    // small second move must not clear the first cut's level protection.
+    pub(in crate::audio::crossfade) fn mark_cut(&self, original_leading: usize, plan: &mut Plan) {
+        let skip = plan.leading.saturating_sub(self.quiet) / HOP;
+        if skip > self.protected && plan.leading > original_leading + RATE / 10 {
+            plan.info["cue_quiet_entry"] = true.into();
+        }
+    }
+
+    // Check only the winning additional cut. Discarding a losing suggestion
+    // earlier could put a different, longer cut into the candidate budget.
+    pub(in crate::audio::crossfade) fn keeps_foreground(
+        &self,
+        original_leading: usize,
+        selected: &Plan,
+    ) -> bool {
+        if selected.info["cue_quiet_entry"] != true || selected.leading <= original_leading {
+            return true;
+        }
+        let start = original_leading
+            .saturating_sub(self.quiet)
+            .div_ceil(HOP)
+            .max(self.protected);
+        let skip = selected.leading.saturating_sub(self.quiet) / HOP;
+        if skip.saturating_sub(start) < 200 {
+            return true;
+        }
+        let Some(cue) = selected.info["cue_at"].as_f64() else {
+            return false;
+        };
+        let frame = (cue * RATE as f64).round() as usize;
+        let at = frame.saturating_sub(self.quiet) / HOP;
+        at >= skip
+            && at.saturating_add(200) <= self.levels.len()
+            && !self.foreground.sustained(&self.levels, start, skip, at)
     }
 
     pub(in crate::audio::crossfade) fn candidates(
@@ -624,9 +663,6 @@ impl CueIndex {
             if cut > 0 {
                 plan.info["rhythmic_exit"] = true.into();
             }
-            if skip > self.protected && plan.leading > base.leading + RATE / 10 {
-                plan.info["cue_quiet_entry"] = true.into();
-            }
             plan.info["entry_section"] = kind.name().into();
             plan.info["cue_at"] = ((self.quiet + y * HOP) as f64 / RATE as f64).into();
             selected.push(plan);
@@ -764,9 +800,6 @@ impl CueIndex {
             plan.trailing += base.trailing;
             plan.info["outro"] = (plan.trailing as f64 / RATE as f64).into();
             plan.info["musical_entry"] = true.into();
-            if skip > self.protected && plan.leading > base.leading + RATE / 10 {
-                plan.info["cue_quiet_entry"] = true.into();
-            }
             plan.info["entry_section"] = kind.name().into();
             plan.info["cue_at"] = ((self.quiet + at * HOP) as f64 / RATE as f64).into();
             previous = Some(at);
@@ -1071,6 +1104,7 @@ mod tests {
             points: vec![],
             energy_points: vec![],
             protected: 0,
+            foreground: lead::Foreground::default(),
             first_lead: None,
         };
         assert!(index.can_skip_prefix(2650, 2800, 50.));

@@ -2,8 +2,8 @@
 use super::valid_id;
 use crate::i18n::text;
 use reqwest::StatusCode;
-use serde::Serialize;
-use serde_json::Value;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
 
 mod authorization;
 #[cfg(test)]
@@ -11,7 +11,7 @@ mod tests;
 
 pub(super) use authorization::Api;
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Song {
     pub id: String,
     pub title: String,
@@ -19,7 +19,7 @@ pub(super) struct Song {
     pub seconds: f64,
 }
 
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub(super) struct Playlist {
     pub title: String,
     pub songs: Vec<Song>,
@@ -152,9 +152,60 @@ fn song(item: &Value) -> Option<Song> {
     })
 }
 
-pub(super) const MAX_ITEMS: usize = 500;
-
 impl Api {
+    pub(in crate::server::spotify) async fn library(
+        &self,
+        offset: u64,
+    ) -> Result<Value, CatalogError> {
+        let generation = self.session();
+        let page = self
+            .get(
+                generation,
+                "me/playlists",
+                &[("limit", "50"), ("offset", &offset.to_string())],
+            )
+            .await?;
+        let items = page["items"].as_array().ok_or_else(malformed)?;
+        let total = page["total"].as_u64().ok_or_else(malformed)?;
+        let next = offset.saturating_add(items.len() as u64);
+        if page["offset"].as_u64() != Some(offset)
+            || next > total
+            || (items.is_empty() && offset < total)
+        {
+            return Err(malformed().into());
+        }
+        let lists: Vec<_> = items.iter().filter_map(|row| {
+            let id = row["id"].as_str().filter(|s|valid_id(s))?;
+            Some(json!({"title":name(row)?, "url":format!("https://open.spotify.com/playlist/{id}"),
+                "count":row["items"]["total"].as_u64().or_else(||row["tracks"]["total"].as_u64())}))
+        }).collect();
+        let mut result =
+            json!({"service":"spotify","lists":lists, "next":(next < total).then_some(next)});
+        if offset == 0
+            && self.status()["library_access"] == true
+            && let Ok(liked) = self.get(generation, "me/tracks", &[("limit", "1")]).await
+        {
+            result["liked_count"] = liked["total"].as_u64().into();
+        }
+        // Counting likes is optional, but a rejected grant invalidates the whole page.
+        self.check_session(generation)?;
+        Ok(result)
+    }
+    pub(in crate::server::spotify) async fn liked(
+        &self,
+        generation: u64,
+    ) -> Result<Playlist, String> {
+        self.pages(
+            generation,
+            text("Мне нравится", "Liked Songs").into(),
+            "me/tracks",
+            Value::Null,
+            false,
+        )
+        .await
+        .map_err(|e| e.reason)
+    }
+
     pub(in crate::server::spotify) async fn search(
         &self,
         query: &str,
@@ -224,15 +275,33 @@ impl Api {
         let subpath = if album { "tracks" } else { "items" };
         // Reuse a complete first page when present. Construct every subsequent URL
         // locally so the bearer token never follows a link from an API response.
-        let mut page = metadata[subpath].take();
+        self.pages(
+            generation,
+            title,
+            &format!("{path}/{subpath}"),
+            metadata[subpath].take(),
+            album,
+        )
+        .await
+    }
+
+    async fn pages(
+        &self,
+        generation: u64,
+        title: String,
+        path: &str,
+        mut page: Value,
+        album: bool,
+    ) -> Result<Playlist, CatalogError> {
         let mut songs = Vec::new();
         let mut offset = 0;
+        let mut expected = None;
         loop {
             if !page["items"].is_array() {
                 page = self
                     .get(
                         generation,
-                        &format!("{path}/{subpath}"),
+                        path,
                         &[("limit", "50"), ("offset", &offset.to_string())],
                     )
                     .await?;
@@ -242,10 +311,14 @@ impl Api {
             }
             let items = page["items"].as_array().ok_or_else(malformed)?;
             let total = page["total"].as_u64().ok_or_else(malformed)? as usize;
-            if items.is_empty() && offset < total {
+            // A changing total can otherwise keep pagination running forever.
+            if expected.get_or_insert(total) != &total
+                || offset + items.len() > total
+                || (items.is_empty() && offset < total)
+            {
                 return Err(malformed().into());
             }
-            for item in items.iter().take(MAX_ITEMS - offset) {
+            for item in items {
                 if item["is_local"] == true {
                     continue;
                 }
@@ -259,7 +332,7 @@ impl Api {
                 }
             }
             offset += items.len();
-            if offset >= total || offset >= MAX_ITEMS {
+            if offset >= total {
                 return Ok(Playlist {
                     title,
                     skipped: total.saturating_sub(songs.len()),

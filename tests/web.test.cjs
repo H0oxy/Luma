@@ -67,7 +67,8 @@ async function page(name, data, globals = {}) {
     clearTimeout(id) { timers.delete(id); }, setInterval() {}, clearInterval() {},
     async fetch(path, options) {
       if (options.body) posts.push(JSON.parse(options.body));
-      const result = data[path];
+      // Reuse the same playback fixture for the widget and the panel.
+      const result = data[path === "/api/widget-state" ? "/api/state" : path];
       if (result === undefined) throw Error("offline");
       return {ok: true, json: async () => result};
     },
@@ -83,6 +84,20 @@ async function page(name, data, globals = {}) {
   await new Promise(resolve => setImmediate(resolve));
   return {get, timers, posts, tick: context.tick, run: expr => vm.runInContext(expr, context)};
 }
+
+test("widget starts and polls with the compact state and resumes at its order cursor", async () => {
+  const calls=[];
+  const {run,tick}=await page("widget",{},{
+    async fetch(path) {
+      calls.push(path);
+      return {ok:true,json:async()=>({instance:7,widget:"cover",orders_seq:42,now:null})};
+    }
+  });
+  await tick();
+  assert.deepEqual(calls,["/api/widget-state","/api/widget-state"]);
+  assert.equal(run("cursor"),42);
+  assert.equal(run("shownNotice"),null);
+});
 
 test("YouTube sign-in waits for consent, dismisses once and retries only the challenged entry", async () => {
   const state = {instance:42, rev:1, notices:[], queue:[], now:{eid:3, title:"Still playing"}};
@@ -268,6 +283,46 @@ test("batch queue verifies titles sequentially, skips aliases and errors, and re
   assert.equal(next.get("dl-consent").checked,false);
 });
 
+test("a failed download cannot permanently block its alias after editing or reloading",async()=>{
+  const stored=new Map();
+  const reply=({cmd,query,ticket})=>cmd==="download_check" ?
+    {ok:true,url:"same-page",ticket:query} :
+    ticket==="One" ? {ok:false,error:"offline"} : {ok:true,path:"alias.mp3"};
+  const first=await batchPanel(reply,stored);
+  first.enter("One;Alias");
+  first.allow();
+  await first.get("dl-start").onclick();
+  assert.deepEqual(first.calls.filter(c=>c.cmd==="download_save").map(c=>c.ticket),["One"]);
+  first.enter("Alias");
+  first.allow();
+  assert.equal(first.get("dl-start").disabled,false);
+  const next=await batchPanel(reply,stored);
+  next.allow();
+  assert.equal(next.get("dl-start").disabled,false);
+  await next.get("dl-start").onclick();
+  assert.deepEqual(next.calls.map(c=>c.query||c.ticket),["Alias","Alias"]);
+  assert.equal(next.get("dl-list").firstChild.firstChild.firstChild.textContent,"Готово");
+});
+
+test("releasing an alias retains explicit consent to restart a partial save",async()=>{
+  const p=await batchPanel(({cmd,query,ticket,restart})=>cmd==="download_check" ?
+    {ok:true,url:"same-page",ticket:query} :
+    ticket==="One" && !restart ? {ok:false,restart:true} : {ok:true,path:"song.mp3"});
+  p.enter("One;Alias");
+  p.allow();
+  await p.get("dl-start").onclick();
+  await p.get("dl-start").onclick();
+  const first=p.get("dl-list").firstChild.lastChild;
+  await first.onclick();
+  assert.ok(first.classList.contains("hidden"));
+  p.enter("One");
+  p.allow();
+  assert.ok(p.get("dl-start").disabled);
+  assert.ok(!first.classList.contains("hidden"));
+  await first.onclick();
+  assert.equal(p.calls.at(-1).restart,true);
+});
+
 test("parallel jobs obey the server limit, pause independently and resume their original selections",async()=>{
   const stored=new Map(),saving=new Map();
   const fixture=await batchPanel(({cmd,job,query})=>{
@@ -406,6 +461,47 @@ test("reorder and play use the same track even before the list refreshes", async
   assert.deepEqual(posts[0], {cmd: "pl_move", instance: 1, id: "p", target: "C", after: true, url: "A"});
   assert.equal(posts[1].cmd, "pl_play");
   assert.equal(posts[1].url, "A");
+});
+
+test("repeated imported recordings keep independent controls as earlier slots arrive", async () => {
+  const first={url:"https://example.test/a",title:"A",row_id:"first"};
+  const second={...first,row_id:"second"};
+  const tracks=[first,second];
+  const state={instance:4,rev:1,notices:[],queue:[],active:"p",upcoming:[first,second],
+    now:{kind:"playlist",playlist_id:"p",eid:8,playing:true,...second}};
+  const library={rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Set",tracks}]};
+  const {get,posts,run}=await page("panel",{"/api/state":state,"/api/library":library,"/api/cmd":{ok:true}});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks"),a=list.firstChild,b=list.lastChild;
+  const shortcut=get("shortcuts").firstChild,tile=get("pl-chips").firstChild;
+  assert.ok(!a.classList.contains("cur"));
+  assert.ok(b.classList.contains("cur"));
+  await a.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:4,id:"p",url:first.url,row_id:"first"});
+  await b.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pause",instance:4,eid:8});
+  const replace=list.replaceChildren;
+  list.replaceChildren=()=>assert.fail("a late match must not detach the focused row");
+  tracks.splice(1,0,{url:"https://example.test/b",title:"B",row_id:"late"});
+  library.rev++;
+  await run("loadLibrary()");
+  assert.equal(list.firstChild,a);
+  assert.equal(list.lastChild,b);
+  assert.equal(list.children.length,3);
+  assert.equal(get("shortcuts").firstChild,shortcut);
+  assert.equal(get("pl-chips").firstChild,tile);
+  assert.match(tile.lastChild.textContent,/3/);
+  tracks[1]={...tracks[1],duration:123};
+  library.rev++;
+  await run("loadLibrary()");
+  assert.equal(list.lastChild,b);
+  assert.equal(list.children[1].children[3].textContent,"2:03");
+  list.replaceChildren=replace;
+  await run('moveRow($("pl-tracks"),$("pl-tracks").lastChild,$("pl-tracks").firstChild,false)');
+  assert.deepEqual(posts.at(-1),{cmd:"pl_move",instance:4,id:"p",url:first.url,
+    target:first.url,row_id:"second",target_row:"first",after:false});
+  await get("pl-listen").onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:4,id:"p",url:first.url,row_id:"first"});
 });
 
 test("playlist covers pause and resume only the current playlist entry", async () => {
@@ -1294,6 +1390,36 @@ test("seek gestures never retarget the next song and ban uses the displayed iden
   await get("b-ban").onclick();
   await get("mini-back").onclick();
   assert.deepEqual(posts,[{cmd:"ban",instance:3,eid:9},{cmd:"back",instance:3,eid:9}]);
+});
+
+test("both Play buttons follow the paused state and the final device cursor",async()=>{
+  const state={instance:7,rev:0,queue:[],notices:[],paused:false,volume_self:.34,volume_stream:.89,
+    now:{eid:42,title:"Song",duration:20,elapsed:10.95,playing:true,session:3}};
+  let ms=0;
+  const {get,run,tick,posts}=await page("panel",{"/api/state":state,"/api/cmd":{ok:true}},
+    {performance:{now:()=>ms}});
+  const icon=()=>get("play-ico").firstChild.getAttribute("href");
+  assert.equal(icon(),"#i-pause");
+  await get("b-play").onclick();
+  state.paused=true;state.now.playing=false;
+  await tick();
+  assert.equal(icon(),"#i-play");
+  assert.equal(get("b-play")["aria-label"],get("mini-play")["aria-label"]);
+  // The tail crosses a second boundary after the button has changed.
+  state.now.elapsed=11.05;
+  await tick();
+  ms=2200;
+  run("go('lists');frame()");
+  assert.equal(get("np-el").textContent,"0:11");
+  await get("mini-play").onclick();
+  state.paused=false;state.now.playing=true;
+  await tick();
+  assert.equal(icon(),"#i-pause");
+  assert.equal(get("b-play")["aria-label"],get("mini-play")["aria-label"]);
+  await Promise.all([get("mini-play").onclick(),get("b-play").onclick()]);
+  assert.deepEqual(posts,Array.from({length:4},()=>({cmd:"pause",instance:7,eid:42})));
+  assert.equal(get("v-self").value,34);
+  assert.equal(get("v-stream").value,89);
 });
 
 test("the bottom player shares the timeline and monitor with Now and follows the current entry",async()=>{
@@ -2236,6 +2362,26 @@ test("Smart mix moves only visible rows in both directions on a 1000-song playli
   assert.equal(main.scrollTop,500*108+5);
 });
 
+test("broadcast updates skip hidden orders and refresh once on return", async () => {
+  const state={instance:42,rev:1,hist:2,notices:[],queue:[],airtime_rev:1};
+  const history={instance:42,rev:2,library_rev:1,items:Array.from({length:200},(_,i)=>({id:i,title:"Song "+i}))};
+  const {get,run,tick}=await page("panel",{"/api/state":state,"/api/history":history,
+    "/api/cmd":{instance:42,ok:true,sessions:[]}});
+  await run("tab='hist';loadHistory()");
+  await get("air-tab").onclick();
+  run("let count=0; const original=read; read=path=>{if(path==='/api/history')count++;return original(path)}");
+  for(let i=0;i<10;i++){
+    history.library_rev=++state.rev;
+    await tick();
+    await new Promise(resolve=>setImmediate(resolve));
+  }
+  assert.equal(run("count"),0);
+  await get("orders-tab").onclick();
+  assert.equal(run("count"),1);
+  assert.equal(run("histLibraryRev"),state.rev);
+  assert.equal(get("hist-list").children.length,200);
+});
+
 test("history updates hearts when only the library changes and sends the displayed revision", async () => {
   const row = {id:24, title:"Song", url:"https://example.test/music", liked:true};
   const data = {"/api/state":{instance:2, rev:1, hist:8, queue:[], notices:[]},
@@ -2251,6 +2397,52 @@ test("history updates hearts when only the library changes and sends the display
   assert.ok(!heart().classList.contains("on"));
   await heart().onclick();
   assert.deepEqual(posts, [{cmd:"hist_like", hid:24, instance:2, library_rev:2}]);
+});
+
+test("removing the searched playlist clears its controls before opening its successor", async () => {
+  const lists=["a","b"].map(id=>({id,name:id,tracks:[]}));
+  const data={"/api/state":{instance:7,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"b",lists,blacklist:[]},
+    "/api/cmd":{ok:true,instance:7,search_id:"old",results:[{title:"Track",url:"old"}]}};
+  const {get,run}=await page("panel",data);
+  await run("openPlaylist('a')");
+  get("pl-url").value="Track";
+  await run("search('Track')");
+  assert.ok(get("pl-found").children.length);
+  data["/api/library"]={rev:2,active:"b",lists:lists.slice(1),blacklist:[]};
+  await run("loadLibrary()");
+  await run("openPlaylist('b')");
+  assert.equal(run("viewPl"),"b");
+  assert.equal(get("pl-found").children.length,0);
+  assert.equal(get("pl-url").value,"");
+});
+
+test("switching playlists releases a pending search and ignores its late result after returning", async () => {
+  const lists=["a","b"].map(id=>({id,name:id,tracks:[]}));
+  const {get,run}=await page("panel",{"/api/state":{instance:7,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"a",lists,blacklist:[]}});
+  await run("openPlaylist('a')");
+  run(`const pendingSearch=[], defaultFetch=fetch;
+    fetch=(url,options)=>url==="/api/cmd" ? new Promise(resolve=>pendingSearch.push({
+      signal:options.signal,finish:title=>resolve({ok:true,json:async()=>({ok:true,instance:7,search_id:title,results:[{title,url:title}]})})
+    })) : defaultFetch(url,options)`);
+  get("pl-url").value="Old";
+  const old=get("pl-add").onclick();
+  assert.equal(get("pl-add").disabled,true);
+  await run("openPlaylist('b')");
+  assert.equal(get("pl-add").disabled,false);
+  await run("openPlaylist('a')");
+  get("pl-url").value="New";
+  const current=get("pl-add").onclick();
+  run("pendingSearch[0].finish('Old')");
+  await old;
+  assert.equal(get("pl-add").disabled,true);
+  assert.equal(get("pl-found").children.length,0);
+  assert.equal(run("pendingSearch[0].signal.aborted"),true);
+  run("pendingSearch[1].finish('New')");
+  await current;
+  assert.equal(get("pl-add").disabled,false);
+  assert.ok(get("pl-found").children.length);
 });
 
 test("a playlist search result reuses the server lookup and reports newly blocked songs", async () => {
@@ -2623,6 +2815,23 @@ test("Jam keeps a separate selection for a playlist and the temporary queue acro
   assert.equal(all.disabled,false);
   target.value="p"; target.onchange();
   assert.equal(all.disabled,true);
+});
+
+test("late Endless Jam start leaves the next dialog and its pending button alone", async () => {
+  const state={instance:1,rev:0,notices:[],queue:[],now:{eid:8,title:"Seed",url:"https://youtu.be/abcdefghijk"}};
+  const {get,run}=await page("panel",{"/api/state":state,
+    "/api/cmd":{ok:true,instance:1,search_id:"new",results:[{title:"Song",url:"A"}]}});
+  await get("b-jam").onclick();
+  run("const oldFetch=fetch;let done;fetch=()=>new Promise(resolve=>{done=resolve})");
+  const first=get("jam-loop").onclick();
+  get("menu").close();get("menu").onclose();
+  run("fetch=oldFetch");
+  await get("b-jam").onclick();
+  get("jam-loop").disabled=true;
+  run("done({ok:true,json:async()=>({ok:true})})");
+  await first;
+  assert.equal(get("menu").open,true);
+  assert.equal(get("jam-loop").disabled,true);
 });
 
 test("a late Jam cannot overwrite a newer search and failed additions can be retried", async () => {
@@ -3321,6 +3530,35 @@ test("mist is independent of Bridge and keeps the existing clip when switching i
   }
 });
 
+test("a second expand slider drag owns the timer until it finishes",async()=>{
+  const state={instance:8,rev:0,notices:[],queue:[],expand:5};
+  const {get,timers,tick}=await page("panel",{"/api/state":state,"/api/cmd":{ok:true}});
+  const target=get("w-expand");
+  target.value="9";target.oninput({target});target.onchange({target});
+  target.value="12";target.oninput({target});
+  timers.get(800)?.();
+  await tick();
+  assert.equal(+target.value,12);
+  target.onchange({target});timers.get(800)();
+  await tick();
+  assert.equal(+target.value,5);
+});
+
+test("compact Pulse Glass follows the real filter status",async()=>{
+  const state={instance:8,rev:0,notices:[],queue:[],widget:"mini",widget_theme:"pulse_glass",glass_active:false};
+  const choices=[];
+  const WidgetThemes={mount:host=>({
+    select(name,glass=true){if(host.id==="theme-preview")choices.push([name,glass]);return true},
+    tint(){},render(){},progress(){},art(){},lights(){},sound(){}
+  })};
+  const {tick}=await page("panel",{"/api/state":state},{WidgetThemes});
+  for(const on of [false,true,false]){
+    state.glass_active=on;
+    await tick();
+    assert.deepEqual(choices.at(-1),["pulse_glass",on]);
+  }
+});
+
 test("glass falls back until the native filter renders",async()=>{
   const state={instance:7,widget:"mini",widget_theme:"glass",now:{eid:3,playing:true,title:"Song",duration:95}};
   const {get,tick}=await page("widget",{"/api/state":state});
@@ -3349,6 +3587,61 @@ test("widget applies canvas anchor to the visible area and resets when OBS disco
   }
 });
 
+test("the dock gallery cycles only the hovered or focused tile after a dwell", async () => {
+  const state={instance:17,rev:0,queue:[],notices:[],widget:"off",now:{eid:1,title:"Track",clip:true}};
+  const motion={matches:false};
+  const layouts=[];
+  const WidgetThemes={mount:host=>({
+    select(){}, art(){}, progress(){}, sound(){},
+    render(layout){ if (host.id!=="theme-preview") layouts.push(layout); }
+  })};
+  const {get,run,timers,posts}=await page("panel",{"/api/state":state},{WidgetThemes,matchMedia:()=>motion});
+  get("s-widget-theme").options=[{value:"island",textContent:"Островок"},{value:"deck",textContent:"Колода"}];
+  get("designs").onclick();
+  const [island,deck]=get("widget-gallery").children;
+  const sample=island.firstChild.firstChild.firstChild;
+  const hover=tile=>tile.onpointermove({pointerType:"mouse",clientX:5,clientY:5});
+  const fire=ms=>{
+    const callback=timers.get(ms);
+    timers.delete(ms);
+    callback();
+  };
+  assert.equal(sample.dataset.layout,"compact");
+  assert.equal(layouts.at(-1),"compact");
+  hover(deck);
+  const dwell=timers.get(650);
+  hover(deck);
+  assert.equal(timers.get(650),dwell);
+  assert.equal(layouts.at(-1),"compact");
+  fire(650);
+  assert.equal(layouts.at(-1),"expanded");
+  run("refreshGallery()");
+  assert.equal(layouts.at(-1),"expanded");
+  fire(2200);
+  assert.equal(layouts.at(-1),"clip");
+  assert.equal(sample.dataset.layout,"compact");
+  fire(2200);
+  assert.equal(layouts.at(-1),"compact");
+  fire(2200);
+  hover(island);
+  assert.equal(layouts.at(-1),"compact");
+  assert.ok(!timers.has(2200));
+  island.onpointerleave();
+  assert.ok(!timers.has(650));
+  run("S.now.clip=false");
+  island.matches=selector=>selector===":focus-visible";
+  island.onfocus();
+  fire(650);
+  assert.equal(sample.dataset.layout,"expanded");
+  fire(2200);
+  assert.equal(sample.dataset.layout,"compact");
+  island.onblur();
+  motion.matches=true;
+  hover(deck);
+  assert.ok(!timers.has(650) && !timers.has(2200));
+  assert.deepEqual(posts,[]);
+});
+
 test("the dock gallery previews every design without saving on hover or changing mode", async () => {
   const state = {instance:17,rev:0,queue:[],notices:[],widget:"off",widget_theme:"island"};
   const data = {"/api/state":state,"/api/settings":{ok:true}};
@@ -3366,7 +3659,7 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.equal(gallery.parentElement,get("studio-pages"));
   assert.equal(run("galleryButton"),get("designs"));
   assert.equal(get("designs")["aria-expanded"],"true");
-  assert.equal(gallery.children.length,17);
+  assert.equal(gallery.children.length,21);
   const family = ["island","mist","glass"];
   assert.deepEqual(select.options.slice(0,3).map(option=>option.value),family);
   assert.deepEqual(gallery.children.slice(0,3).map(tile=>tile.dataset.design),family);
@@ -3383,18 +3676,31 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.deepEqual(posts,[]);
   get("menu").close();
   assert.deepEqual(mounted,["panorama","orbit","ticket","cassette","xp",
-    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass"]);
+    "deck","snapshot","turntable","garden","jelly","cat","pulse","pulse_mist","pulse_glass",
+    "thorns","thorns_ink","shards","zine"]);
   const pulseGlass=gallery.children.find(tile=>tile.dataset.design==="pulse_glass");
   assert.ok(pulseGlass.classList.contains("locked"));
   assert.equal(pulseGlass["aria-label"],"Пульс · Стекло");
   const orbit=gallery.children.find(tile=>tile.dataset.design==="orbit");
   assert.equal(orbit["aria-label"],"Орбита");
   assert.equal(gallery.firstChild["aria-pressed"],"true");
-  orbit.onpointermove({pointerType:"mouse",clientX:0,clientY:10});
-  assert.ok(parseFloat(orbit.style["--rx"])<0 && parseFloat(orbit.style["--ry"])<0);
-  orbit.onpointermove({pointerType:"mouse",clientX:99,clientY:1});
-  assert.ok(parseFloat(orbit.style["--rx"])>0 && parseFloat(orbit.style["--ry"])>0);
+  gallery.getBoundingClientRect=()=>({left:16,top:60,width:358,height:900});
+  orbit.getBoundingClientRect=orbit.firstChild.getBoundingClientRect=()=>({left:16,top:300,width:175,height:120});
+  orbit.onpointermove({pointerType:"mouse",clientX:16,clientY:420});
+  assert.equal(orbit.style["--lift"],"1.45");
+  assert.ok(parseFloat(orbit.style["--dx"])>0);
+  assert.equal(orbit.style["--rx"],"-8.5deg");
+  assert.equal(orbit.style["--ry"],"-11deg");
+  orbit.onpointermove({pointerType:"mouse",clientX:191,clientY:300});
+  assert.equal(orbit.style["--rx"],"8.5deg");
+  assert.equal(orbit.style["--ry"],"11deg");
   orbit.onpointerleave();
+  assert.equal(orbit.style["--rx"],"0deg");
+  assert.equal(orbit.style["--ry"],"0deg");
+  xp.getBoundingClientRect=()=>({left:199,top:60,width:175,height:120});
+  xp.onpointermove({pointerType:"mouse",clientX:310,clientY:125});
+  assert.ok(parseFloat(xp.style["--dx"])<0 && parseFloat(xp.style["--dy"])>0);
+  xp.onpointerleave();
   orbit.onpointermove({pointerType:"touch",clientX:50,clientY:3});
   assert.ok(!orbit.classList.contains("inspecting"));
   get("designs").onclick();
@@ -3412,10 +3718,13 @@ test("the dock gallery previews every design without saving on hover or changing
   assert.equal(orbit["aria-pressed"],"true");
   await orbit.onclick();
   assert.equal(posts.length,1);
-  assert.equal(mounted.length,14);
+  assert.equal(mounted.length,18);
   const deck=gallery.children.find(tile=>tile.dataset.design==="deck");
   const pulseMist=gallery.children.find(tile=>tile.dataset.design==="pulse_mist");
-  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"]]) {
+  const additions = ["thorns","thorns_ink","shards","zine"].map(name =>
+    [gallery.children.find(tile=>tile.dataset.design===name),name]);
+  assert.deepEqual(additions.map(([tile])=>tile["aria-label"]),["Шипы · Хром","Шипы · Тушь","Осколки","Самиздат"]);
+  for (const [tile,theme] of [[mist,"mist"],[xp,"xp"],[deck,"deck"],[pulseMist,"pulse_mist"],...additions]) {
     get("designs").onclick();
     await tile.onclick();
     assert.deepEqual(posts.at(-1),{instance:17,widget_theme:theme});
@@ -3687,6 +3996,13 @@ test("deck receives both cover slots even on queue-only updates during a notice"
   assert.deepEqual(frames.at(-1),{view:"notice",cards:state.poster_cards});
   run("clearNotices();render()");
   assert.deepEqual(frames.at(-1),{view:"expanded",cards:state.poster_cards});
+  state.paused=true;state.now.playing=false;
+  state.poster_cards=[{thumbnail:"next.jpg",request:false}];
+  await tick();
+  assert.deepEqual(frames.at(-1),{view:"compact",cards:state.poster_cards});
+  state.poster_cards=[];
+  await tick();
+  assert.deepEqual(frames.at(-1).cards,[]);
 });
 
 test("island retains the cover through loading and only animates a new song once visible",async()=>{
@@ -3982,6 +4298,57 @@ test("transition forecast stays visible and upgrades without preview requests",a
   assert.ok(!posts.some(p=>["mix_preview","transition_preview","play_transition"].includes(p.cmd)));
 });
 
+test("volume card enables the real crossfade setting and discards disabled plans",async()=>{
+  const pair={key:"same",title_out:"A",title_in:"B",status:"pending",ready:false};
+  const state={instance:22,rev:3,queue:[],notices:[],crossfade_seconds:0,active_transition:pair};
+  const data={"/api/state":state,"/api/settings":{ok:false,error:"Save failed"}};
+  const {get,posts,tick}=await page("panel",data);
+  const graph=get("active-transition-panel");
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await get("mix-graph-toggle").onclick();
+  assert.equal(graph.firstChild.firstChild.textContent,"A");
+  assert.equal(graph.lastChild.firstChild.textContent,"B");
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  assert.doesNotMatch(mixReportText(graph),/Ожидаем/);
+  const enable=graph.children[1].firstChild.lastChild;
+  assert.equal(enable.role,"switch");
+  enable.checked=true;
+  await enable.onchange();
+  assert.ok(!enable.checked && !enable.getAttribute("aria-disabled"));
+  assert.equal(get("toasts").lastChild.textContent,"Save failed");
+  const body={instance:22,crossfade_seconds:5};
+  assert.deepEqual(posts,[body]);
+  data["/api/settings"]={ok:true};
+  enable.checked=true;
+  await enable.onchange();
+  assert.deepEqual(posts,[body,body]);
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  state.crossfade_seconds=5;
+  await tick();
+  assert.match(mixReportText(graph),/Ожидаем расчёт/);
+  assert.equal(get("fade-badge").textContent,"Авто");
+
+  const preview={title_out:"A",title_in:"B",seconds:3,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+  state.active_transition={...pair,key:"ready",ready:true,status:"prepared",plan_revision:"plan"};
+  const result={ok:true,transition:{...state.active_transition,preview}};
+  data["/api/cmd"]=result;
+  await tick();await wait();
+  assert.equal(graph.children[1].classList.contains("active-mix-chart"),true);
+  state.crossfade_seconds=0;
+  await tick();
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+  assert.equal(posts.length,3);
+  let release;
+  data["/api/cmd"]=new Promise(resolve=>release=resolve);
+  state.crossfade_seconds=8;
+  await tick();await wait();
+  assert.equal(posts.length,4);
+  state.crossfade_seconds=0;
+  await tick();
+  release(result);await wait();
+  assert.match(mixReportText(graph),/Кроссфейд выключен/);
+});
+
 test("volume card switches to the actual next crossfade and ignores stale reports",async()=>{
   const state={instance:22,rev:3,queue:[],notices:[],now:{eid:1,duration:180,title:"A"},
     active_transition:{key:"A-B-wait",status:"pending",title_out:"A",title_in:"B",ready:false}};
@@ -4204,4 +4571,65 @@ test("Twitch switches, removed rewards and failed edits leave the editor reusabl
   assert.equal(run('edits.has("reward")'),false);
   assert.equal(get("tw-save").classList.contains("hidden"),false);
   assert.equal(posts.length,1);
+});
+
+test("a playlist row can preview related songs and add a single batch without starting Endless Jam",async()=>{
+  const selected={url:"https://soundcloud.com/test/a",title:"A",row_id:"second",artist:"Solo"};
+  const results=["B","C"].map(title=>({title,url:"https://soundcloud.com/test/"+title}));
+  const data={"/api/state":{instance:7,rev:1,notices:[],queue:[],now:{eid:3,title:"Other"}},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Set",tracks:[{...selected,row_id:"first"},selected]}]},
+    "/api/cmd":{ok:true,instance:7,search_id:"one",results}};
+  const {get,posts,run}=await page("panel",data);
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  list.lastChild.children[1].onclick();
+  const preview=get("menu-items").children.find(b=>b.lastChild==="Похожие треки");
+  assert.ok(preview);
+  await preview.onclick();
+  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:selected.url,row_id:"second",preview:true}]);
+  assert.equal(get("jam-seed").textContent,"A · Solo");
+  const urls=results.map(t=>t.url);
+  data["/api/cmd"]={ok:true,added:urls};
+  await get("jam-all").onclick();
+  assert.deepEqual(posts[1],{cmd:"jam_add",instance:7,search_id:"one",urls});
+  assert.equal(posts.length,2);
+});
+
+test("shuffle only targets the opened playlist on explicit click and keeps repeated import rows",async()=>{
+  const tracks=["a","a","b","b"].map((url,i)=>({url,title:url,row_id:"row"+i}));
+  const data={"/api/state":{instance:32,rev:1,notices:[],queue:[]},
+    "/api/library":{rev:1,active:"x",blacklist:[],lists:[{id:"x",name:"Playing",tracks:[]},{id:"y",name:"Imported",tracks}]},
+    "/api/cmd":{ok:true}};
+  const {get,posts,run}=await page("panel",data);
+  await run("openPlaylist('y')");
+  const list=get("pl-tracks");
+  assert.deepEqual(list.children.map(row=>row.dataset.url),["a","a","b","b"]);
+  assert.equal(posts.length,0);
+  await get("pl-shuffle").onclick();
+  assert.deepEqual(posts,[{cmd:"pl_shuffle",instance:32,id:"y"}]);
+  run("lib.lists[1].tracks = [0,2,1,3].map(i=>lib.lists[1].tracks[i]);renderLists()");
+  assert.deepEqual(list.children.map(row=>row.dataset.url),["a","b","a","b"]);
+  assert.equal(new Set(list.children).size,4);
+  assert.equal(posts.length,1);
+});
+
+test("Auto follows the exact repeated row and sends both occurrence IDs on click",async()=>{
+  const tracks=["a","b","a","c"].map((url,i)=>({url,title:url,row_id:"r"+i,mix_bpm:120,duration:90}));
+  const now={...tracks[2],playlist_id:"p",kind:"playlist",eid:3,elapsed:20};
+  const data={"/api/state":{instance:5,rev:1,active:"p",now,upcoming:[tracks[3]],queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const calls=[];
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    calls.push(JSON.parse(opt.body));
+    return {ok:true,json:async()=>({ok:false,pending:true})};
+  }});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  assert.equal(list.children[2].pairButton["aria-pressed"],"true");
+  await timers.get(250)();
+  assert.deepEqual(calls[0],{cmd:"mix_preview",pid:"p",instance:5,index:2,from:"a",to:"c",from_row:"r2",to_row:"r3",auto:true});
+  list.firstChild.pairButton.onclick();
+  assert.deepEqual(calls[1],{cmd:"play_transition",pid:"p",instance:5,index:0,from:"a",to:"b",from_row:"r0",to_row:"r1",auto:false});
 });

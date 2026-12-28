@@ -92,6 +92,14 @@ impl Engine {
                 let saved = self.current_outro();
                 let quiet = self.endings.seconds(&item.audio_key()).max(saved);
                 window = window.max(quiet + seconds(item, &self.s) + 6.);
+                // A verified stereo runout can exceed both the cached mono
+                // hint and the ordinary standby window. Keep the same pair
+                // and seek/paid checks as the marker, plus reserve_tail's 1 s.
+                if smart(&self.s)
+                    && let Some(((join, end, _), "prepared")) = self.forecast_exit()
+                {
+                    window = window.max(end - join);
+                }
             }
             self.playback.reserve_tail(window);
         }
@@ -141,7 +149,7 @@ impl Engine {
         self.current.as_ref().is_some_and(|item| {
             !item.is_request()
                 || matches!(item.origin, Origin::Test)
-                || item.heard + self.playback.heard() >= REFUND_BEFORE
+                || item.total_heard(&self.playback) >= REFUND_BEFORE
         })
     }
 
@@ -152,7 +160,7 @@ impl Engine {
         if let Origin::Playlist(pid) | Origin::Replay(Some(pid)) = &item.origin
             && let Some(p) = self.lib.get(pid)
             && let Some(i) = p.pos.checked_sub(1)
-            && let Some(row) = p.tracks.get(i).filter(|r| r["url"] == item.url())
+            && let Some(row) = p.tracks.get(i).filter(|r| item.matches_row(r))
         {
             return cue(item, &row["mix_outro"]).max(self.cached_edge(item, false));
         }
@@ -171,7 +179,7 @@ impl Engine {
                 .selection
                 .as_ref()
                 .map(|s| &s.item)
-                .or_else(|| self.immediate())
+                .or_else(|| self.priority_request())
                 .or_else(|| self.auto_successor())
                 .or_else(|| self.orders.front())
             {
@@ -179,10 +187,8 @@ impl Engine {
             } else {
                 let (p, i) = self.lib.peek()?;
                 let row = p.tracks.get(i)?;
-                let url = string(row, "url");
                 let saved = self.resume.as_ref().filter(|(item, _)| {
-                    item.url() == url
-                        && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
+                    item.matches_row(row) && item.playlist_id() == Some(p.id.as_str())
                 });
                 // Previous can return a fresh playlist successor before the
                 // standby list refreshes. The saved entry already owns that row.
@@ -192,7 +198,7 @@ impl Engine {
                     .map(|job| &job.item)
                     .find(|item| {
                         matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
-                            && item.url() == url
+                            && item.matches_row(row)
                             && saved.is_none_or(|(s, _)| {
                                 item.id == s.id
                                     && item.resume_at == s.resume_at
@@ -204,7 +210,7 @@ impl Engine {
                     .map(|(_, at)| *at)
                     .or_else(|| {
                         self.earlier
-                            .get(url)
+                            .get(store::row_key(row))
                             .filter(|point| point.pid == p.id)
                             .map(|point| point.at)
                     })
@@ -650,20 +656,17 @@ impl Engine {
             return false;
         };
         let row = &p.tracks[i];
-        let url = string(row, "url");
-        if !matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id) || item.url() != url {
+        if item.playlist_id() != Some(p.id.as_str()) || !item.matches_row(row) {
             return false;
         }
         let (resume, heard) = self
             .resume
             .as_ref()
-            .filter(|(item, _)| {
-                item.url() == url && matches!(&item.origin, Origin::Playlist(pid) if pid == &p.id)
-            })
+            .filter(|(item, _)| item.matches_row(row) && item.playlist_id() == Some(p.id.as_str()))
             .map(|(item, at)| (*at, item.heard))
             .or_else(|| {
                 self.earlier
-                    .get(url)
+                    .get(store::row_key(row))
                     .filter(|point| point.pid == p.id)
                     .map(|point| (point.at, point.heard))
             })
@@ -688,7 +691,7 @@ impl Engine {
         let old = self.current.as_ref()?;
         let (row, next, resume) = self.display_next()?;
         if self.target().is_some()
-            || saved.next.url() != string(row, "url")
+            || !saved.next.matches_row(row)
             || saved.next.resume_at != resume
             || next
                 .is_some_and(|n| !same(&saved.next, n) || saved.next.audio_key() != n.audio_key())
@@ -701,7 +704,7 @@ impl Engine {
         }
         let paid = old.is_request() && !matches!(old.origin, Origin::Test);
         if paid
-            && old.heard + self.playback.heard() + (saved.range.0 - self.elapsed()).max(0.)
+            && old.total_heard(&self.playback) + (saved.range.0 - self.elapsed()).max(0.)
                 < REFUND_BEFORE
         {
             return None;
@@ -1032,7 +1035,7 @@ fn same(a: &Entry, b: &Entry) -> bool {
     a.resume_at == b.resume_at
         && a.heard == b.heard
         && match (&a.origin, &b.origin) {
-            (Origin::Playlist(x), Origin::Playlist(y)) => x == y && a.url() == b.url(),
+            (Origin::Playlist(x), Origin::Playlist(y)) => x == y && a.matches_row(&b.meta),
             _ => a.id == b.id && a.url() == b.url(),
         }
 }
@@ -1308,6 +1311,7 @@ pub(super) async fn drain(
             _ = &mut fallback => unreachable!(),
         };
         let finished = plan.is_none();
+        let mut skipped_padding = 0.;
         {
             let mut e = inner.lock();
             let next = head(&mut e, generation, settings);
@@ -1360,6 +1364,9 @@ pub(super) async fn drain(
                             {
                                 info["playlist_out"] = json!(pid);
                                 info["url_out"] = json!(previous.url());
+                                if let Some(row) = previous.meta.get("row_id") {
+                                    info["row_out"] = row.clone();
+                                }
                             }
                             info["title_in"] = json!(string(&next.meta, "title"));
                             if let Some((pair, hints)) = saved {
@@ -1383,16 +1390,29 @@ pub(super) async fn drain(
                             e.prepared = Some(start);
                             return Ok(true);
                         }
-                        Err(bytes) => start.pcm.restore_head(bytes),
+                        Err(bytes) => {
+                            start.pcm.restore_head(bytes);
+                            if gapless(settings)
+                                && e.current.as_ref().is_some_and(|old| deep_entry(old, &next))
+                            {
+                                skipped_padding = playback.trim_missed_padding(&plan);
+                            }
+                        }
                     }
                 }
             }
         }
         if !finished {
-            soften();
+            // A confirmed quiet ending already has a release. Applying the
+            // manual fallback ramp here could bury the final phrase of A.
+            if skipped_padding == 0. {
+                soften();
+            }
             out.finish().await?;
             {
-                crate::media::check_duration(playback.played(), length)?;
+                // Duration validation concerns decoded frames, including
+                // verified padding. Playback credit uses the device cursor.
+                crate::media::check_duration(playback.played() + skipped_padding, length)?;
                 let mut e = inner.lock();
                 if let Some(next) = head(&mut e, generation, settings)
                     && same(item, &next)
@@ -1773,6 +1793,48 @@ fn actual_duration_survives_cache_eviction_and_drives_panel_timeline() {
 }
 
 #[test]
+fn prepared_standby_reserves_the_music_before_a_long_silent_runout() {
+    use crate::audio::crossfade::{PreparedPair, render_preview};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["crossfade_gapless"] = json!(true);
+    e.s["normalize"] = json!(false);
+    let rows =
+        ["a", "b"].map(|v| json!({"url":format!("https://example.test/{v}"),"duration":180.}));
+    let a = e.entry(Origin::Manual, rows[0].clone(), String::new());
+    let b = e.entry(Origin::Manual, rows[1].clone(), String::new());
+    e.select_entry(a, 0.);
+    e.orders.push_back(b);
+    e.paused = false;
+    let mut tail = [8000i16.to_le_bytes(), [0; 2]].concat().repeat(14 * 44100);
+    tail.resize(tail.len() + crate::audio::pcm_bytes(31.42), 0);
+    let head = [[0; 2], 8000i16.to_le_bytes()].concat().repeat(20 * 44100);
+    let hints = CueHints {
+        deep_entry: true,
+        incoming_seconds: 180.,
+        ..Default::default()
+    };
+    let plan = render_preview(&tail, &head, 180., hints, [None, None]).unwrap();
+    let pair = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    e.remember_pair(&rows[0], &rows[1], hints, pair.clone());
+    assert_eq!(e.current_outro(), 0.);
+    e.reserve_mix();
+    let capacity = e.playback.reserved_bytes();
+    let graph = e.active_transition(true);
+    assert_eq!(graph["plan_revision"], format!("pair:{}", pair.revision));
+    assert!(capacity > crate::audio::pcm_bytes(33.88));
+    assert!(
+        pair.reuse_after_seek(&tail[tail.len() - capacity..], &head, 180., 180., None)
+            .is_some()
+    );
+    e.orders.clear();
+    e.reserve_mix();
+    assert_eq!(e.playback.reserved_bytes(), crate::audio::pcm_bytes(29.));
+}
+
+#[test]
 fn paid_overlap_budget_uses_decoded_length_and_actual_listening_credit() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
@@ -1943,6 +2005,73 @@ fn active_graph_uses_actual_fade_clock_until_overlap_ends() {
 }
 
 #[test]
+fn priority_request_replaces_a_live_jam_graph_and_returns_to_the_same_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut replies) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["normalize"] = json!(false);
+    e.s["orders_first"] = json!(true);
+    e.s["music_sites"] = json!(["youtube.com"]);
+    let song = |n: u32, title: &str| json!({"title":title,"duration":180.,"url":format!("https://www.youtube.com/watch?v={n:011}")});
+    let a = song(0, "A");
+    let pid = e.lib.active.clone();
+    e.lib.add(&pid, vec![a.clone()]);
+    e.take_next();
+    e.paused = false;
+    e.start_mix(
+        string(&a, "url").into(),
+        "A".into(),
+        "a".into(),
+        vec![song(1, "B"), song(2, "C")],
+    );
+    e.enqueue_manual(song(3, "M"));
+    let ids = |e: &Engine| e.orders.iter().map(|t| t.id).collect::<Vec<_>>();
+    let original = ids(&e);
+    assert_eq!(original.len(), 3);
+    let (request, mut waiting) = oneshot::channel();
+    e.pending_mix = Some(PendingMix {
+        item: e.orders[0].clone(),
+        proxy: e.proxy.clone(),
+        normalize: false,
+        settings: live_settings(&e.s),
+        reference: None,
+        request,
+    });
+    e.playback.mock_planned_graph((165., 180., 10.));
+    let before = e.active_transition(true);
+    assert_eq!(before["status"], "live");
+    assert_eq!(before["title_in"], "B");
+
+    e.received("r", "Viewer", "demo");
+    e.commit_order("r".into(), "demo".into(), Ok((song(4, "R"), None)));
+    let r = e.target().unwrap();
+    let after = e.active_transition(true);
+    assert_eq!(after["status"], "switching");
+    assert_eq!(after["title_in"], "R");
+    assert_ne!(before["key"], after["key"]);
+    assert!(after.get("preview").is_none());
+    assert!(!e.live_exit_current());
+    let (generation, settings) = (e.generation, e.s.clone());
+    assert!(head(&mut e, generation, &settings).is_none());
+    assert!(e.play_now(r));
+    assert!(matches!(
+        waiting.try_recv(),
+        Err(oneshot::error::TryRecvError::Closed)
+    ));
+    assert_eq!(ids(&e), original);
+    assert!(replies.try_recv().is_err());
+    e.current.as_mut().unwrap().heard = REFUND_BEFORE;
+    e.finish_current(true);
+    e.take_next();
+    assert_eq!(replies.try_recv().unwrap(), ("r".into(), true));
+    assert!(replies.try_recv().is_err());
+    assert_eq!(e.current.as_ref().unwrap().id, original[0]);
+    e.stop_mix();
+    assert_eq!(ids(&e), original[2..]);
+}
+
+#[test]
 fn live_graph_survives_pause_without_a_reusable_pcm_pair() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
@@ -2078,4 +2207,53 @@ fn active_graph_does_not_wait_forever_for_an_ineligible_overlap() {
     e.select_entry(short, 0.);
     e.orders.push_back(next);
     assert_eq!(e.active_transition(true)["status"], "no_overlap");
+}
+
+#[tokio::test]
+async fn repeated_playlist_rows_have_independent_preloads_and_resume_points() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = vec![
+        json!({"url":"https://example.test/a"}),
+        json!({"url":"https://example.test/b","row_id":"b1"}),
+        json!({"url":"https://example.test/b","row_id":"b2"}),
+    ];
+    e.lib.import_list(&pid).unwrap().tracks = Arc::new(rows);
+    e.take_next();
+    let old = e.playlist_entry(&pid, 1).unwrap();
+    e.upcoming.push(Preload {
+        item: old.clone(),
+        task: tokio::spawn(async {}),
+        promoted: tokio::sync::watch::channel(false).0,
+        cached_once: false,
+    });
+    let other = e.playlist_entry(&pid, 2).unwrap();
+    assert_ne!(old.id, other.id);
+    assert!(!same(&old, &other));
+    let settings = live_settings(&e.s);
+    assert!(e.mix_candidate_current(&old, &settings, None));
+    e.lib.set_pos(&pid, 2);
+    assert!(!e.mix_candidate_current(&old, &settings, None));
+    e.resume = Some((old, 32.));
+    e.earlier.insert(
+        "b2".into(),
+        PlaylistPosition {
+            pid: pid.clone(),
+            at: 12.,
+            heard: 13.,
+            gain: None,
+            live_gain: None,
+            alternative: None,
+        },
+    );
+    let (_, prepared, at) = e.display_next().unwrap();
+    assert!(prepared.is_none());
+    assert_eq!(at, 12.);
+    let predicted = e.predict_song(&pid, 2).unwrap();
+    assert!(e.mix_candidate_current(&predicted, &settings, None));
+    e.take_next();
+    assert_eq!(e.position, 12.);
+    assert_eq!(e.current.as_ref().unwrap().meta["row_id"], "b2");
 }

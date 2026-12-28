@@ -1,6 +1,46 @@
 use super::*;
 
 #[test]
+fn handing_off_during_play_keeps_the_gain_of_the_last_output_frame() {
+    for mode in ["manual", "priority", "automatic"] {
+        let p = Playback::new();
+        p.volume(1., 1.);
+        p.fade_in();
+        p.feed_stereo(RATE + RATE / 20);
+        // The automatic path can allocate its successor ahead of the
+        // atomic device swap. Its initial snapshot may already be stale.
+        let standby = p.successor();
+        let last = p.callback(RATE / 20, false)[RATE / 10 - 2];
+        assert_eq!(last, 6000);
+        let next = if mode == "automatic" {
+            Plan::plain(RATE)
+                .unwrap()
+                .transfer(
+                    &mut p.buffers.lock(),
+                    &mut standby.buffers.lock(),
+                    vec![0; RATE * FRAME].into(),
+                )
+                .unwrap();
+            standby
+        } else {
+            let kind = if mode == "manual" {
+                Switch::Manual { allow_stream: true }
+            } else {
+                Switch::Priority
+            };
+            let fade = p.switch_fade(800, 30., None, kind, None).unwrap();
+            let next = p.successor();
+            next.start_priority(Some(fade));
+            next.feed_stereo(RATE);
+            next
+        };
+        next.volume(1., 1.);
+        let first = next.callback(1, false)[0];
+        assert!(last.abs_diff(first) <= 5, "{mode}: {last} to {first}");
+    }
+}
+
+#[test]
 fn pause_and_priority_keep_the_current_envelope() {
     for attack in [true, false] {
         let p = Playback::new();
@@ -35,6 +75,93 @@ fn pause_and_priority_keep_the_current_envelope() {
         let mut priority = next.priority_fade(5000, 30., None).unwrap();
         assert!(first[0].abs_diff(priority.block()([0; 2])[0]) <= 1);
     }
+}
+
+#[test]
+fn rapid_manual_switches_keep_only_the_immediate_predecessor() {
+    // Priority is the old manual path. Its short mixed tail is the control.
+    let control = switch_chain(false);
+    let manual = switch_chain(true);
+    eprintln!("Discarded-channel peak after 10 ms: {control} -> {manual}");
+    assert!(control > 1000);
+    assert_eq!(manual, 0);
+}
+
+fn switch_chain(manual: bool) -> u16 {
+    let mut p = Playback::new();
+    let mut last = [0; 2];
+    // A and B have only a left channel. C and D have only a right one.
+    for (i, [l, r]) in [[16000_i16, 0_i16], [-9000, 0], [0, 25000], [0, 26000]]
+        .into_iter()
+        .enumerate()
+    {
+        if i > 0 {
+            let mode = if manual {
+                Switch::Manual { allow_stream: true }
+            } else {
+                Switch::Priority
+            };
+            let fade = p.switch_fade(800, 30., None, mode, None).unwrap();
+            if manual {
+                assert!(p.buffers.lock().fade.is_none());
+            }
+            p = p.successor();
+            p.start_priority(Some(fade));
+        }
+        p.volume(1., 1.);
+        let frame = [l.to_le_bytes(), r.to_le_bytes()].concat();
+        p.buffers.lock().pcm.extend(frame.repeat(RATE));
+        let n = if i == 3 { RATE } else { RATE / 25 };
+        let mut out = vec![0; n * 2];
+        assert_eq!(p.buffers.lock().render(&mut out), n);
+        let pairs = out.as_chunks::<2>().0;
+        if manual && i > 0 {
+            assert!(pairs[0][0].abs_diff(last[0]) <= 1);
+            assert!(pairs[0][1].abs_diff(last[1]) <= 1);
+        }
+        if i == 3 {
+            let after = &pairs[RATE / 100..];
+            let peak = after.iter().map(|x| x[0].unsigned_abs()).max().unwrap();
+            if !manual {
+                return peak;
+            }
+            assert!(after[0][1] > 24000);
+            assert_eq!(p.entry_fade_seconds(), 0.8);
+            assert_eq!(pairs.last(), Some(&[0, 26000]));
+            assert!(pairs.windows(2).all(|w| w[0][1].abs_diff(w[1][1]) < 500));
+            return peak;
+        }
+        last = *pairs.last().unwrap();
+    }
+    unreachable!()
+}
+
+#[test]
+fn an_interrupted_underrun_joins_from_the_actual_silence() {
+    let p = Playback::new();
+    p.volume(1., 1.);
+    let mut old = Buffers::default();
+    old.pcm.extend(12000i16.to_le_bytes().repeat(RATE * 2));
+    Plan::plain(RATE)
+        .unwrap()
+        .transfer(
+            &mut old,
+            &mut p.buffers.lock(),
+            5000i16.to_le_bytes().repeat(RATE * 4).into(),
+        )
+        .unwrap();
+    let mut before = [0; 4];
+    {
+        let mut b = p.buffers.lock();
+        b.pcm.truncate(FRAME);
+        assert_eq!(b.render(&mut before), 1);
+        assert_eq!(before, [12000, 12000, 0, 0]);
+        b.pcm.extend(5000i16.to_le_bytes().repeat(2 * RATE));
+    }
+    let mut fade = p
+        .switch_fade(500, 30., None, Switch::Manual { allow_stream: true }, None)
+        .unwrap();
+    assert_eq!(fade.block()([8000; 2]), [0; 2]);
 }
 
 #[test]

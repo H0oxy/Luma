@@ -289,7 +289,7 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         server.abort();
         return;
     }
-    let (paused, cursor) = {
+    let (at_click, start) = {
         let mut e = app.inner.lock();
         if smart {
             assert!((e.position - 0.16).abs() < 0.011);
@@ -300,9 +300,30 @@ async fn check_overlap(seconds: u32, smart: bool, setup: QueueSetup) {
         }
         assert!(e.playback.crossfade_active());
         assert!(e.orders.is_empty());
+        let at_click = e.elapsed();
         e.command(&json!({"cmd":"pause"}));
         let graph = e.active_transition(false);
         assert_eq!(graph["status"], "mixing_paused");
+        assert!(e.playback.pausing());
+        (at_click, e.position)
+    };
+    timeout(Duration::from_secs(2), async {
+        while app.inner.lock().playback.pausing() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let (paused, cursor) = {
+        let e = app.inner.lock();
+        let graph = e.active_transition(false);
+        assert_eq!(graph["status"], "mixing_paused");
+        assert_eq!(e.position, start + after.resume_position());
+        assert!((e.position - at_click - 0.1).abs() < 0.04);
+        eprintln!(
+            "pause during mix: at {at_click:.4}, parked at {:.4}",
+            e.position
+        );
         (e.position, graph["cursor"]["elapsed"].clone())
     };
     sleep(Duration::from_millis(160)).await;
@@ -1431,7 +1452,7 @@ async fn temporary_outage_does_not_consume_a_pending_priority_order() {
 }
 
 #[tokio::test]
-#[ignore = "Two synthetic loopback WAV streams, FFmpeg and muted Windows audio"]
+#[ignore = "Four synthetic loopback WAV streams, FFmpeg and muted Windows audio"]
 async fn manual_fade_default_uses_buffered_audio() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());
@@ -1439,6 +1460,8 @@ async fn manual_fade_default_uses_buffered_audio() {
     let base = format!("http://{}", listener.local_addr().unwrap());
     let a = format!("{base}/a.wav");
     let b = format!("{base}/b.wav");
+    let c = format!("{base}/c.wav");
+    let d = format!("{base}/d.wav");
     let routes = Router::new().route(
         "/{name}",
         get(
@@ -1446,9 +1469,15 @@ async fn manual_fade_default_uses_buffered_audio() {
              headers: axum::http::HeaderMap| async move {
                 let mut bytes = wav(44100 * 9);
                 let hz = if name == "a.wav" { 440. } else { 880. };
+                let offset = if matches!(name.as_str(), "a.wav" | "b.wav") {
+                    0
+                } else {
+                    2
+                };
                 for (i, frame) in bytes[44..].as_chunks_mut::<4>().0.iter_mut().enumerate() {
                     let v = (9000. * (std::f64::consts::TAU * hz * i as f64 / 44100.).sin()) as i16;
-                    frame[..2].copy_from_slice(&v.to_le_bytes());
+                    frame.fill(0);
+                    frame[offset..offset + 2].copy_from_slice(&v.to_le_bytes());
                 }
                 wav_response(headers, &bytes)
             },
@@ -1465,9 +1494,11 @@ async fn manual_fade_default_uses_buffered_audio() {
         e.s["switch_fade_ms"] = json!(5000);
         e.s["switch_fade_manual_ms"] = json!(1000);
         let old = regression::local(&mut e, Origin::Manual, a.clone());
-        let next = regression::local(&mut e, Origin::Manual, b.clone());
         e.select_entry(old, 0.);
-        e.orders.push_back(next);
+        for url in [&b, &c, &d] {
+            let next = regression::local(&mut e, Origin::Manual, url.clone());
+            e.orders.push_back(next);
+        }
     }
     let worker = tokio::spawn(run(app.inner.clone()));
     let before = live(&app.inner, &a).await;
@@ -1480,6 +1511,42 @@ async fn manual_fade_default_uses_buffered_audio() {
     assert!(after.crossfade_active() || after.has_attack());
     assert!(after.entry_fade_seconds() > 0. && after.entry_fade_seconds() <= 1.);
     assert!(before.played() < 9.);
+    let mut previous = after;
+    for url in [&c, &d] {
+        sleep(Duration::from_millis(70)).await;
+        assert!(previous.crossfade_active());
+        assert_eq!(
+            app.inner.lock().command(&json!({"cmd":"skip"})),
+            Some(json!({}))
+        );
+        let current = live(&app.inner, url).await;
+        assert!(current.crossfade_active());
+        assert!(current.entry_fade_seconds() > 0.15 && current.entry_fade_seconds() <= 1.);
+        assert!(!previous.crossfade_active());
+        previous = current;
+    }
+    // At 80 ms the last 2048 pre-volume frames belong exclusively to C/D.
+    sleep(Duration::from_millis(80)).await;
+    let [left, right] = previous.recent_peaks();
+    assert_eq!(left, 0);
+    assert!(right > 4000);
+    assert!(app.inner.lock().orders.is_empty());
+    // Previous requeues D. A prompt Next must consume it exactly once.
+    for (cmd, url) in [("back", &c), ("skip", &d)] {
+        assert!(previous.crossfade_active());
+        assert_eq!(
+            app.inner.lock().command(&json!({"cmd":cmd})),
+            Some(json!({}))
+        );
+        let current = live(&app.inner, url).await;
+        sleep(Duration::from_millis(70)).await;
+        assert!(current.crossfade_active());
+        assert!(current.entry_fade_seconds() > 0.15 && current.entry_fade_seconds() <= 1.);
+        assert!(!previous.crossfade_active());
+        assert_eq!(current.recent_peaks()[0], 0);
+        previous = current;
+    }
+    assert!(app.inner.lock().orders.is_empty());
     worker.abort();
     server.abort();
 }

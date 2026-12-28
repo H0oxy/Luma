@@ -318,14 +318,14 @@ pub(super) async fn save(
     if direct {
         let client = client(slot, &track.proxy)?;
         let mut retries = 0;
-        for index in 0..=usize::from(split) {
+        for (index, file) in files.iter().enumerate().take(1 + usize::from(split)) {
             loop {
                 let stream = if index == 0 {
                     &track.audio
                 } else {
                     track.video.as_ref().ok_or(Restart)?
                 };
-                match fetch(&client, stream, &files[index], index, &log, &mut state).await {
+                match fetch(&client, stream, file, index, &log, &mut state).await {
                     Ok(()) => break,
                     Err(err) if err.is::<Interrupted>() && retries < 2 => {
                         slot.load.lock().slow();

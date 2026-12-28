@@ -2,7 +2,11 @@
 //! Compare the two entrance offsets on both A and the same short release.
 use super::{FRAME, HOP, Landing, Plan, RATE, db, eligible, energy};
 
-pub(in super::super) fn locate(base: &Plan, tail: &[u8], head: &[u8]) -> Option<Landing> {
+pub(in crate::audio::crossfade) fn locate(
+    base: &Plan,
+    tail: &[u8],
+    head: &[u8],
+) -> Option<Landing> {
     if !eligible(base)
         || base.info["matched"] == true
         || base.retimed.is_some()
@@ -36,7 +40,12 @@ pub(in super::super) fn locate(base: &Plan, tail: &[u8], head: &[u8]) -> Option<
 }
 
 impl Landing {
-    pub(in super::super) fn intro(&self, base: &Plan, len: usize, name: &str) -> Option<Plan> {
+    pub(in crate::audio::crossfade) fn intro(
+        &self,
+        base: &Plan,
+        len: usize,
+        name: &str,
+    ) -> Option<Plan> {
         let mut p = match name {
             "intro_only" => base.clone(),
             "short_only" | "short_intro" => self.variant(base, len, "release")?,

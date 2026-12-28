@@ -131,8 +131,71 @@ async fn stale_panels_disabled_sources_and_invalid_targets_fail_without_network(
     }
     server.app.inner.lock().s["music_sites"] = json!([]);
     let data = json!({"instance":instance,"cmd":"spotify_search","q":"a"});
-    assert_eq!(command(&server, &data).await.0, enable_youtube().0);
+    assert_eq!(command(&server, &data).await.0, enable_sources().0);
     assert!(server.spotify.jobs.lock().is_empty());
+}
+
+#[tokio::test]
+async fn personal_links_require_sign_in_and_never_request_a_public_card() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let instance = server.app.inner.lock().instance;
+    for (cmd, url) in [
+        ("spotify_import", "spotify:collection:tracks"),
+        (
+            "spotify_import",
+            "https://open.spotify.com/intl-ru/collection/tracks",
+        ),
+        ("yandex_import", "https://music.yandex.ru/collection/tracks"),
+    ] {
+        let reply = command(&server, &json!({"cmd":cmd,"instance":instance,"url":url}))
+            .await
+            .0;
+        assert_eq!(reply["login_required"], true);
+    }
+    assert!(server.spotify.jobs.lock().is_empty());
+}
+
+#[test]
+fn soundcloud_only_import_creates_a_separate_playlist_and_preserves_the_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let pid = server.app.inner.lock().lib.active.clone();
+    let link = "https://music.yandex.ru/playlists/lk.123";
+    let old = hit("Original", "Test", 120);
+    let mut matched = hit("Matched", "Sample", 105);
+    matched["url"] = json!("https://soundcloud.com/sample/matched");
+    {
+        let mut e = server.app.inner.lock();
+        e.lib.add(&pid, vec![old.clone()]);
+        e.s["music_sites"] = json!(["soundcloud.com"]);
+    }
+    let route = server.import_settings();
+    assert!(sources_enabled(&route));
+    assert!(!sources_enabled(&json!({"music_sites":[]})));
+    let save = |track| {
+        commit(
+            &server,
+            &Destination::Playlist(pid.clone()),
+            link,
+            &route,
+            "My music",
+            vec![track],
+            true,
+        )
+        .0
+    };
+    assert_eq!(save(old.clone())["ok"], false);
+    let result = save(matched.clone());
+    assert_eq!(result["added"], 1);
+    assert_ne!(result["pid"], pid);
+    let e = server.app.inner.lock();
+    assert_eq!(e.lib.get(&pid).unwrap().tracks.as_slice(), [old]);
+    let new = e.lib.get(text(&result["pid"])).unwrap();
+    assert_eq!(new.source, link);
+    assert_eq!(new.tracks.as_slice(), [matched]);
 }
 
 #[test]
@@ -146,7 +209,18 @@ fn playlist_commit_rechecks_sources_destination_and_blocks_in_match_order() {
     let mut b = hit("Two", "Test", 99);
     b["url"] = json!("https://www.youtube.com/watch?v=123456789ab");
     let url = format!("https://open.spotify.com/playlist/{ID}");
-    let save = |target, rows| commit(&server, Some(target), &url, &route, "My music", rows, true).0;
+    let save = |target: &str, rows| {
+        commit(
+            &server,
+            &Destination::Playlist(target.into()),
+            &url,
+            &route,
+            "My music",
+            rows,
+            true,
+        )
+        .0
+    };
     assert_eq!(save("deleted", vec![a.clone()])["ok"], false);
     server.app.inner.lock().s["music_proxy"] = json!("http://127.0.0.1:11111");
     assert_eq!(save(&pid, vec![a.clone()])["ok"], false);
@@ -162,33 +236,88 @@ fn playlist_commit_rechecks_sources_destination_and_blocks_in_match_order() {
     assert_eq!(list.tracks.as_slice(), [a]);
 }
 
+#[test]
+fn explicit_targets_append_without_renaming_and_batch_choices_always_create() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let pid = {
+        let mut e = server.app.inner.lock();
+        e.lib.create("Mine", false, "original")
+    };
+    let route = server.import_settings();
+    let input = json!({"destination":pid});
+    assert_eq!(Destination::parse(&input, 2), Some(Destination::New));
+    assert_eq!(
+        Destination::parse(&json!({"merge":true,"destination":pid}), 1),
+        Some(Destination::Merged)
+    );
+    assert_eq!(
+        Destination::parse(&json!({"destination":null}), 1),
+        Some(Destination::New)
+    );
+    let target = Destination::parse(&input, 1).unwrap();
+    let save = |dest| {
+        commit(
+            &server,
+            dest,
+            "https://open.spotify.com/collection/tracks",
+            &route,
+            "Liked Songs",
+            vec![hit("One", "Artist", 88)],
+            true,
+        )
+        .0
+    };
+    assert_eq!(save(&target)["added"], 1);
+    assert_eq!(save(&target)["added"], 0);
+    assert_eq!(save(&Destination::Append("missing".into()))["ok"], false);
+    let e = server.app.inner.lock();
+    assert_eq!(e.lib.lists.len(), 2);
+    let p = e.lib.get(&pid).unwrap();
+    assert_eq!(p.name, "Mine");
+    assert_eq!(p.source, "original");
+    assert_eq!(p.tracks.len(), 1);
+}
+
 #[tokio::test]
 async fn progress_recovers_after_reload_and_cancel_excludes_late_writes() {
     let state = State::default();
     let task = tokio::spawn(std::future::pending::<()>());
     state.jobs.lock().push_back(Job {
         key: "job1".into(),
-        pid: Some("p".into()),
+        yandex: false,
+        collections: 1,
+        completed: Vec::new(),
+        title: String::new(),
+        pending: VecDeque::from(["Artist — Song".into()]),
+        destination: Destination::Playlist("p".into()),
         total: 8,
         processed: 5,
         matched: 4,
         result: None,
-        task: task.abort_handle(),
+        task: Some(task.abort_handle()),
+        progress: Default::default(),
     });
     let current = state.progress(&json!({"cmd":"spotify_progress"})).0;
     assert_eq!(current["job"], "job1");
     assert_eq!(current["skipped"], 1);
     assert_eq!(current["id"], "p");
+    assert_eq!(current["current"], "Artist — Song");
+    assert!(state.status(json!({})).0["import_job"].is_null());
     assert_eq!(
         state
             .progress(&json!({"cmd":"spotify_cancel","job":"stale"}))
             .0["ok"],
         false
     );
+    state.cancel_active(true);
+    assert!(state.jobs.lock()[0].result.is_none());
     let stopped = state
         .progress(&json!({"cmd":"spotify_cancel","job":"job1"}))
         .0;
     assert_eq!(stopped["done"], true);
+    assert!(stopped["current"].is_null());
     assert_eq!(stopped["result"]["ok"], false);
     state.update("job1", |_| panic!("late import after cancellation"));
     assert!(task.await.unwrap_err().is_cancelled());

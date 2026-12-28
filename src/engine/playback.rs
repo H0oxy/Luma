@@ -60,7 +60,7 @@ async fn prepare(
     requested: f64,
     last_try: bool,
 ) -> Result<Start, Failure> {
-    let (cache, settings, login) = {
+    let (cache, settings, login, resuming) = {
         let e = inner.lock();
         // Only the active personal track can use a previously approved session.
         // Pending orders and speculative preloads always stay anonymous.
@@ -76,7 +76,9 @@ async fn prepare(
             })
             .map(Arc::downgrade)
             .unwrap_or_default();
-        (e.cache.clone(), e.s.clone(), login)
+        let resuming = (requested > 0. && requested == item.resume_at)
+            || (e.current.as_ref().is_some_and(|cur| cur.id == item.id) && e.playback.starting());
+        (e.cache.clone(), e.s.clone(), login, resuming)
     };
     let original_key = item.audio_key();
     let cached = cache.file(&original_key);
@@ -129,7 +131,7 @@ async fn prepare(
         policy(item, &track, expected, &settings)?;
         let seek = cached
             .as_ref()
-            .map_or(requested, |c| requested.min((c.seconds - 0.5).max(0.)));
+            .map_or(requested, |c| c.seek(requested, resuming));
         // Keep the gain mode across seeks, order interruptions and reconnects.
         // A measured zero is different from a missing measurement.
         let (gain, live_gain) = if let Some(gain) = item.gain {
@@ -326,11 +328,13 @@ pub(super) async fn prepare_head(
                     let ms = e.manual_fade_ms();
                     let remaining = (start.expected - start.seek).max(0.);
                     let fade = if manual {
-                        e.playback.priority_fade_checked(
+                        e.playback.switch_fade(
                             ms,
                             remaining,
                             start.live_gain.as_ref(),
-                            e.request_overlap_safe(),
+                            crate::audio::crossfade::Switch::Manual {
+                                allow_stream: e.request_overlap_safe(),
+                            },
                             smart_now.then(|| start.pcm.buffered_head()),
                         )
                     } else {
@@ -347,11 +351,11 @@ pub(super) async fn prepare_head(
                     let fade = if smart_now {
                         // Smart immediate transitions have their own bounded blend,
                         // independent of the simple automatic fallback slider.
-                        e.playback.priority_fade_checked(
+                        e.playback.switch_fade(
                             5000,
                             duration,
                             start.live_gain.as_ref(),
-                            false,
+                            crate::audio::crossfade::Switch::Priority,
                             Some(start.pcm.buffered_head()),
                         )
                     } else {
@@ -817,6 +821,10 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
         {
             let mut e = inner.lock();
             if e.generation != generation {
+                return None;
+            }
+            if e.paused {
+                e.park_playback();
                 return None;
             }
             match outcome {

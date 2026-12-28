@@ -75,9 +75,9 @@
 #mix-order .tool-hint button{font-size:inherit;font-weight:550}
 #mix-order .field{align-items:center;gap:12px;flex-wrap:wrap}
 #mix-order .mix-scope{flex:1 1 100%;min-width:0;margin:0}
-.mix-scope-inputs{display:flex;align-items:center;gap:8px;max-width:65%;min-width:0}
-.mix-scope-inputs select{min-width:0;flex:1}
-.mix-scope-inputs .mix-number{width:7ch;min-width:0;text-align:center;font-variant-numeric:tabular-nums}
+.mix-scope-inputs{display:flex;align-items:center;flex-wrap:wrap;gap:8px;max-width:65%;min-width:0}
+.mix-scope-inputs .inp{min-width:0;flex:1 1 max-content}
+.mix-scope-inputs .mix-number{min-width:9ch;field-sizing:content;text-align:center;font-variant-numeric:tabular-nums}
 .mix-scope-inputs .mix-number[aria-invalid=true]{border-color:#ff959c}
 @media(max-width:440px){.mix-scope .tool-field{align-items:stretch;flex-direction:column;gap:6px}.mix-scope-inputs{max-width:none;width:100%}}
 #np-bar{position:relative}
@@ -123,8 +123,8 @@
    of the sortable list, even when a transition is available. */
 #t-lists.with-pair{max-width:1850px}
 #t-lists.with-pair #detail{min-width:0}
-#pair-rail{--rail-h:calc(100dvh - 42px);position:sticky;top:20px;align-self:start;min-width:0;max-height:var(--rail-h);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#ffffff21 transparent;background:var(--side);border-radius:18px;padding:18px 20px 20px;font-variant-numeric:tabular-nums}
-body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42px)}
+#pair-rail{--rail-h:calc(100dvh - var(--import-space,0px) - 42px);position:sticky;top:20px;align-self:start;min-width:0;max-height:var(--rail-h);overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#ffffff21 transparent;background:var(--side);border-radius:18px;padding:18px 20px 20px;font-variant-numeric:tabular-nums}
+body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - var(--import-space,0px) - 42px)}
 @media(min-width:1051px){
   #t-lists.with-pair{display:grid;grid-template-columns:minmax(0,1fr) clamp(336px,26vw,450px);gap:clamp(22px,2.4vw,48px)}
 }
@@ -171,7 +171,7 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 }
 #pair-rail .pair-hide,#pair-rail .pair-expand{display:none}
 @media(max-width:1050px){
-  #pair-rail{position:fixed;top:auto;bottom:calc(12px + var(--player-space));left:calc(var(--left) + 10px);right:10px;max-width:500px;margin-left:auto;max-height:calc(100dvh - var(--player-space) - 32px);padding:12px 16px;box-shadow:0 4px 28px #000a,0 0 0 1px var(--line);z-index:12}
+  #pair-rail{position:fixed;top:auto;bottom:calc(12px + var(--player-space));left:calc(var(--left) + 10px);right:10px;max-width:500px;margin-left:auto;max-height:calc(100dvh - var(--player-space) - var(--import-space,0px) - 32px);padding:12px 16px;box-shadow:0 4px 28px #000a,0 0 0 1px var(--line);z-index:12}
   #pair-rail:not(.expanded){padding:0 14px}
   #pair-rail:not(.expanded)>:not(.pair-expand){display:none}
   #pair-rail:not(.expanded) .pair-expand{display:flex;align-items:center;gap:10px;min-height:46px;color:var(--lilac);width:100%;text-align:left}
@@ -202,6 +202,8 @@ body:has(#mini.show) #pair-rail{--rail-h:calc(100dvh - var(--player-space) - 42p
 #active-transition-panel .tool-hint{margin:7px 0 4px;font-size:12px}
 .current-mix-placeholder{display:grid;place-content:center;justify-items:center;gap:8px;height:clamp(100px,18vw,180px);color:var(--mute);font-size:12px;text-align:center;padding:12px;border:1px solid var(--line);background:#ffffff04;border-radius:13px}
 .current-mix-placeholder svg.i{width:24px;height:24px;color:var(--lilac)}
+.current-mix-enable{min-height:44px;max-width:100%;text-align:left;line-height:1.3}
+.current-mix-enable input[aria-disabled=true]{opacity:.6;cursor:progress}
 @media(max-width:830px){
   .mixer #mixer-head{display:flex;min-height:32px;margin:0 0 4px}
   #mixer-head h2{font-size:15px}

@@ -16,6 +16,16 @@ const Downloads = (() => {
       }));
     } catch {}
   }
+  // An in-flight save owns its URL only for that run. A failed or removed
+  // owner must not strand the other spelling in the saved queue.
+  function releaseDuplicates() {
+    const savedUrls = new Set(rows.filter(r=>r.state==="done").map(r=>r.url));
+    for (const row of rows) {
+      if (!row.duplicate || savedUrls.has(row.url)) continue;
+      Object.assign(row,{state:row.restart?"pause":"wait",message:"",duplicate:false});
+      render(row);
+    }
+  }
   function restore() {
     let data;
     try { data = JSON.parse(localStorage.getItem(storage)); } catch {}
@@ -32,6 +42,7 @@ const Downloads = (() => {
       render(row);
       return row;
     });
+    releaseDuplicates();
     $("dl-input").value = rows.map(r=>r.query).join("\n");
     $("dl-list").replaceChildren(...rows.map(r=>r.el));
     controls();
@@ -213,6 +224,7 @@ const Downloads = (() => {
       });
     } finally {
       active = null;
+      releaseDuplicates();
       remember();
       controls();
       progress();
@@ -284,6 +296,7 @@ const Downloads = (() => {
         }
       }
       rows=previous.size ? input.map(q=>previous.get(q)||make(q)) : [];
+      releaseDuplicates();
       $("dl-list").replaceChildren(...rows.map(r=>r.el));
       remember();
       controls();

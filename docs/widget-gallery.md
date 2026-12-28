@@ -30,6 +30,27 @@ Deck and Jellyfish read the ordered thumbnail slots from `poster_cards`.
 The new themes advance the event cursor on a received request and display
 only the accepted or declined result.
 
+### Dock previews
+
+The picker starts every tile in Mini. After 650 ms of pointer hover or
+keyboard focus, one tile cycles through Cover, Clip (when `now.clip` is
+true) and Mini at 2.2-second intervals. Clip uses the current artwork
+inside the video layout so browsing the gallery never starts a decoder.
+Leaving the tile resets it. Reduced motion keeps the previews in Mini.
+
+On pointer movement the face tilts toward the cursor and grows to 1.45×
+when space permits. The button keeps its grid position. The face renders
+at twice the display resolution to keep the enlarged artwork and labels
+sharp. Edge tiles grow inward. A single desktop column can use the space
+beside it. Check both edges of the dock and the Settings picker with the
+same track, including a change of tilt during the preview cycle.
+
+Five older themes lost their left half because the panel's `--side` colour
+reached a shadow stylesheet expecting a length for the OBS anchor.
+Preview frames now centre independently of that anchor. Browser checks
+compared the bounds of all 17 miniatures with their containers in the
+340 and 410 px docks and in Settings at 1100 px.
+
 ### Mist sizing
 
 Compact Mist previously had a separate 320 × 46 frame, smaller typography
@@ -45,6 +66,12 @@ The demo has no connection to the player, OBS or the network.
 Run `node gallery/pack.cjs` to inline the scripts, styles and images in a
 single HTML file under `dist/`. Run `node --test tests/gallery.test.cjs`
 to check the templates, queue and portable build.
+
+Vinyl and Pulse stopped rendering in the standalone page after the
+shared face gained a call to `nocturneDecor`. The gallery now loads
+`nocturne.js` before `face.js`, as the viewer does. The template tests
+execute the dependencies declared by the real page in that same order.
+The demo still showcases the original seven designs.
 
 Each clip uses a 16:9 screen. The four demo scenes combine still art with
 animated canvas layers. The controls play simulated events and levels.

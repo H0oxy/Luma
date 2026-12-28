@@ -106,7 +106,7 @@ fn same_order(current: &[Value], source: &[Value]) -> bool {
             && current
                 .iter()
                 .zip(source)
-                .all(|(a, b)| a["url"] == b["url"])
+                .all(|(a, b)| a["url"] == b["url"] && a["row_id"] == b["row_id"])
 }
 
 // Applying and restoring an order both replace the original Arc. Ignore
@@ -200,6 +200,27 @@ async fn saved_mix(
 }
 
 impl Engine {
+    // A preview uses the original playlist recording from the beginning.
+    // Match playback's edge range and keep a stronger playlist annotation.
+    pub(crate) fn playlist_edge_hint(&self, row: &Value, intro: bool) -> f64 {
+        let key = url_key(string(row, "url"));
+        let mark = row[if intro { "mix_intro" } else { "mix_outro" }].as_f64();
+        [mark, self.profiles.edge_hint(&key, duration(row), intro)]
+            .into_iter()
+            .flatten()
+            .filter(|v| (0.15..=24.).contains(v))
+            .fold(0., f64::max)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn seed_test_profile(&self, row: &Value) {
+        self.profiles.insert(
+            &url_key(string(row, "url")),
+            duration(row),
+            Profile::stored(row).unwrap(),
+        );
+    }
+
     // Once per ranking change, one playlist at a time. Never start a
     // decoder or a catalogue request as a side effect of opening Luma.
     pub(crate) async fn refresh_smart_mixes(inner: Shared) {
@@ -324,14 +345,6 @@ impl Engine {
             self.harmonic.state = "cancelled";
             task.abort();
         }
-    }
-
-    fn playing_in(&self, pid: &str) -> &str {
-        self.current
-            .as_ref()
-            .filter(|item| matches!(&item.origin, Origin::Playlist(id) if id == pid))
-            .map(Entry::url)
-            .unwrap_or_default()
     }
 
     // A reference mix is already ordered. Re-enabling it must not shuffle
@@ -600,7 +613,7 @@ impl Engine {
                 return true;
             }
             if same_order(&list.tracks, source) {
-                // Compare URLs only once per changed snapshot, not per scan.
+                // Compare row identities only once per changed snapshot.
                 job.source = current;
                 return true;
             }

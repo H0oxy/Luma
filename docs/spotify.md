@@ -20,29 +20,33 @@ link. Connected imports also try this view once if the catalog returns
 IDs and durations. No audio previews, cookies or authenticated sessions
 are used. This is a best-effort public view. Its format can change and
 a long playlist can expose only a subset. The panel flags this case.
-Opening text search in the Spotify website also works without configuring
-an app. Copy the desired link back into Luma.
+Enter a title to start a YouTube search. The results offer **Find on Spotify**
+to search that catalogue as well. Without a grant, open the Spotify web
+search from there and copy the desired link back into Luma.
 
 ## Connected mode
 
 Register a [Spotify Web API app](https://developer.spotify.com/dashboard)
 with the exact redirect URI `http://127.0.0.1:48937/callback`. In the
 music settings, open Spotify and enter the app Client ID. The browser
-asks for permission to read private playlists. See the [access tiers](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
+asks for read access to private and collaborative playlists and the library.
+Use [the playlist picker](playlist-imports.md) to import playlists or Liked Songs.
+Older grants can request the extra scope with the saved Client ID. Cancelling
+that request keeps the existing grant. See the [access tiers](https://developer.spotify.com/personal/documentation/web-api/concepts/access-tiers)
 for account requirements and [playlist items](https://developer.spotify.com/personal/documentation/web-api/reference/get-playlists-items)
 for availability. Some Spotify playlists are visible in the public player
 even when the API does not return their contents.
 
 Authorization code with PKCE uses a temporary IPv4 loopback listener.
 Check the callback host and a single-use random state. Keep the access
-token and verifier in memory. Store the client ID and refresh token in
+token and verifier in memory. Store the client ID, library scope flag and refresh token in
 Windows Credential Manager scoped to this installation. A single refresh
 serves concurrent lookups. A transient failure leaves the login intact.
 Disconnect cancels an active import and invalidates the session.
 
 Built-in search returns up to ten track results. Collections use paginated
 Web API requests. A missing, local or non-track item counts as skipped.
-Both modes use the ordinary 500-item import limit.
+The picker reads all available pages, including pages after the first 500 items.
 
 ### Public links failed after connecting an account
 
@@ -62,14 +66,17 @@ that opening a browser search requires an explicit click.
 
 ## Matching and limitations
 
-Each import has an ID, progress and cancellation. The two concurrent
-YouTube searches yield results in playlist order. Check the primary
+Each import has an ID, progress and cancellation. Up to two concurrent
+lookups can finish out of order. Check the primary
 artist, title, version markers and duration. Prefer a matching channel,
-official audio and closer timing. Only matched YouTube recordings go into
+official audio and closer timing. When YouTube is disabled or has no match, try SoundCloud if enabled.
+Only matched YouTube or SoundCloud recordings go into
 the normal library or queue. Audio analysis and playback use that actual
 recording, which can differ from the Spotify edition. Recheck the target,
-source settings and block list at commit. A nonempty destination gets a
-new collection. Repeated recordings follow normal deduplication.
+source settings and block list at commit. An explicit append keeps the
+destination name and source. [Progressive imports](playlist-imports.md)
+preserve original slots and repeated recordings while sharing each
+catalogue lookup. Ordinary single-track adds keep their duplicate check.
 
 No Spotify stream is downloaded or processed. Review [Spotify developer
 terms](https://developer.spotify.com/terms) and [platform policy](https://developer.spotify.com/policy)
@@ -97,9 +104,9 @@ profile with an isolated interface directory.
 1. Open a readable mixed playlist in the desktop app. Its menu can copy
    a Luma Mix or request a JSON download. Some clients disable downloads.
    Copying replaces the clipboard. Neither action modifies the playlist.
-2. Paste the copied JSON into the playlist add field in Luma, or select
-   Spotify and import the file. The panel accepts up to 1 MiB and 2,000
-   tracks per Mix. Ordinary catalogue links retain the 500-item limit.
+2. Paste the copied JSON into the playlist add field in Luma, or drag
+   the JSON file onto that field. The panel accepts up to 1 MiB and 2,000
+   tracks per Mix. Catalogue imports are paginated separately.
 3. Review the matched pairs in Smart mix. A transition can use a manual
    or automatic cue, or fall back to local measurements.
 
@@ -107,8 +114,8 @@ The export contains track credits, IDs, durations, overlap times, row
 speeds, beat matching and an optional preset identifier. Try saved timing
 first and automatic timing when unavailable. Never export credentials,
 audio, stream links or the raw client response. An unsupported row breaks
-the pair. Preserve order and match IDs and adjacent original slots after
-deduplication and missing recordings. Toggling Smart mix restores this
+the pair. Preserve repeated slots and match IDs only for adjacent original
+slots, even if a recording was unavailable. Toggling Smart mix restores this
 order without a second scan.
 
 A reference is an optional candidate. Compare it to the local render at

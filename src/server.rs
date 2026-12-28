@@ -132,7 +132,7 @@ struct Server {
 impl Server {
     fn new(app: App) -> Self {
         Self {
-            spotify: spotify::State::default(),
+            spotify: spotify::State::restore(&app),
             previews: Default::default(),
             app,
             save_scheduled: Arc::default(),
@@ -331,6 +331,8 @@ pub fn router(app: App) -> Router {
                         "\n",
                         include_str!("../web/designs/motion.js"),
                         "\n",
+                        include_str!("../web/designs/nocturne.js"),
+                        "\n",
                         include_str!("../web/designs/live.js"),
                         "\nreturn {variants, mountDesign};\n})();\n",
                         include_str!("../web/widget-themes.js")
@@ -359,13 +361,28 @@ pub fn router(app: App) -> Router {
                         "\n",
                         include_str!("../web/designs/changes.css"),
                         "\n",
-                        include_str!("../web/designs/live.css")
+                        include_str!("../web/designs/live.css"),
+                        "\n",
+                        include_str!("../web/designs/nocturne.css")
                     ),
+                )
+            }),
+        )
+        .route(
+            "/widget-ornaments.png",
+            get(async || {
+                (
+                    [(header::CONTENT_TYPE, "image/png")],
+                    &include_bytes!("../web/designs/ornaments.png")[..],
                 )
             }),
         )
         .route("/api/identity", get(async || "Luma"))
         .route("/api/state", get(state))
+        .route(
+            "/api/widget-state",
+            get(async |State(server): State<Server>| Json(snapshot(&server, true))),
+        )
         .route("/api/updates", get(updates))
         .route("/api/orders", get(orders))
         .route("/api/widget-shown", post(widget_shown))
@@ -458,6 +475,7 @@ fn snapshot(server: &Server, widget: bool) -> Value {
         state
     };
     state["twitch"] = server.app.twitch.presence();
+    server.spotify.attach_job(&mut state);
     state
 }
 
@@ -656,11 +674,13 @@ async fn get_settings(State(server): State<Server>) -> Json<Value> {
     })
     .await
     .unwrap_or_default();
+    let (spotify_connected, yandex_connected) = server.spotify.connections(&server);
     let e = server.app.inner.lock();
     let base = format!("http://127.0.0.1:{}", e.s["port"]);
     let mut out = json!({
         "lang":crate::i18n::language(&e.s), "language":e.s["language"],
         "input_devices":inputs, "ducking_status":e.ducker().status(),
+        "spotify_connected":spotify_connected, "yandex_connected":yandex_connected,
         "instance":e.instance, "devices":devices,"bridge_present":bridge_file || e.s["obs_bridge"] == true,"panel_url":format!("{base}/panel"),"widget_url":format!("{base}/widget")
     });
     for k in store::MIX_KEYS {
@@ -1066,7 +1086,7 @@ async fn youtube(State(server): State<Server>, Json(d): Json<Value>) -> Json<Val
 async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
     let cmd = d["cmd"].as_str().ok_or(StatusCode::BAD_REQUEST)?;
     let app = &server.app;
-    if cmd.starts_with("spotify_") {
+    if cmd.starts_with("spotify_") || cmd.starts_with("yandex_") {
         return Ok(spotify::command(&server, &d).await);
     }
     if matches!(cmd, "mix_preview" | "play_transition") {
@@ -1390,8 +1410,14 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 "Turn off Smart mix first",
             )));
         }
-        "pl_shuffle" => e.lib.shuffle(&pid),
-        "pl_remove" => e.lib.remove(&pid, text(&d["url"])),
+        "pl_shuffle" if e.lib.get(&pid).is_some_and(|p| p.import.is_some()) => {
+            return Ok(error(crate::i18n::text(
+                "Сначала завершите импорт этого плейлиста, чтобы сохранить порядок треков",
+                "Finish importing this playlist before shuffling it to preserve the incoming order.",
+            )));
+        }
+        "pl_shuffle" => e.shuffle_playlist(&pid),
+        "pl_remove" => e.lib.remove_row(&pid, text(&d["url"]), &d["row_id"]),
         "bl_add" | "bl_remove" => {
             if !e.s["blacklist"].is_array() {
                 return Err(StatusCode::BAD_REQUEST);
@@ -1492,8 +1518,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         let mut e = app.inner.lock();
         let Some(meta) = e
             .lib
-            .get(text(id))
-            .and_then(|p| p.tracks.iter().find(|t| t["url"] == source))
+            .requested_row(text(id), source, &d["row_id"])
+            .and_then(|index| e.lib.get(text(id))?.tracks.get(index))
+            .filter(|t| t["url"] == source)
             .cloned()
         else {
             return error(crate::i18n::text(
@@ -1514,6 +1541,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
             "Плейлист не найден",
             "Playlist not found.",
         ));
+    }
+    if !queue && d.get("search_id").is_none() && spotify::playlist_link(source) {
+        return spotify::start_link(server, pid, source, settings);
     }
     let track = match server.selected_track(&d["search_id"], source, &settings) {
         Some(track) => Some(track),
@@ -1559,6 +1589,9 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         }
         return response(e.enqueue_manual(tracks.pop().unwrap()));
     }
+    if items.2 && !items.1.is_empty() {
+        return spotify::direct(server, pid, source, current, items);
+    }
     apply_listing(app, pid, source, settings, items)
 }
 
@@ -1567,11 +1600,24 @@ fn apply_listing(
     pid: &str,
     source: &str,
     settings: Value,
+    items: (String, Vec<Value>, bool, bool),
+) -> Json<Value> {
+    save_listing(app, Some(pid), source, settings, items)
+}
+
+fn save_listing(
+    app: &App,
+    pid: Option<&str>,
+    source: &str,
+    settings: Value,
     (title, mut tracks, many, truncated): (String, Vec<Value>, bool, bool),
 ) -> Json<Value> {
     let found = tracks.len();
     let mut e = app.inner.lock();
-    if source.starts_with("https://open.spotify.com/") && Server::route(&e) != settings {
+    if (source.starts_with("https://open.spotify.com/")
+        || source.starts_with("https://music.yandex.ru/"))
+        && Server::route(&e) != settings
+    {
         return error(crate::i18n::text(
             "Источники музыки изменились. Повторите импорт",
             "Music sources changed. Import again.",
@@ -1580,6 +1626,12 @@ fn apply_listing(
     let blacklist = store::Blacklist::new(&e.s);
     tracks.retain(|t| blacklist.reason(t).is_none());
     if tracks.is_empty() {
+        let Some(pid) = pid else {
+            return error(crate::i18n::text(
+                "Все найденные треки в стоп-листе.",
+                "All matched tracks are blocked.",
+            ));
+        };
         let Some(p) = e.lib.get(pid) else {
             return error(crate::i18n::text(
                 "Плейлист не найден",
@@ -1589,16 +1641,20 @@ fn apply_listing(
         return response(json!({"added":0,"found":found,"banned":found,"pid":pid,
             "name":p.name,"filling":0,"truncated":truncated}));
     }
-    let pid = if many {
-        let Some(id) = e.lib.collection(pid, &title, source) else {
+    let banned = found - tracks.len();
+    let (pid, added) = if many {
+        let Some(result) = e.lib.collection(pid, &title, source, tracks) else {
             return error(crate::i18n::text(
                 "Плейлист не найден",
                 "Playlist not found.",
             ));
         };
-        id
+        result
     } else {
-        pid.to_owned()
+        let Some(pid) = pid else {
+            return error(restarted());
+        };
+        (pid.to_owned(), e.lib.add(pid, tracks))
     };
     // The target may have been deleted while the network request was pending.
     let Some(p) = e.lib.get(&pid) else {
@@ -1608,10 +1664,8 @@ fn apply_listing(
         ));
     };
     let name = p.name.clone();
-    let banned = found - tracks.len();
-    let first_new = p.tracks.len();
-    let added = e.lib.add(&pid, tracks);
-    let bare: Vec<_> = e.lib.get(&pid).unwrap().tracks[first_new..]
+    let first_new = p.tracks.len() - added;
+    let bare: Vec<_> = p.tracks[first_new..]
         .iter()
         .enumerate()
         .filter(|(_, t)| t["duration"].as_f64().unwrap_or_default() <= 0.)
@@ -1665,11 +1719,43 @@ async fn fill_one(
 }
 
 async fn fill(app: App, pid: String, urls: Vec<(usize, String)>) {
-    let pending = stream::iter(urls)
-        .map(|row| fill_one(&app, &pid, row))
+    fill_metadata(&app.inner, &pid, urls, |row| fill_one(&app, &pid, row)).await;
+}
+
+async fn fill_metadata<F>(
+    inner: &crate::Shared,
+    pid: &str,
+    urls: Vec<(usize, String)>,
+    lookup: impl Fn((usize, String)) -> F,
+) where
+    F: Future<Output = Option<(usize, String, Value)>>,
+{
+    // Keep the first occurrence in request order. Signed URLs with different
+    // query strings must still go through their own route and lookup checks.
+    let mut groups = std::collections::HashMap::new();
+    let mut requests = Vec::new();
+    for (index, url) in &urls {
+        let slots = groups.entry(url.as_str()).or_insert_with(Vec::new);
+        if slots.is_empty() {
+            requests.push((*index, url.clone()));
+        }
+        slots.push(*index);
+    }
+    let pending = stream::iter(requests)
+        .map(lookup)
         .buffer_unordered(BACKGROUND_LIMIT)
-        .filter_map(std::future::ready);
-    save_metadata(&app.inner, &pid, pending).await;
+        .filter_map(std::future::ready)
+        .flat_map(move |(index, url, meta)| {
+            let mut slots = groups.remove(url.as_str()).unwrap();
+            // A move may have changed the first index while we waited.
+            slots[0] = index;
+            stream::iter(
+                slots
+                    .into_iter()
+                    .map(move |i| (i, url.clone(), meta.clone())),
+            )
+        });
+    save_metadata(inner, pid, pending).await;
 }
 
 async fn save_metadata(
@@ -1992,9 +2078,18 @@ mod tests {
         assert_eq!(full["now"]["title"], "second");
         assert_eq!(lean["now"]["title"], "second");
         assert_eq!(lean["now"]["eid"], full["now"]["eid"]);
+        let initial = json_response(&router, get_request("/api/widget-state")).await;
+        assert_eq!(initial, lean);
         assert!(full["queue"].is_array());
         assert!(full["now"]["liked"].is_boolean());
-        for key in ["queue", "notices", "twitch", "added"] {
+        for key in [
+            "queue",
+            "personal_queue",
+            "notices",
+            "twitch",
+            "added",
+            "import_job",
+        ] {
             assert!(lean.get(key).is_none());
         }
         assert!(lean["now"].get("liked").is_none());
@@ -2002,6 +2097,9 @@ mod tests {
             .lock()
             .events
             .send(json!({"id":4,"status":"received","title":"private"}));
+        let polled = json_response(&router, get_request("/api/widget-state")).await;
+        assert_eq!(polled["orders_seq"], 1);
+        assert_eq!(polled["instance"], full["instance"]);
         let chunk = tokio::time::timeout(Duration::from_millis(350), widget.next())
             .await
             .unwrap()
@@ -2058,6 +2156,46 @@ mod tests {
             json!([{"seq":3,"status":"removed","ids":[removed]}])
         );
         assert!(app.inner.lock().snapshot()["added"].is_null());
+    }
+
+    #[tokio::test]
+    async fn twitch_cancellation_retracts_live_and_replayed_acceptances_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let router = router(app.clone());
+        let (first, last) = {
+            let mut e = app.inner.lock();
+            for oid in ["a", "b", "c"] {
+                e.received(oid, "Listener", "private query");
+                if oid != "c" {
+                    let track = json!({"title":oid,"url":format!("https://www.youtube.com/watch?v={oid}bcdef12345"),"duration":120});
+                    e.commit_order(oid.into(), "private query".into(), Ok((track, None)));
+                }
+            }
+            let s = e.snapshot();
+            let first = s["queue"][0]["eid"].clone();
+            let last = s["queue"][1]["eid"].clone();
+            e.command(&json!({"cmd":"play_now","eid":first})).unwrap();
+            assert_eq!(e.snapshot()["now"]["eid"], first);
+            e.external_status("a", false);
+            assert_eq!(e.snapshot()["added"]["id"], last);
+            e.external_status("b", false);
+            e.external_status("b", false);
+            e.external_status("c", false);
+            assert!(e.snapshot()["added"].is_null());
+            assert_eq!(e.order_count(), 0);
+            assert_eq!(e.history()["items"].as_array().unwrap().len(), 3);
+            assert!(e.pending_answers().is_empty());
+            (first, last)
+        };
+        assert!(replies.try_recv().is_err());
+        let replay = json_response(&router, get_request("/api/orders?after=0&poll=true")).await;
+        let events = replay["events"].as_array().unwrap();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0], json!({"seq":3,"status":"removed","ids":[first]}));
+        assert_eq!(events[1], json!({"seq":4,"status":"removed","ids":[last]}));
+        assert_eq!(events[2]["status"], "rejected");
+        assert!(events[2].get("title").is_none());
     }
 
     #[tokio::test]
@@ -2390,6 +2528,62 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn shuffle_leaves_checkpoints_alone_and_persists_every_completed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let rows: Vec<_> = (0..8)
+            .map(|i| {
+                let key = i / 4;
+                let artist = if key == 0 { "A" } else { "B" };
+                json!({
+                    "row_id": format!("row{i}"),
+                    "url": format!("https://example.test/{key}"),
+                    "title": format!("Song {key}"),
+                    "artist": artist
+                })
+            })
+            .collect();
+        let (instance, active) = {
+            let mut e = app.inner.lock();
+            e.lib.save_broadcast("target", "Test", rows.clone());
+            e.lib.import_list("target").unwrap().import =
+                Some(std::sync::Arc::new(json!({"pending":[1]})));
+            (e.instance, e.lib.active.clone())
+        };
+        let request = |instance| {
+            post_request(
+                "/api/cmd",
+                json!({"cmd":"pl_shuffle","instance":instance,"id":"target"}),
+            )
+        };
+        assert_eq!(json_response(&router, request(instance)).await["ok"], false);
+        {
+            let mut e = app.inner.lock();
+            let p = e.lib.import_list("target").unwrap();
+            assert_eq!(p.tracks.as_slice(), rows);
+            assert!(p.import.take().is_some());
+        }
+        assert_eq!(
+            json_response(&router, request(instance.wrapping_add(1))).await["ok"],
+            false
+        );
+        assert_eq!(json_response(&router, request(instance)).await["ok"], true);
+        let disk = store::Library::load(dir.path());
+        assert_eq!(disk.active, active);
+        let p = disk.get("target").unwrap();
+        assert_eq!(p.pos, 0);
+        assert!(
+            p.tracks
+                .windows(2)
+                .all(|pair| pair[0]["artist"] != pair[1]["artist"])
+        );
+        let mut saved = p.tracks.to_vec();
+        saved.sort_by(|a, b| text(&a["row_id"]).cmp(text(&b["row_id"])));
+        assert_eq!(saved, rows);
+    }
+
+    #[tokio::test]
     async fn smart_mix_switch_uses_the_same_playlist_and_rejects_stale_edits() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = App::new(dir.path());
@@ -2617,6 +2811,76 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn collection_import_publishes_one_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let pid = app.inner.lock().lib.active.clone();
+        let source = "https://example.test/list";
+        for (index, title) in ["First", "Second"].into_iter().enumerate() {
+            let before = app.inner.lock().lib.rev;
+            let song = json!({"url":"https://example.test/song","title":title,"duration":60});
+            let reply = apply_listing(
+                &app,
+                &pid,
+                source,
+                json!({}),
+                (title.into(), vec![song.clone(), song.clone()], true, false),
+            );
+            assert_eq!(reply.0["ok"], true);
+            assert_eq!(reply.0["added"], 1);
+            assert_eq!(app.inner.lock().lib.rev, before + 1);
+            let saved = store::Library::load(dir.path());
+            assert_eq!(saved.active, pid);
+            assert_eq!(saved.lists.len(), index + 1);
+            let list = saved.get(text(&reply.0["pid"])).unwrap();
+            assert_eq!(list.id == pid, index == 0);
+            assert_eq!(list.name, title);
+            assert_eq!(list.source, source);
+            assert_eq!(list.tracks.as_slice(), [song]);
+            assert_eq!(saved.get(&pid).unwrap().name, "First");
+        }
+    }
+
+    #[tokio::test]
+    async fn collection_import_retries_the_populated_list_after_a_failed_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let pid = app.inner.lock().lib.active.clone();
+        let own = json!({"url":"https://example.test/own","duration":60});
+        app.inner.lock().lib.add(&pid, vec![own]);
+        let before = app.inner.lock().lib.rev;
+        let path = dir.path().join("playlists.json");
+        let backup = dir.path().join("original.json");
+        std::fs::rename(&path, &backup).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let song = json!({"url":"https://example.test/new","duration":60});
+        let reply = apply_listing(
+            &app,
+            &pid,
+            "https://example.test/list",
+            json!({}),
+            ("Mix".into(), vec![song.clone()], true, false),
+        );
+        assert_eq!(reply.0["ok"], false);
+        {
+            let e = app.inner.lock();
+            assert!(e.lib.can_retry());
+            assert_eq!(e.lib.rev, before + 1);
+            assert_eq!(
+                e.lib.lists[1].tracks.as_slice(),
+                std::slice::from_ref(&song)
+            );
+        }
+        std::fs::remove_dir(&path).unwrap();
+        std::fs::rename(&backup, &path).unwrap();
+        assert_eq!(store::Library::load(dir.path()).lists.len(), 1);
+        app.inner.lock().lib.retry_save();
+        let saved = store::Library::load(dir.path());
+        assert_eq!(saved.lists.len(), 2);
+        assert_eq!(saved.lists[1].tracks.as_slice(), [song]);
+    }
+
+    #[tokio::test]
     async fn empty_import_does_not_convert_a_personal_list_or_create_another_one() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = App::new(dir.path());
@@ -2672,6 +2936,10 @@ mod tests {
                 "/widget-themes.css",
                 &include_bytes!("../web/widget-themes.css")[..],
             ),
+            (
+                "/widget-ornaments.png",
+                &include_bytes!("../web/designs/ornaments.png")[..],
+            ),
         ] {
             let res = router.clone().oneshot(get_request(path)).await.unwrap();
             assert_eq!(res.headers()[header::CACHE_CONTROL], "no-store");
@@ -2680,11 +2948,15 @@ mod tests {
         for (path, markers) in [
             (
                 "/widget-themes.js",
-                ["function widgetFace(", "function mountDesign("],
+                [
+                    "function widgetFace(",
+                    "function mountDesign(",
+                    "nocturneMotion(",
+                ],
             ),
             (
                 "/widget-designs.css",
-                [".jelly.clip", ".pulse[data-material"],
+                [".jelly.clip", ".pulse[data-material", ".relic.clip"],
             ),
         ] {
             let res = router.clone().oneshot(get_request(path)).await.unwrap();
@@ -2886,7 +3158,7 @@ mod tests {
                 .now_or_never()
                 .is_none()
         );
-        app.inner.lock().lib.flush_on_exit();
+        app.inner.lock().lib.flush_on_exit().unwrap();
         let saved = store::Library::load(dir.path());
         assert_eq!(saved.get(&pid).unwrap().tracks[0]["duration"], 12);
     }
@@ -2931,6 +3203,52 @@ mod tests {
                 .enumerate()
                 .all(|(i, t)| t["duration"] == i + 1)
         );
+    }
+
+    #[tokio::test]
+    async fn repeated_import_rows_share_one_metadata_request_after_a_move() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let pid = app.inner.lock().lib.active.clone();
+        let a = "https://example.test/recording?key=a";
+        let b = "https://example.test/recording?key=b";
+        {
+            let mut engine = app.inner.lock();
+            let list = engine.lib.import_list(&pid).unwrap();
+            for (i, url) in [a, b, a, a, a].into_iter().enumerate() {
+                list.insert_import(i, json!({"url":url,"row_id":i.to_string()}));
+            }
+            // The first A already has metadata. All pending positions are stale.
+            Arc::make_mut(&mut list.tracks)[0]["duration"] = json!(99);
+        }
+        let calls = Mutex::new(Vec::new());
+        let urls = [a, a, b, a]
+            .into_iter()
+            .enumerate()
+            .map(|(i, url)| (i + 5, url.to_string()))
+            .collect();
+        fill_metadata(&app.inner, &pid, urls, |(hint, url)| {
+            calls.lock().push(url.clone());
+            let index = app
+                .inner
+                .lock()
+                .lib
+                .get(&pid)
+                .unwrap()
+                .pending_index(hint, &url)
+                .unwrap();
+            let duration = if url == a { 12 } else { 23 };
+            std::future::ready(Some((index, url, json!({"duration":duration}))))
+        })
+        .await;
+        assert_eq!(calls.into_inner(), [a, b]);
+        let saved = store::Library::load(dir.path());
+        let rows = &saved.get(&pid).unwrap().tracks;
+        assert_eq!(rows.len(), 5);
+        for (i, duration) in [99, 23, 12, 12, 12].into_iter().enumerate() {
+            assert_eq!(rows[i]["duration"], duration);
+            assert_eq!(rows[i]["row_id"], i.to_string());
+        }
     }
 
     #[tokio::test]

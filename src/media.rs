@@ -731,6 +731,17 @@ pub struct Cached {
     pub seconds: f64,
 }
 
+impl Cached {
+    // The seek slider leaves headroom. A saved cursor can be inside it.
+    pub(crate) fn seek(&self, requested: f64, resuming: bool) -> f64 {
+        if resuming && requested < self.seconds {
+            requested
+        } else {
+            requested.min((self.seconds - 0.5).max(0.))
+        }
+    }
+}
+
 struct Data {
     ready: VecDeque<Cached>,
     busy: HashMap<String, tokio::task::AbortHandle>,
@@ -848,7 +859,7 @@ impl Data {
                         c.track.clone(),
                         Some(c.path.clone()),
                         c.seconds,
-                        next.position.min((c.seconds - 0.5).max(0.)),
+                        c.seek(next.position, true),
                     )
                 } else if let Some((track, duration)) = &next.remote {
                     (track.clone(), None, *duration, next.position)

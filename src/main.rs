@@ -231,18 +231,72 @@ async fn start(dir: &Path) -> Result<()> {
     worker.abort();
     let _ = worker.await;
     profiles.shutdown().await;
-    app.inner.lock().save_airtime_on_exit();
+    let airtime = app.inner.lock().save_airtime_on_exit();
     let donation_result = app.donations.shutdown(donations).await;
     while let Ok((oid, ok)) = answers.try_recv() {
         app.twitch.answer(&oid, ok);
     }
     app.twitch.shutdown().await;
-    let mut engine = app.inner.lock();
-    engine.lib.flush_on_exit();
-    engine.retry_history();
-    engine.save_settings();
+    let result = finish_shutdown(&app.inner, [outcome, airtime, donation_result]).await;
     drop(socket);
-    outcome.and(donation_result)
+    result
+}
+
+// The panel has stopped. Attempt every independent write before reporting
+// failures through the normal exit dialog and log.
+async fn finish_shutdown(inner: &Shared, prior: [Result<()>; 3]) -> Result<()> {
+    let playlists = inner.lock().lib.flush_on_exit();
+    let history = engine::Engine::flush_history_on_exit(inner).await;
+    let settings = inner.lock().try_save_settings();
+    let errors = prior
+        .into_iter()
+        .chain([playlists, history, settings])
+        .filter_map(Result::err)
+        .map(|err| format!("{err:#}"))
+        .collect::<Vec<_>>();
+    anyhow::ensure!(errors.is_empty(), "{}", errors.join("\n"));
+    Ok(())
+}
+
+#[cfg(test)]
+#[tokio::test]
+async fn final_writes_report_each_failed_file_and_still_save_the_others() -> Result<()> {
+    use std::fs;
+    for blocked in ["playlists.json", "player.json", "airtime.json"] {
+        let dir = tempfile::tempdir()?;
+        let (app, _) = App::new(dir.path());
+        {
+            let mut e = app.inner.lock();
+            let pid = e.lib.active.clone();
+            e.lib.add(
+                &pid,
+                vec![serde_json::json!({"url":"https://example.test/a"})],
+            );
+            e.lib.set_pos(&pid, 1);
+            e.s["volume_self"] = 0.125.into();
+            e.observe_broadcast(Some(1));
+        }
+        let file = dir.path().join(blocked);
+        if file.exists() {
+            fs::rename(&file, dir.path().join("previous.json"))?;
+        }
+        fs::create_dir(&file)?;
+        let airtime = app.inner.lock().save_airtime_on_exit();
+        let error = finish_shutdown(&app.inner, [Ok(()), airtime, Ok(())])
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains(blocked), "{error:#}");
+        if blocked != "playlists.json" {
+            assert_eq!(store::Library::load(dir.path()).lists[0].pos, 1);
+        }
+        if blocked != "player.json" {
+            assert_eq!(store::try_settings(dir.path())?["volume_self"], 0.125);
+        }
+        if blocked != "airtime.json" {
+            assert!(dir.path().join("airtime.json").is_file());
+        }
+    }
+    Ok(())
 }
 
 #[tokio::main]

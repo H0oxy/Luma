@@ -1,5 +1,53 @@
 # Playback recovery and transition controls
 
+## Play and Pause could cut a waveform abruptly
+
+- **Symptom** Pausing an audible track could produce a click. Resuming
+  started at full level. Near the end of a cached track, Play could repeat
+  part of the last half second.
+- **Cause** Pause immediately discarded decoded audio. Play reopened the
+  source with the generic seek clamp, even for an exact device cursor.
+- **Fix** The panel acknowledges Pause immediately. The primary callback
+  applies a 100 ms smoothstep to the complete mix, before ducking and the
+  separate device gains. A short buffered tail uses only its remaining
+  whole frames. The engine waits for the mirror or Bridge acknowledgement
+  before saving the cursor. A stalled output has a 500 ms deadline. Required
+  streams still use the confirmed stream position and actual delivered time.
+  Silence added by a callback advances neither clock.
+  Play during this interval reverses the curve on the same decoder.
+  Even a pause on the first rising block gets the full window when audio
+  is available. If a track changes during the rise, the next mix inherits
+  the last gain before its first output frame.
+  After a completed pause, Play fades in over 4,410 source frames at
+  44.1 kHz. A valid cached resume cursor can lie inside the final half
+  second. Explicit seeks keep their existing limit. A verified end reached
+  during the tail leaves the successor queued until Play.
+- **Verification** The `audio::transport`, `engine::tests::transport` and
+  in-memory Bridge tests cover frame boundaries, short tails, rapid clicks,
+  position, stream lag, seek, queue ownership and credit. A constant stereo
+  fixture at +12,000 and −6,000 reached the pause command at 10.010 s.
+  On v0.10.0 the largest adjacent left-channel step was 12,000 in each
+  direction. The same fixture now parks at 10.110 s with a maximum step
+  of 5 on each ramp. This measures a discontinuity on the fixture only.
+
+### Play/Pause integration checks
+
+- The web test `both Play buttons follow the paused state and the final
+  device cursor` checks the icons, the timer crossing a second boundary,
+  the displayed entry ID and both volume settings. A separate headless
+  Chrome run used the actual `/panel` in a temporary profile. A second
+  click after 20 ms kept the same playback session in the mini player.
+- Run `cargo test --locked panel_transport_keeps_one_decoder_and_one_request_credit -- --ignored --test-threads=1 --nocapture`
+  on Windows with FFmpeg and an output device. The test starts its own
+  HTTP server on loopback, uses silent WAVs and sets both player gains to
+  zero. In the three-second fixture, pausing at 2.600 s resumed at 2.700 s.
+  The viewer request received exactly 0.330 s of confirmed mirror credit
+  before resuming and completing once. The test uses a local reply channel.
+- Muted output tests kept the active Smart and ordinary overlap cursors
+  stable after the tail and resumed both mixes. The OBS test uses the real
+  sender against a private in-memory receiver. A live OBS scene and
+  subjective listening were outside these checks.
+
 ## Repeated sections could settle a partly skipped short request
 
 - **Symptom** Playing the first three seconds of a six-second request twice,
@@ -19,7 +67,7 @@
   covers dropped stream frames and pause. The optional FFmpeg test
   `simultaneous_orders_share_one_probe_and_keep_separate_answers` drives
   three seconds of output callbacks so both the duration and source
-  coverage reach settlement. Its old fixture set only the duration counter.
+  coverage reach settlement.
 
 ## An offline audio copy could restore a video URL from an old proxy
 
@@ -65,36 +113,139 @@
 - **Verification** `seek_preserves_a_loop_only_with_the_original_outgoing_audio`
   changes each side independently while preserving the waveform anchors.
 
-## Manual transition documentation
+## Previous loses the next transition
 
-The bundled guide previously described Next and chat skip as direct changes.
-Both translations now describe the independent manual switch, its default
-1.5-second duration and its 0.1–3 second range. The labels match
-`web/studio.js`. The duration limits and defaults match `Engine::manual_fade_ms`.
+An interrupted personal track could return to the queue with its old
+position and listening counters. This prevented a fresh overlap. Returning
+to a personal successor now starts a new playback occurrence from zero.
+Viewer requests retain their position and credit. The engine can keep one
+previously verified recording pair if the files, gains and marks still
+match. The graph follows the current playback occurrence.
 
-## December 20 audit follow-up
+Queue and graph tests cover both directions of navigation and distinguish
+a replay from an outstanding paid request.
 
-The [0.7.3 fixes](bugs.md#073-audit-follow-up) remain in the following paths.
-This is a source comparison. The new cases above extend findings 13 and 15.
+## Slow or stale previews
 
-| Finding | Current behavior |
-| --- | --- |
-| 7 | `Entry::resolve` leaves failed fallback preloads retryable. |
-| 9 | The cache limits completed copies to 12, each file to 128 MiB and total reservations to 512 MiB. |
-| 13, 15 | The engine separates listening time from seek position and invalidates old signed streams on a route change. |
-| 18 | EventSub buffers two ordered checks. Each music lookup has a 25-second budget. |
-| 25, 26 | Playback retains the gain mode on resume and bounds cached seeks by measured duration. An explicit seek may adopt a verified prepared gain for a saved transition. |
-| 27–29 | Requeued requests retain a source position. Failure streaks belong to the active playlist. Mirror position and rendered credit use distinct counters. |
-| 30 | Format selection prefers a declared audio codec. |
-| 31–33 | Priority preparation waits for decoded audio, checks queue priority and respects pause. |
-| 34 | Validation and playback recheck the applicable request policy. |
+The background worker used to discard completed pairs on navigation.
+A cached recording without a gain could also wait indefinitely. The
+[queue lookahead](crossfade-preview.md#queue-lookahead) keeps eligible
+recent results, requests missing local gain measurements and reports
+when the player will calculate the transition during playback.
 
-## Optional integration tests
+A profile update could also leave a warm preview using an earlier cue.
+The graph and click now share a key that includes the effective marks
+from the playlist and profile. Tests change the profile while keeping the
+playlist revision fixed. Other fixtures cover five cached pairs, pause,
+file eviction and gain changes.
 
-The Windows test process exited with 0xc0000005 during the local preview
-graph check while another suite was also running. The graph check passed
-alone and then with 12 other local tests, using one test thread and
-`RUST_MIN_STACK=16777216`. These runs changed both concurrency and available
-stack space. The cause remains unconfirmed. The successful cases include
-the five cached transitions across Next, Previous and pause, simultaneous
-orders, imports and cache recovery from synthetic loopback recordings.
+## Repeated manual skips
+
+A manual skip during a fade could carry part of an older song into the
+next transition. A manual selection now retires the previous mix and
+joins from the last delivered stereo value. If the device block ended
+with padding, the new fade starts from silence. The priority-request
+path still carries a short part of the active mix.
+
+The mixer tests isolate successive recordings on opposite channels and
+check continuity after a buffer underrun. See [manual transition
+settings](crossfade.md#smooth-switching) for the controls.
+
+## Gaps and delayed titles between tracks
+
+The engine previously opened a decoder and a new pair of output streams
+when each track was selected. Even a cached recording could start late.
+The panel and widget waited for their next poll to update the title.
+
+The engine prepares a standby decoder for the predicted next file and
+checks the file, position, gain and source again at activation. A changed
+route requires a fresh open. Healthy audio streams can continue across
+a handoff. Each song keeps its own playback cursor and request counters.
+The panel subscribes to `/api/updates` and the widget to
+`/api/orders?updates=true`. Clock refreshes and fallback polling cover
+a stalled connection.
+
+A matching direct file on an allowed host can reuse a recent probe at
+offset zero. Seeking still uses the normal decoder path. Simultaneous
+lookups can share a result while each order keeps its own queue position,
+policy check and redemption decision.
+
+The [transition checks](latency.md#track-transitions-in-074) cover two
+device clocks, queue changes, late gain measurements and stale results.
+
+## A late Pause callback could change the next command
+
+Skip or Play now arriving after the final block could refund or requeue a
+fully played short order. A late mirror callback could also play frames
+past the parked position. Stop callbacks under the output lock before
+taking credit. Only a draining decoder with no remaining source frames
+and a confirmed required output can report completion at this boundary.
+
+The 30-second credit and the 50 ms short-track gap are checked on the
+output frame grid. A late return through the queue keeps a valid saved
+cursor even inside the final half second. Explicit seeks keep their cap.
+[Review tests](review-playback-imports.md) cover the boundary on both
+sides, a stalled mirror and a muted return through the panel API.
+
+## Cached pairs and paused priority
+
+A later transition could reserve the only worker while all shared analysis
+slots were busy. When the nearer pair became ready it still had to wait.
+The worker checks its queue position again after obtaining a slot. The
+five-pair test makes A→B eligible while B→C waits and verifies that A→B
+starts first. Running renders keep their slot until they finish.
+
+An explicit A→B graph could keep B while paused with priority request R.
+Forecasts and the two upcoming widget cards now use the same priority and
+explicit row rules. Actual playback still waits for Play. The
+[integration checks](audit-integrated-playback.md) add a personal song,
+pause, add R and cancel it. The graph returns to B and the personal song
+keeps its place.
+
+## A missed local pickup could still discard the introduction
+
+A repeated musical pickup could start 4.96 s into the incoming recording
+after a five-second transition lost two seconds of its overlap. With timed
+processing a stalled transition could even become a plain fade and keep
+the cancelled cut.
+
+The transfer guard recognized an indexed cue and a verified interval.
+The short-window planner can independently select a later musical entrance
+and record only `musical_entry`. Its source offset survived the fallback.
+
+Reject that transfer at the same deadline when the plan skips incoming
+frames. Make the decision before touching either buffer. The existing
+caller restores the head, finishes A and leaves the ordinary EOF checks
+in charge of genuine padding. The admission deadline remains 40 ms.
+
+The [source-clock tests](../src/audio/crossfade/timing.rs) let the actual
+planner choose a repeated pickup. Zero and 1,764 frames of delay keep the
+entrance. At 1,765 and 88,200 the caller retains both original buffers.
+A [second regression](../src/audio/crossfade/render_pair/transfer_tests.rs)
+covers a timed sweep and stretched tail with and without a cue. See the
+[panel and playback measurements](crossfade-placement-transfer.md).
+
+The same missed pickup could leave 1.28 s of verified padding playing
+after the music ended in A. The check for a natural ending excluded
+plans tagged `musical_entry`. Apply the ordinary stereo check to these
+local cuts too. Keep 40 ms of release. The [gapless replay](crossfade-late-entrances.md#padding-after-a-missed-local-pickup)
+preserved 381,465 frames that the original plan would have skipped
+at the end of A. Both late replays kept B intact.
+
+## A late plain fade could discard a quiet phrase
+
+Even without a musical cue, the relative fade detector could choose
+a start several seconds past an active introduction. A timed plan that
+missed its deadline lost the processing but kept the cut. In one case
+the graph still advertised the previous bass event.
+
+Compare the proposed skip with the ordinary EOF permission during
+preparation. Reject a late timed replacement that would exceed it.
+Restore B and let A finish with at most its verified stereo padding
+removed. In a valid plain replacement drop the stale bass marker,
+relay mode and natural level change from the graph data.
+
+The [before and after checks](crossfade-late-entrances.md) recover
+5.50, 10.00 and 7.75 seconds on three late starts. A control retains
+its 1.81 s technical skip. A second control keeps its start and loses
+only the obsolete graph fields.
