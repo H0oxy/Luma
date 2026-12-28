@@ -25,6 +25,7 @@ For every GitHub release, follow the [release notes instructions](docs/developme
 - [Morning listening](docs/crossfade-morning-listening.md) records the separate blind results and future sampling exclusions.
 - [Quiet openings](docs/crossfade-quiet-openings.md) tests the missing phrase, outgoing room and low entrance together.
 - [Late entrances](docs/crossfade-late-entrances.md) compares relative cuts, technical padding and actual starts after the splice deadline.
+- [Quiet phrases and outgoing accents](docs/crossfade-joint-entry.md) checks the selected handoff against the last exposed attack and the incoming phrase.
 - [Outgoing midrange](docs/crossfade-foreground.md) covers one-sided EQ and the checks that keep it optional.
 - [Overlap levels](docs/crossfade-levels.md) covers local normalization and gain recovery.
 - [Comparing automatic transitions](docs/crossfade-selection.md) covers early rhythmic exits, unmarked intros and separate gain checks.
