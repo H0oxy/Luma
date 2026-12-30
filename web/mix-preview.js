@@ -466,7 +466,7 @@ const MixPreview = (() => {
       const text=byline(card.a,joinAt(join));
       if(card.left.note.textContent!==text)card.left.note.textContent=text;
     };
-    const status=live?L("Текущий переход","Current transition"):
+    const status=r.provisional?L("По буферу","From buffer"):live?L("Текущий переход","Current transition"):
       active||card.eid?L("Схема готова","Graph ready"):L("Предпросмотр","Preview");
     card.brief.textContent=status+" · "+seconds(r.seconds);
     card.brief.classList.toggle("ready",!!(live||active||card.eid));
@@ -477,6 +477,7 @@ const MixPreview = (() => {
     card.content.replaceChildren(
       card.left.line,timeline,card.right.line,
       controls,
+      ...(r.provisional ? [h("small",{class:"pair-note",text:L("Предварительный расчёт по буферу","Estimated from buffered audio")})] : []),
       ...(parts.cue ? [row(L("Музыкальная точка","Musical cue"),parts.cue.label,"pair-cue")] : []),
       ...(method ? [row(L("Сведение","Blend"),method)] : []),
       ...(mixSource ? [row(L("Разметка","Timing"),mixSource)] : []),

@@ -167,6 +167,18 @@ leaves the read alone. No edit repeats an explicit play command.
 The panel tests delay the response across a library refresh, check both
 covers, and update the live join again after the labels change.
 
+## Standby preview
+
+If the next file copy fails but its normal playback decoder opens, the
+nearest transition can use up to 21 seconds of its buffered opening and
+the current verified local ending. This is a one-shot, display-only
+estimate. It opens no new stream, publishes no cache file and cannot
+select playback gain or authorize a cut. Playback can interrupt the read
+and keeps all the decoded bytes. A new recording, queue occurrence,
+gain or verified file invalidates the estimate. The live graph takes
+precedence. If neither source can supply the needed window, the panel
+continues to explain that timing has to wait for playback.
+
 ## Duration
 
 The playlist header estimates one pass, excluding the wraparound pair,

@@ -287,6 +287,99 @@ async fn shared_short_window_preserves_both_edge_clocks() {
 }
 
 #[tokio::test]
+#[ignore = "Uses FFmpeg and loopback to simulate a refused copy with a working playback stream"]
+async fn standby_graph_survives_a_failed_copy_without_a_seek_or_a_reopen() {
+    use axum::{Router, routing::get};
+    let files = Router::new()
+        .route("/a.wav", get(async || tone(440.)))
+        .route("/b.wav", get(async || tone(660.)));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, files).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let cache = app.inner.lock().cache.clone();
+    let [a, b] = ["a", "b"]
+        .map(|id| json!({"url":format!("http://{host}/{id}.wav"),"title":id,"duration":16}));
+    let left = string(&a, "url");
+    let first = Arc::new(music::direct::probe(left, "").await.unwrap());
+    cache.fetch(url_key(left), first, 16., true);
+    tokio::time::timeout(Duration::from_secs(8), cache.wait_for_file(&url_key(left)))
+        .await
+        .unwrap();
+    let track = Arc::new(music::direct::probe(string(&b, "url"), "").await.unwrap());
+    serving.abort();
+    let _ = serving.await;
+    let next = {
+        let mut e = app.inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(&pid, vec![a.clone()]);
+        e.take_next();
+        e.paused = false;
+        e.s["crossfade_seconds"] = json!(5);
+        e.s["crossfade_gapless"] = json!(true);
+        e.s["normalize"] = json!(true);
+        let next = e.entry(Origin::Manual, b.clone(), String::new());
+        next.remember_stream(&track, &e.s);
+        e.orders.push_back(next.clone());
+        e.prepare_pairs(std::slice::from_ref(&next));
+        next
+    };
+    cache.preload_failed(&next.key());
+    cache.prime(vec![crate::media::Next {
+        key: next.key(),
+        position: 0.,
+        gain: None,
+        remote: Some((track.clone(), 16.)),
+        draining: false,
+    }]);
+    let ready = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            {
+                let mut e = app.inner.lock();
+                e.prepare_pairs(std::slice::from_ref(&next));
+                let graph = e.active_transition(true);
+                if graph["ready"] == true {
+                    break graph;
+                }
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(ready["preview"]["provisional"], true);
+    assert!(ready["preview"]["envelope"].is_array());
+    {
+        let mut e = app.inner.lock();
+        assert_eq!(e.position, 0.);
+        assert!(
+            e.prepared_mix(
+                &a,
+                &b,
+                CueHints {
+                    deep_entry: true,
+                    ..Default::default()
+                }
+            )
+            .is_none()
+        );
+        assert_eq!(e.forecast_exit().unwrap().1, "estimate");
+        e.orders.front_mut().unwrap().id += 1;
+        assert_eq!(e.active_transition(false)["ready"], false);
+    }
+    let source = Source {
+        track,
+        local: None,
+        gain: 0.,
+        expected: 16.,
+    };
+    let start = cache.prepare(&next.key(), &source, 0.).await.unwrap();
+    assert!(start.buffered_head().len() >= crate::audio::pcm_bytes(15.9));
+    assert!(cache.file(&next.key()).is_none());
+}
+
+#[tokio::test]
 #[ignore = "Uses FFmpeg and loopback to verify queue planning without an active network"]
 async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     use axum::{Router, routing::get};

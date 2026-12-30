@@ -12,14 +12,17 @@ use std::{
     collections::{HashMap, HashSet, VecDeque},
     path::{Path, PathBuf},
     process::Stdio,
-    sync::{Arc, Weak},
+    sync::{
+        Arc, Weak,
+        atomic::{AtomicBool, Ordering},
+    },
     time::Duration,
 };
 use tempfile::TempPath;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::Command,
-    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
+    sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, oneshot, watch},
     time::{sleep, timeout},
 };
 
@@ -921,6 +924,9 @@ struct Standby {
     seek: f64,
     created: std::time::Instant,
     promote: Option<tokio::sync::oneshot::Sender<()>>,
+    sample: Option<oneshot::Sender<oneshot::Sender<Vec<u8>>>>,
+    release: Option<oneshot::Sender<()>>,
+    opened: Arc<AtomicBool>,
     task: tokio::task::JoinHandle<Result<Prepared>>,
 }
 
@@ -933,11 +939,19 @@ impl Drop for Standby {
 impl Standby {
     fn spawn(source: Source, seek: f64, openings: Arc<Semaphore>, delay: Option<Duration>) -> Self {
         let (promote, mut start) = tokio::sync::oneshot::channel();
+        let (sample, request) = oneshot::channel::<oneshot::Sender<Vec<u8>>>();
+        let (release, claimed) = oneshot::channel();
+        let opened = Arc::new(AtomicBool::new(false));
+        let can_sample =
+            source.local.is_none() && delay.is_some() && seek == 0. && source.expected >= 4.;
         Self {
             source: source.clone(),
             created: std::time::Instant::now(),
             seek,
             promote: Some(promote),
+            sample: can_sample.then_some(sample),
+            release: Some(release),
+            opened: opened.clone(),
             task: tokio::spawn(async move {
                 // A manual selection bypasses both the grace period for a
                 // finishing download and the limit on speculative opens.
@@ -956,19 +970,39 @@ impl Standby {
                 } else {
                     None
                 };
-                if opening.is_some() && source.track.audio.youtube_cdn() {
+                let mut pcm = if opening.is_some() && source.track.audio.youtube_cdn() {
                     source
                         .track
                         .fastest(Some(start), |stream| source.open_stream(stream, seek))
                         .await
                 } else {
                     source.prepare(seek).await
+                }?;
+                drop(opening);
+                // Only the nearest pair can ask for a prefix, once per decoder.
+                // Keep every byte in Prepared. A playback claim interrupts both
+                // the wait for a request and the read, even after promotion.
+                opened.store(true, Ordering::Release);
+                if can_sample && let Ok(mut reply) = request.await {
+                    tokio::select! {
+                        biased;
+                        _ = claimed => {}
+                        _ = reply.closed() => {}
+                        result = timeout(Duration::from_secs(5), pcm.mix_window(21)) => {
+                            if let Ok(Some(bytes)) = result && bytes.len() >= audio::pcm_bytes(source.expected.min(6.) - 0.1) {
+                                let _ = reply.send(bytes.to_vec());
+                            }
+                        }
+                    }
                 }
+                Ok(pcm)
             }),
         }
     }
 
     fn promote(&mut self) {
+        self.sample.take();
+        self.release.take();
         if let Some(send) = self.promote.take() {
             let _ = send.send(());
         }
@@ -1264,6 +1298,21 @@ impl Cache {
         self.data.lock().decoders.contains_key(key)
     }
 
+    pub(crate) fn standby_head(
+        &self,
+        key: &str,
+        track: &Arc<Track>,
+    ) -> Option<(oneshot::Receiver<Vec<u8>>, f64)> {
+        let mut data = self.data.lock();
+        let pending = data.decoders.get_mut(key)?;
+        if pending.source.local.is_some() || !Arc::ptr_eq(&pending.source.track, track) {
+            return None;
+        }
+        let (reply, receive) = oneshot::channel();
+        pending.sample.take()?.send(reply).ok()?;
+        Some((receive, pending.source.expected))
+    }
+
     pub fn prime(&self, next: Vec<Next>) {
         let mut d = self.data.lock();
         d.next = next;
@@ -1277,9 +1326,9 @@ impl Cache {
             d.claimed.retain(|k| k.strong_count() > 0);
             d.claimed.push(Arc::downgrade(&claim));
             d.next.retain(|n| n.key != key);
-            d.decoders
-                .remove(key)
-                .filter(|p| p.matches(source, seek) && (p.task.is_finished() || !p.check_stream()))
+            d.decoders.remove(key).filter(|p| {
+                p.matches(source, seek) && (p.opened.load(Ordering::Acquire) || !p.check_stream())
+            })
         };
         if let Some(mut pending) = pending {
             pending.promote();

@@ -324,10 +324,10 @@ impl Engine {
             // The graph already displays this prepared plan even when a
             // live gain may require revalidation. Its provisional marker
             // must describe the very same range, not a generic maximum.
-            if let Some((_, range)) =
+            if let Some((_, range, provisional)) =
                 self.prepared_for_display(next, duration, segment, span, resume, paid_budget)
             {
-                return Some((range, "prepared"));
+                return Some((range, if provisional { "estimate" } else { "prepared" }));
             }
         }
         if let Some(saved) = self.frozen_display() {
@@ -373,7 +373,7 @@ impl Engine {
         let paid_budget = paid_overlap_budget(old, self.playback.heard() + segment);
         if self
             .prepared_for_display(next, duration, segment, span, resume, paid_budget)
-            .is_some()
+            .is_some_and(|(_, _, provisional)| !provisional)
         {
             // Only at a user seek, not during uninterrupted playback or
             // pause/resume. The cached gain is now available and matches
@@ -392,7 +392,11 @@ impl Engine {
         span: f64,
         resume: f64,
         paid_budget: f64,
-    ) -> Option<(Arc<crate::audio::crossfade::PreparedPair>, (f64, f64, f64))> {
+    ) -> Option<(
+        Arc<crate::audio::crossfade::PreparedPair>,
+        (f64, f64, f64),
+        bool,
+    )> {
         let old = self.current.as_ref()?;
         if !smart(&self.s)
             || !gapless(&self.s)
@@ -419,9 +423,12 @@ impl Engine {
             incoming_seconds: span,
             ..Default::default()
         };
-        let prepared = self.prepared_mix(&old.meta, &next.meta, hints)?;
+        let (prepared, provisional) = match self.prepared_mix(&old.meta, &next.meta, hints) {
+            Some(plan) => (plan, false),
+            None => (self.standby_preview(next, hints)?, true),
+        };
         let range = prepared.display_exit(duration, segment, span)?;
-        (range.1 - range.0 <= paid_budget).then_some((prepared, range))
+        (range.1 - range.0 <= paid_budget).then_some((prepared, range, provisional))
     }
 
     // Only the small descriptor is included in routine panel snapshots.
@@ -520,7 +527,7 @@ impl Engine {
                     if include_report {
                         report = Some(plan.graph_report());
                     }
-                } else if let Some((prepared, range)) = self.prepared_for_display(
+                } else if let Some((prepared, range, provisional)) = self.prepared_for_display(
                     next,
                     duration,
                     segment,
@@ -532,7 +539,11 @@ impl Engine {
                     join = Some(range.0);
                     revision = format!("pair:{}", prepared.revision);
                     if include_report {
-                        report = Some(prepared.plan.graph_report());
+                        let mut graph = prepared.plan.graph_report();
+                        if provisional {
+                            graph["provisional"] = json!(true);
+                        }
+                        report = Some(graph);
                     }
                 }
             }

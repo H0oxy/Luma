@@ -9,6 +9,7 @@ use std::sync::Weak;
 
 mod edge;
 mod lane;
+mod standby;
 
 #[derive(PartialEq, Clone)]
 struct Pair {
@@ -145,6 +146,7 @@ struct Retained {
 #[derive(Default)]
 pub(super) struct Pairs {
     jobs: Vec<Job>,
+    standby: Option<standby::Preview>,
     // A small verified history covers quick Next/Previous without pinning
     // decoders or downloads. Pending, obsolete tasks are never retained.
     recent: Vec<Job>,
@@ -157,6 +159,7 @@ pub(super) struct Pairs {
 impl Pairs {
     pub(super) fn clear(&mut self) {
         self.jobs.clear();
+        self.standby = None;
         self.recent.clear();
         self.retained = None;
         self.previous = None;
@@ -165,6 +168,7 @@ impl Pairs {
 
     pub(super) fn pause(&mut self) {
         self.jobs.retain(|job| job.result.get().is_some());
+        self.standby.take_if(|job| job.pending());
         self.live = None;
     }
 }
@@ -315,6 +319,7 @@ impl Engine {
             self.endings.1.retained = None;
         }
         let mut previous = std::mem::take(&mut self.endings.1.jobs);
+        let mut standby = self.endings.1.standby.take();
         previous.append(&mut self.endings.1.recent);
         let Some(current) = self.current.as_ref() else {
             return;
@@ -371,6 +376,25 @@ impl Engine {
                 .is_some_and(|(saved, ready)| *saved == key && ready.valid(&key, &self.cache))
             {
                 // No speculative worker is needed for the previous pair.
+                continue;
+            }
+            if index == 0
+                && self.cache.preview_failed(&key.keys[1])
+                && !self.cache.preview_failed(&key.keys[0])
+            {
+                queue.standby = standby
+                    .take()
+                    .filter(|job| job.matches(&key, self.track_epoch, b));
+                if queue.standby.is_none() && !self.paused && !self.draining {
+                    queue.standby = standby::Preview::start(
+                        key,
+                        self.track_epoch,
+                        b,
+                        &queue.lane,
+                        self.cache.clone(),
+                        self.events.state_sender(),
+                    );
+                }
                 continue;
             }
             if queue.jobs.iter().any(|j| j.key == key)
@@ -432,7 +456,13 @@ impl Engine {
         // or reorders the queue. They never hold cache files open. Bound
         // retained audio (a retimed overlap may contain several MiB).
         let queue = &mut self.endings.1;
-        queue.lane.reorder(queue.jobs.iter().map(|j| &j.alive));
+        queue.lane.reorder(
+            queue
+                .standby
+                .iter()
+                .map(|s| &s.alive)
+                .chain(queue.jobs.iter().map(|j| &j.alive)),
+        );
         queue.recent = previous
             .into_iter()
             .filter(|j| {

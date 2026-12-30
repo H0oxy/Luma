@@ -1376,7 +1376,6 @@ impl Engine {
             next.truncate(limit);
         }
         let prepared = self.auto_successor().map(Entry::audio_key);
-        self.prepare_endings(&next);
         // Keep the queue identity before removing cached or repeated files.
         self.set_retry_head(next.first().map(|item| item.id));
         self.cache.prioritize(
@@ -1427,6 +1426,7 @@ impl Engine {
                     .collect(),
             );
         }
+        self.prepare_endings(&next);
         next.retain(|e| {
             let fresh = wanted.insert(e.key());
             let audio = e.audio_key();

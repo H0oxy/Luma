@@ -3307,12 +3307,13 @@ test("An album follows the actual plan immediately without starting a second sou
     assert.ok(calls[0].signal.aborted);
     run("Object.assign(S.active_transition,{key:'new',row_in:'id1',plan_revision:'pair:8'});MixPreview.state(S)");
     const preview={seconds:4,envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
-    calls[1].finish({key:"new",join:75,preview});
+    calls[1].finish({key:"new",join:75,preview:{...preview,provisional:smart_mix}});
     calls[0].finish({key:"ready",join:61,preview});
     await new Promise(resolve=>setImmediate(resolve));
     const rail=get("pair-rail");
     assert.ok(rail.lastChild.children[1].classList.contains("pair-chart"));
-    assert.match(brief(),/Схема готова · 4 с/);
+    assert.match(brief(),smart_mix?/По буферу · 4 с/:/Схема готова · 4 с/);
+    if(smart_mix)assert.match(mixReportText(rail.lastChild),/Предварительный расчёт по буферу/);
     assert.doesNotMatch(brief(),/Ожидаем/);
     assert.equal(rail.firstChild["aria-describedby"],"pair-brief");
     rail.firstChild.onclick();
