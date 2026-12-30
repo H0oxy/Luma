@@ -6152,6 +6152,34 @@ test("link analysis is optional, scoped to one draft and never starts from an es
   assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"4",expected_total:4});
 });
 
+test("an active mix can analyze missing rows without restoring or sorting the playlist",async()=>{
+  const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:120,...(i<100?{mix_intro:0,mix_bpm:120}:{})}));
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",smart_mix:true,tracks}]},
+    "/api/harmonic":{state:"idle"},
+    "/api/cmd":{ok:true,total:500,cached:100,new_scans:0,link_scans:400,deferred:400}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const host=get("mix-order"),controls=host.firstChild;
+  assert.equal(posts.length,0);
+  await host.lastChild.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).scope,"all");
+  assert.equal(controls.firstChild["aria-checked"],"true");
+  const help=controls.lastChild.lastChild;
+  assert.match(help.textContent,/100/);
+  data["/api/cmd"]={ok:true,total:500,cached:100,new_scans:400,link_scans:400,link_plan:"verified",eta_low:800,eta_high:4800};
+  await help.lastChild.onclick();await wait();
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:500,processed:100};
+  await controls.children[1].onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"all",expected_total:500,resume_mix:true,scan_links:true,link_plan:"verified"});
+  data["/api/cmd"]={ok:true,state:"cancelled",pid:"x",job:8};
+  await controls.lastChild.onclick();
+  assert.ok(posts.every(p=>p.cmd!=="harmonic_off"));
+  assert.equal(posts.at(-1).cmd,"harmonic_plan");
+  assert.equal(posts.at(-1).scan_links,undefined);
+});
+
 test("large playlist estimates the chosen scope before starting",async()=>{
   const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:240}));
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
@@ -6333,6 +6361,9 @@ test("volume card switches to the actual next crossfade and ignores stale report
   state.active_transition={...state.active_transition,key:"A-B-unavailable",status:"awaiting_live",reason:""};
   await tick();await wait();
   assert.match(mixReportText(graph.children[1]),/расчёт при переходе/);
+  state.active_transition={...state.active_transition,key:"A-B-refused",reason:"source"};
+  await tick();await wait();
+  assert.match(mixReportText(graph.children[1]),/Не удалось загрузить аудио заранее/);
   assert.equal(posts.filter(p=>p.cmd==="active_transition").length,0);
   const preview={title_out:"A",title_in:"B",seconds:3,bpm_out:120,bpm_in:125,dj_strategy:"relay",bass_focus:true,
     envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};

@@ -171,6 +171,7 @@ async fn limited_album_startup_local_fixture() {
                 Some(10),
                 None,
                 MixSources::Allowed,
+                false,
             )
             .await;
             let ack = t.elapsed();
@@ -435,6 +436,90 @@ async fn a_changed_mix_prefix_requires_a_new_link_estimate() {
 }
 
 #[tokio::test]
+async fn resume_active_mix_fills_only_missing_rows_in_the_reviewed_prefix() {
+    use crate::server::{json_response, post_request};
+    use axum::{Router, routing::get};
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+
+    let hits = Arc::new(AtomicUsize::new(0));
+    let reads = hits.clone();
+    let data = wav(&synthetic([261.63, 329.63, 392.], 120, 0, 0));
+    let files = Router::new().route(
+        "/one.wav",
+        get(move || {
+            reads.fetch_add(1, Relaxed);
+            async move { data }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/one.wav", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, files).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let pid = "album";
+    let rows: Vec<_> = (0..500).map(|i| {
+        let mut row = json!({"row_id":i.to_string(),"url":format!("https://example.invalid/{i}"),"duration":12});
+        if i < 100 {
+            row["mix_intro"] = json!(0.);
+            row["mix_bpm"] = json!(90+i%40);
+        } else {
+            row["url"] = json!(url);
+        }
+        row
+    }).collect();
+    let before = {
+        let (app, _) = crate::App::new(dir.path());
+        app.inner
+            .lock()
+            .lib
+            .save_broadcast(pid, "Album", rows.clone());
+        let router = crate::server::router(app.clone());
+        let instance = app.inner.lock().instance;
+        let start = json_response(&router, post_request("/api/cmd", json!({
+            "cmd":"harmonic_start","instance":instance,"pid":pid,"scope":"100","expected_total":100
+        }))).await;
+        assert_eq!(start["state"], "running");
+        assert_eq!(finished(&app.inner).await["analyzed"], 100);
+        app.inner.lock().lib.get(pid).unwrap().tracks.clone()
+    };
+    let (app, _) = crate::App::new(dir.path());
+    let router = crate::server::router(app.clone());
+    let instance = {
+        let mut e = app.inner.lock();
+        e.s["music_sites"] = json!(["127.0.0.1"]);
+        e.instance
+    };
+    let send = |body| json_response(&router, post_request("/api/cmd", body));
+    let mut body = json!({"cmd":"harmonic_plan","pid":pid,"instance":instance,"scope":"500","scan_links":true});
+    let plan = send(body.clone()).await;
+    assert_eq!(plan["cached"], 100);
+    assert_eq!(plan["new_scans"], 1);
+    body["cmd"] = json!("harmonic_start");
+    body["resume_mix"] = json!(true);
+    body["expected_total"] = plan["total"].clone();
+    body["link_plan"] = plan["link_plan"].clone();
+    let mut stale = body.clone();
+    stale["link_plan"] = json!("stale");
+    assert_eq!(send(stale).await["plan_changed"], true);
+    let start = send(body.clone()).await;
+    assert_eq!(start["state"], "running", "{start}");
+    let cancel =
+        send(json!({"cmd":"harmonic_cancel","instance":instance,"job":start["job"]})).await;
+    assert_eq!(cancel["state"], "cancelled");
+    assert_eq!(hits.load(Relaxed), 0);
+    assert_eq!(send(body).await["state"], "running");
+    assert_eq!(finished(&app.inner).await["analyzed"], 500);
+    assert_eq!(hits.load(Relaxed), 1);
+    server.abort();
+    let mut e = app.inner.lock();
+    let mixed = &e.lib.get(pid).unwrap().tracks;
+    assert!(same_order(mixed, &before));
+    assert_eq!(mixed[..100], before[..100]);
+    assert!(mixed[100..].iter().all(|row| row["mix_bpm"] == 120));
+    e.harmonic_off(pid);
+    assert!(same_order(&e.lib.get(pid).unwrap().tracks, &rows));
+}
+
+#[tokio::test]
 async fn album_mix_defers_links_until_explicitly_requested_even_after_restart() {
     use crate::server::{json_response, post_request};
     use std::sync::atomic::Ordering::Relaxed;
@@ -494,6 +579,10 @@ async fn album_mix_defers_links_until_explicitly_requested_even_after_restart() 
             assert_eq!(e.harmonic.completed.contains_key(pid), explicit);
         }
         if explicit {
+            // An explicit continuation can retry the failed or silent file.
+            // The ordinary off/on path below still does no extra reads.
+            assert_eq!(request("harmonic_plan").await["new_scans"], 1);
+            assert_eq!(hits.load(Relaxed), 1);
             assert_eq!(request("harmonic_off").await["ok"], true);
             assert_eq!(request("harmonic_plan").await["new_scans"], 0);
         }
@@ -1003,7 +1092,8 @@ async fn the_plan_checks_other_lists_without_learning_or_mutating_the_index() {
     }
     assert!(inner.lock().profiles.get(&url_key(url), 120.).is_none());
     let result =
-        Engine::harmonic_enable_scope(inner, &pid, "2", Some(2), None, MixSources::Allowed).await;
+        Engine::harmonic_enable_scope(inner, &pid, "2", Some(2), None, MixSources::Allowed, false)
+            .await;
     assert_eq!(result["state"], "running");
     assert_eq!(finished(inner).await["analyzed"], 2);
     assert_eq!(

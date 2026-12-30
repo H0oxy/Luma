@@ -52,6 +52,9 @@ impl Engine {
             self.reserve_mix();
             return;
         }
+        // Give the nearest verified pair first access to the shared analysis
+        // slots before scheduling the optional silence-only scans.
+        self.prepare_pairs(next);
         let mut previous = std::mem::take(&mut self.endings.0);
         for item in self.current.iter().chain(next.iter().take(1)) {
             let key = item.audio_key();
@@ -62,7 +65,7 @@ impl Engine {
             {
                 continue;
             }
-            if self.endings.0.contains_key(&key) {
+            if self.endings.0.contains_key(&key) || self.cache.preview_failed(&key) {
                 continue;
             }
             let scan = previous.remove(&key).unwrap_or_else(|| {
@@ -73,7 +76,9 @@ impl Engine {
                 let key = key.clone();
                 let task = tokio::spawn(async move {
                     // Never resolve or download a song just to look for silence.
-                    let copy = cache.wait_for_file(&key).await;
+                    let Some(copy) = cache.preview_file(&key).await else {
+                        return;
+                    };
                     let source = Source {
                         local: Some(copy.path),
                         track: copy.track,
@@ -96,7 +101,6 @@ impl Engine {
             self.endings.0.insert(key, scan);
         }
         self.reserve_mix();
-        self.prepare_pairs(next);
     }
 }
 

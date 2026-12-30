@@ -22,9 +22,9 @@ starts the mix. A new draft or a retry needs a fresh choice.
 The estimate starts at 2 to 12 seconds per new scan and then follows
 the measured rate. A failed estimate can be retried in the playlist.
 
-Only the selected prefix is analyzed and rearranged. Later rows keep
-their original positions. To extend a partial analysis, disable Smart
-mix and select a larger scope. The measurement cache remains available.
+Enabling Smart mix arranges only the selected prefix. In an enabled mix,
+**Analyze missing tracks** fills gaps in the first N visible rows without
+reordering. With 100 measured rows among 500, selecting 500 needs at most 400 new scans.
 
 The playlist file keeps a permutation in `original_order` only while the
 mix is on. Each entry maps one playing slot to its original position.
@@ -203,8 +203,8 @@ until its sort exits, even after cancellation.
 A regression with 14 measured rows and one silent WAV previously resumed
 at 93%. It now makes no second request, even after mixing another list.
 [Reopening an enabled mix](harmonic-tempo.md#reopening-a-saved-mix) restores its marker.
-Input edits, route changes during a session or reopening with the mix
-disabled allow a retry of missing measurements.
+An explicit continuation ignores the completion marker, reuses valid profiles
+and checks the selected links again. Only playback can supply cold YouTube rows.
 
 ## Reuse across playlists
 

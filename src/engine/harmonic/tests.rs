@@ -854,13 +854,29 @@ async fn limited_job_keeps_tail_and_allows_larger_scope_using_saved_profiles() {
     assert_eq!(preview["total"], 50);
     assert_eq!(preview["new_scans"], 0);
     // A changed estimate is rejected before creating a job.
-    let stale =
-        Engine::harmonic_enable_scope(inner, &pid, "50", Some(49), None, MixSources::Allowed).await;
+    let stale = Engine::harmonic_enable_scope(
+        inner,
+        &pid,
+        "50",
+        Some(49),
+        None,
+        MixSources::Allowed,
+        false,
+    )
+    .await;
     assert_eq!(stale["plan_changed"], true);
     assert_eq!(inner.lock().harmonic_status()["state"], "idle");
     assert_eq!(
-        Engine::harmonic_enable_scope(inner, &pid, "50", Some(50), None, MixSources::Allowed).await
-            ["total"],
+        Engine::harmonic_enable_scope(
+            inner,
+            &pid,
+            "50",
+            Some(50),
+            None,
+            MixSources::Allowed,
+            false
+        )
+        .await["total"],
         50
     );
     assert_eq!(finished(inner).await["state"], "done");
@@ -881,8 +897,16 @@ async fn limited_job_keeps_tail_and_allows_larger_scope_using_saved_profiles() {
         );
     }
     assert_eq!(
-        Engine::harmonic_enable_scope(inner, &pid, "all", Some(60), None, MixSources::Allowed)
-            .await["total"],
+        Engine::harmonic_enable_scope(
+            inner,
+            &pid,
+            "all",
+            Some(60),
+            None,
+            MixSources::Allowed,
+            false
+        )
+        .await["total"],
         60
     );
     assert_eq!(finished(inner).await["analyzed"], 60);

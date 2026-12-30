@@ -1282,6 +1282,7 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 expected,
                 d.get("link_plan").map(|v| v.as_str().unwrap_or_default()),
                 sources,
+                d["resume_mix"] == true,
             )
             .await
         } else if cmd == "harmonic_plan" {

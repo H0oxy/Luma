@@ -59,6 +59,14 @@ request edges. It waits for completed local files and any required fixed
 gains before acquiring its decoder slot. Pair analysis starts no extra
 downloads. Only one background pair can decode or render at a time.
 
+A failed preload used to leave the graph waiting for a file that would
+never arrive. A terminal source failure now releases speculative readers
+and reports `awaiting_live` with reason `source`. A new playback download
+clears the failure before waking the queue. The planner schedules pairs
+before optional silence scans. Loopback tests cover a single 403, a
+transient failure, and a normalized graph delivered by a state event
+while the playback position is still zero.
+
 A cancelled calculation keeps its worker permit until it returns.
 Its result cannot replace another job. Unchanged neighbors retain their
 plans across queue edits. The engine also keeps up to three recently

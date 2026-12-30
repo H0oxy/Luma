@@ -898,6 +898,7 @@ impl Cached {
 struct Data {
     ready: VecDeque<Cached>,
     busy: HashMap<String, tokio::task::AbortHandle>,
+    failed: HashSet<String>,
     gains: Value,
     next: Vec<Next>,
     decoders: HashMap<String, Standby>,
@@ -1100,6 +1101,7 @@ impl Cache {
             data: Mutex::new(Data {
                 ready: VecDeque::new(),
                 busy: HashMap::new(),
+                failed: HashSet::new(),
                 gains: levels,
                 next: Vec::new(),
                 decoders: HashMap::new(),
@@ -1158,6 +1160,40 @@ impl Cache {
             let changed = self.downloaded.notified();
             if let Some(copy) = self.file(key) {
                 return copy;
+            }
+            changed.await;
+        }
+    }
+
+    // A speculative preview can stop waiting after the ordinary download
+    // exhausts its retries. Playback still accepts a later successful copy.
+    pub(crate) fn preview_failed(&self, key: &str) -> bool {
+        self.data.lock().failed.contains(key)
+    }
+
+    pub(crate) fn preload_failed(&self, key: &str) {
+        let mut data = self.data.lock();
+        if data.ready.iter().any(|file| file.key == key)
+            || data
+                .busy
+                .get(key)
+                .is_some_and(|job| !job.is_finished() && job.id() != tokio::task::id())
+        {
+            return;
+        }
+        data.failed.insert(key.to_owned());
+        drop(data);
+        self.downloaded.notify_waiters();
+    }
+
+    pub(crate) async fn preview_file(&self, key: &str) -> Option<Cached> {
+        loop {
+            let changed = self.downloaded.notified();
+            if let Some(copy) = self.file(key) {
+                return Some(copy);
+            }
+            if self.preview_failed(key) {
+                return None;
             }
             changed.await;
         }
@@ -1274,6 +1310,7 @@ impl Cache {
         let mut d = self.data.lock();
         d.next.retain(|next| wanted.contains(&next.key));
         d.decoders.retain(|key, _| wanted.contains(key));
+        d.failed.retain(|key| wanted.contains(key));
         d.busy.retain(|key, job| {
             if !wanted.contains(key) {
                 job.abort();
@@ -1354,6 +1391,7 @@ impl Cache {
         {
             return;
         }
+        d.failed.remove(&key);
         let cache = self.clone();
         let job_key = key.clone();
         let job = tokio::spawn(async move {
@@ -1376,6 +1414,7 @@ impl Cache {
                     }
                     Err(e) => {
                         crate::log(crate::tr!("Кэш: {e}", "Cache: {e}"));
+                        cache.preload_failed(&key);
                         None
                     }
                 }

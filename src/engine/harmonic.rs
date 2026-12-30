@@ -534,6 +534,9 @@ impl Engine {
         if !self.lib.get(pid).is_some_and(|p| p.smart_mix()) {
             return json!({});
         }
+        if self.harmonic.pid == pid && self.harmonic.result_pid.is_empty() {
+            self.stop_harmonic();
+        }
         let focus = self.mix_focus(pid);
         self.lib.restore_order(pid, focus);
         self.discard_stale_auto();
@@ -586,7 +589,14 @@ impl Engine {
                 e.measurements(),
                 e.cache.clone(),
                 e.harmonic.seconds_per_scan,
-                (e.harmonic.completed.get(pid).copied(), scan_settings(&e.s)),
+                (
+                    e.harmonic
+                        .completed
+                        .get(pid)
+                        .copied()
+                        .filter(|_| !list.smart_mix()),
+                    scan_settings(&e.s),
+                ),
                 if e.harmonic.task.is_some() && e.harmonic.pid != pid {
                     MixSources::Saved
                 } else {
@@ -691,7 +701,7 @@ impl Engine {
 
     #[cfg(test)]
     pub async fn harmonic_enable(inner: &Shared, pid: &str) -> Value {
-        Self::harmonic_enable_scope(inner, pid, "", None, None, MixSources::Allowed).await
+        Self::harmonic_enable_scope(inner, pid, "", None, None, MixSources::Allowed, false).await
     }
 
     pub async fn harmonic_enable_scope(
@@ -701,6 +711,7 @@ impl Engine {
         expected_total: Option<usize>,
         expected_links: Option<&str>,
         sources: MixSources,
+        resume_mix: bool,
     ) -> Value {
         let (source, saved, count) = {
             let mut e = inner.lock();
@@ -710,7 +721,11 @@ impl Engine {
             let Some(count) = analysis_count(&list.tracks, scope) else {
                 return json!({"error":"Invalid playlist or analysis limit"});
             };
-            if expected_total.is_some_and(|expected| expected != count)
+            if resume_mix != list.smart_mix()
+                || resume_mix
+                    && (expected_total.is_none()
+                        || sources == MixSources::Allowed && expected_links.is_none())
+                || expected_total.is_some_and(|expected| expected != count)
                 || (sources == MixSources::Allowed
                     && expected_links.is_some_and(|tag| tag != link_plan(&list.tracks[..count])))
             {
@@ -730,7 +745,8 @@ impl Engine {
             }
             // The scanner can finish between displaying the saved-only
             // offer and the click. Never turn that click into a fresh scan.
-            if sources != MixSources::Saved && (e.harmonic.task.is_none() || e.harmonic.pid == pid)
+            if sources != MixSources::Saved
+                && (resume_mix || e.harmonic.task.is_none() || e.harmonic.pid == pid)
             {
                 return e.harmonic_start_limit(inner.clone(), pid, count, sources);
             }
@@ -784,9 +800,7 @@ impl Engine {
         if let Some(error) = self.lib.save_error() {
             return json!({"error":error});
         }
-        if list.smart_mix() {
-            return json!({"error":crate::i18n::text("Умный микс уже включён", "Smart mix is already on")});
-        }
+        let resume_mix = list.smart_mix();
         let source = list.tracks.clone();
         let count = count.min(source.len());
         if count < 2 {
@@ -797,7 +811,10 @@ impl Engine {
             let ids: HashSet<_> = self.lib.lists.iter().map(|list| &list.id).collect();
             completed.retain(|pid, _| ids.contains(pid));
         }
-        let key = (count == source.len()).then(|| scan_key(source.iter(), &self.s));
+        // A request for missing measurements must revisit deferred and failed
+        // rows even if an earlier pass visited every slot. Never reuse a
+        // permutation keyed by the original order for the playing order.
+        let key = (!resume_mix && count == source.len()).then(|| scan_key(source.iter(), &self.s));
         let repeat = key.is_some_and(|key| completed.get(pid) == Some(&key));
         if key.is_none() {
             completed.remove(pid);
@@ -1129,15 +1146,17 @@ async fn analyze(
     if !repeat {
         db.flush(true).await;
     }
-    let (data, source, prior) = {
+    let (data, source, resume_mix, prior) = {
         let Some(inner) = owner.upgrade() else { return };
         let mut e = inner.lock();
         if !e.harmonic_current(id, &tracks) {
             return;
         }
+        let list = e.lib.get(&e.harmonic.pid).unwrap();
         (
             e.harmonic.measurements.clone(),
-            e.lib.get(&e.harmonic.pid).unwrap().tracks.clone(),
+            list.tracks.clone(),
+            list.smart_mix(),
             e.harmonic.ranking.take(),
         )
     };
@@ -1185,6 +1204,15 @@ async fn analyze(
         }
         if stop() {
             return None;
+        }
+        if resume_mix {
+            let mut rows = list.as_ref().clone();
+            for (row, profile) in rows.iter_mut().zip(&profiles[..count]) {
+                if profile.valid() {
+                    *row = profile.annotate(row.take());
+                }
+            }
+            return Some(((rows, (0..list.len()).collect()), profiles, None));
         }
         let ordered = prior
             .and_then(|ranking| ranking.apply(input?, &list, &profiles))

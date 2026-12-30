@@ -792,23 +792,26 @@ async fn attempt(
                     "Playback restored",
                 ));
             }
+            let same_route =
+                e.proxy_revision == revision && track.proxy == string(&e.s, "music_proxy");
+            if same_route {
+                // Reopen a failed preview before waking the queue. Otherwise
+                // the wake can observe the old failure and skip this pair.
+                cache.fetch(
+                    key.clone(),
+                    track.clone(),
+                    expected,
+                    settings["normalize"] == true,
+                );
+            }
             e.wake();
-            e.proxy_revision == revision && track.proxy == string(&e.s, "music_proxy")
+            same_route
         };
         timing(trace, "first_output");
-        if !same_route {
-            // An evicted local copy must never restart a download via its former route.
-            if local && settings["normalize"] == true {
-                cache.ensure_cached_gain(&key).await;
-            }
-            return;
+        // An evicted local copy must never restart a download via its former route.
+        if !same_route && local && settings["normalize"] == true {
+            cache.ensure_cached_gain(&key).await;
         }
-        cache.fetch(
-            key.clone(),
-            track.clone(),
-            expected,
-            settings["normalize"] == true,
-        );
     };
     tokio::pin!(first);
     let probe = async {

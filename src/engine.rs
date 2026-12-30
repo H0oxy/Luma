@@ -1463,18 +1463,18 @@ impl Engine {
                 job.task.abort();
             }
             let youtube = item.track().is_none() && music::fallback::youtube(item.url());
-            if cold_youtube && youtube {
+            let cached_once = self.cache.file(&item.audio_key()).is_some();
+            if cold_youtube && youtube && !cached_once {
                 continue;
             }
             let cache = self.cache.clone();
             let settings = self.s.clone();
             let changed = self.changed.clone();
             let pending = item.clone();
-            let cached_once = cache.file(&item.audio_key()).is_some();
             let (promoted, priority) = tokio::sync::watch::channel(false);
             let retry_head = self.retry_head.subscribe();
             let task = tokio::spawn(async move {
-                if cache.file(&pending.audio_key()).is_some() {
+                if cached_once || cache.file(&pending.audio_key()).is_some() {
                     return;
                 }
                 if youtube && index > 0 {
@@ -1499,14 +1499,14 @@ impl Engine {
                         return;
                     }
                     match result {
-                        Ok(track) => break track,
+                        Ok(track) => break Some(track),
                         // A refusal can arrive on a timed retry too. Only
                         // the current successor gets one post-pause attempt.
                         Err(error)
                             if music::youtube_budget::is_limited(&error)
                                 && music::youtube_budget::blocked_until().is_some() =>
                         {
-                            let Some(head) = head.take() else { return };
+                            let Some(head) = head.take() else { break None };
                             tokio::select! {
                                 biased;
                                 _ = promoted.wait_for(|ready| *ready) => return,
@@ -1516,18 +1516,27 @@ impl Engine {
                             }
                         }
                         Err(error) if music::connection_lost(&error) => {
-                            let Some(seconds) = delays.next() else { return };
+                            let Some(seconds) = delays.next() else {
+                                break None;
+                            };
                             tokio::select! {
                                 _ = promoted.wait_for(|ready| *ready) => return,
                                 _ = sleep(Duration::from_secs(seconds)) => {}
                             }
                         }
-                        Err(_) => return,
+                        Err(_) => break None,
                     }
                     if *priority.borrow() || cache.file(&pending.audio_key()).is_some() {
                         return;
                     }
                     mode = Lookup::RetryPreload;
+                };
+                let Some(t) = t else {
+                    if priority.has_changed().is_ok() {
+                        cache.preload_failed(&pending.audio_key());
+                        changed.notify_one();
+                    }
+                    return;
                 };
                 let duration = t.meta["duration"]
                     .as_f64()

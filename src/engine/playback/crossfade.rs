@@ -592,7 +592,10 @@ impl Engine {
                     old.audio_key(),
                     next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key),
                 ];
-                reason = if keys.iter().any(|key| self.cache.file(key).is_none()) {
+                reason = if keys.iter().any(|key| self.cache.preview_failed(key)) {
+                    status = "awaiting_live";
+                    "source"
+                } else if keys.iter().any(|key| self.cache.file(key).is_none()) {
                     "files"
                 } else if self.s["normalize"] == true
                     && keys.iter().any(|key| self.cache.gain(key).is_none())

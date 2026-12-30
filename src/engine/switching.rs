@@ -1379,6 +1379,23 @@ async fn cache_recovers_a_transient_download_without_retrying_permanent_errors()
             .file(&url_key(&format!("{base}/blocked.wav")))
             .is_none()
     );
+    // The failed cache copy is terminal for this preview.
+    {
+        let mut e = app.inner.lock();
+        let a = regression::local(&mut e, Origin::Manual, format!("{base}/retry.wav"));
+        let b = regression::local(&mut e, Origin::Manual, format!("{base}/blocked.wav"));
+        e.current = Some(a);
+        e.orders.push_back(b);
+        e.paused = false;
+        e.s["crossfade_seconds"] = json!(5);
+        e.s["crossfade_gapless"] = json!(true);
+        e.s["normalize"] = json!(true);
+        let next = e.lookahead();
+        e.prepare_endings(&next);
+        let view = e.active_transition(false);
+        assert_eq!(view["status"], "awaiting_live", "{view}");
+        assert_eq!(view["reason"], "source");
+    }
     server.abort();
 }
 

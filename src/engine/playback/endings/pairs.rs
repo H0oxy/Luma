@@ -373,7 +373,9 @@ impl Engine {
                 // No speculative worker is needed for the previous pair.
                 continue;
             }
-            if queue.jobs.iter().any(|j| j.key == key) {
+            if queue.jobs.iter().any(|j| j.key == key)
+                || key.keys.iter().any(|k| self.cache.preview_failed(k))
+            {
                 continue;
             }
             if let Some(i) = previous
@@ -463,8 +465,8 @@ async fn prepare_pair(
         let normalize = key.normalize;
         let k = k.to_owned();
         async move {
-            drop(cache.wait_for_file(&k).await);
-            !normalize || cache.ensure_cached_gain(&k).await
+            drop(cache.preview_file(&k).await.ok_or(())?);
+            Ok::<_, ()>(!normalize || cache.ensure_cached_gain(&k).await)
         }
     };
     let (permit, inputs, a, b, slot) = loop {
@@ -474,7 +476,13 @@ async fn prepare_pair(
             ticket.defer();
             tokio::select! {
                 _ = ticket.recheck() => continue,
-                both = async { tokio::join!(wait(&key.keys[0]), wait(&key.keys[1])) } => both,
+                both = async { tokio::try_join!(wait(&key.keys[0]), wait(&key.keys[1])) } => match both {
+                    Ok(ready) => ready,
+                    Err(()) => {
+                        let _ = state.send(());
+                        return;
+                    }
+                },
             }
         };
         if !left || !right {

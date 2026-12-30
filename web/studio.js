@@ -414,7 +414,8 @@ const Studio = (() => {
       mixing_paused:L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"),
       paused_pending:L("\u041f\u0430\u0443\u0437\u0430 \u00b7 \u0440\u0430\u0441\u0447\u0451\u0442 \u043f\u0440\u043e\u0434\u043e\u043b\u0436\u0438\u0442\u0441\u044f \u043f\u0440\u0438 \u0432\u043e\u0441\u043f\u0440\u043e\u0438\u0437\u0432\u0435\u0434\u0435\u043d\u0438\u0438","Paused · analysis resumes with playback"),
       paused:L("\u0417\u0430\u0433\u0440\u0443\u0436\u0430\u0435\u043c \u0441\u0445\u0435\u043c\u0443\u2026","Loading graph…"),
-      awaiting_live:L("Предварительный план недоступен · расчёт при переходе","Preview unavailable · calculation at transition"),
+      awaiting_live:state?.reason==="source"?L("Не удалось загрузить аудио заранее · расчёт при переходе","Audio preload failed · calculation at transition"):
+        L("Предварительный план недоступен · расчёт при переходе","Preview unavailable · calculation at transition"),
       pending:state?.reason==="files"?L("Ожидаем загрузку аудио…","Waiting for audio files"):
         state?.reason==="gain"?L("Измеряем громкость треков…","Measuring track loudness"):
         L("Ожидаем расчёт сведения…","Waiting for the transition plan"),
@@ -856,9 +857,9 @@ const Studio = (() => {
       linkPlan=undefined;
       clearTimeout(planTimer);
     }
-    let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer,lastPlan;
+    let scope=!on&&p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer,lastPlan;
     let limited=!on&&p.tracks.length>50;
-    const customizable=!on&&!limited;
+    const customizable=p.tracks.length>=2;
     const scopeHelp=hint("");
     const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
       maxlength:15,"aria-label":L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks")});
@@ -879,7 +880,7 @@ const Studio = (() => {
     scopeNumber.classList.toggle("hidden",scopeSelect.value==="all");
     scopeNumber.oninput=()=>{
       drafts[scopeSelect.value]=scopeNumber.value;
-      forgetEstimate();scopePending=true;scopeValid=false;scopeTotal=null;toggle.disabled=true;
+      forgetEstimate();scopePending=true;scopeValid=false;scopeTotal=null;submit.disabled=true;
       planTimer=setTimeout(previewScope,250);
     };
     scopeNumber.onchange=()=>{
@@ -904,7 +905,7 @@ const Studio = (() => {
       scopeValid=mode==="all" || (mode==="hours"?/^\d+(?:\.\d+)?$/.test(raw)&&Number.isFinite(value)&&value>0:
         /^\d+$/.test(raw)&&Number.isSafeInteger(value)&&value>=2);
       scopeNumber.setAttribute("aria-invalid",String(!scopeValid));
-      toggle.disabled=true;
+      submit.disabled=true;
       if(!scopeValid){
         scopePending=false;
         scopeHelp.textContent=mode==="hours"?L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u0447\u0438\u0441\u043b\u043e \u0447\u0430\u0441\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0443\u043b\u044f.","Enter a positive number of hours."):L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043c\u0438\u043d\u0438\u043c\u0443\u043c 2 \u0442\u0440\u0435\u043a\u0430.","Enter at least 2 tracks.");
@@ -934,7 +935,7 @@ const Studio = (() => {
       }
       scopePending=false;
       scopeValid=!!res?.ok&&Number.isFinite(res.total);
-      toggle.disabled=!scopeValid;
+      submit.disabled=!scopeValid;
       if(!scopeValid){
         forgetEstimate();
         scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
@@ -946,12 +947,13 @@ const Studio = (() => {
       planSaved=!!res.saved_only;
       if(savedOnly||planSaved||!res.link_scans)scanLinks=false;
       linkPlan=scanLinks?res.link_plan:undefined;
-      if((savedOnly||planSaved)&&res.can_mix_saved===false){
+      if((savedOnly||planSaved)&&(on||res.can_mix_saved===false)){
         scopeValid=false;
-        toggle.disabled=true;
+        submit.disabled=true;
         // A delayed forecast may outlive the scanner's final status.
         if(planSaved&&busyJob===null)poll();
-        scopeHelp.textContent=L("В выбранной части нужны замеры хотя бы двух треков.","Select at least two measured tracks.");
+        scopeHelp.textContent=on?L("Дождитесь окончания другого анализа.","Wait for the other analysis to finish."):
+          L("В выбранной части нужны замеры хотя бы двух треков.","Select at least two measured tracks.");
         return;
       }
       const minutes=v=>Math.max(1,Math.ceil(v/60));
@@ -962,53 +964,63 @@ const Studio = (() => {
         const unit=L(n%10===1&&n%100!==11?" нового замера":" новых замеров",n===1?" new scan":" new scans");
         work=L("до ","up to ")+n+unit+L(" · примерно "," · about ")+
           (low===high?low:low+"–"+high)+L(" мин"," min");
-      }else if(res.can_mix_saved===false){
+      }else if(!on&&res.can_mix_saved===false){
         work=L("Пока мало замеров, сохраним исходный порядок","Too few measurements yet. Original order retained.");
       }
-      scopeHelp.textContent=res.total+" / "+p.tracks.length+L(" треков · "," tracks · ")+work+
+      scopeHelp.textContent=L("С начала списка ","From the start ")+res.total+" / "+p.tracks.length+
+        L(" · готово "," · measured ")+(res.cached||0)+" · "+work+
         (res.deferred?L(" · при воспроизведении "," · during playback ")+res.deferred:"")+
         (res.estimated_duration&&scope.endsWith("h")?L(" (длительности оценочные)"," (estimated durations)"):"");
       if(!savedOnly&&!planSaved&&res.link_scans>0){
         const label=scanLinks?L("Без анализа по ссылкам","Skip link analysis"):
           L("Добавить анализ по ссылкам","Include link analysis")+" · "+res.link_scans;
         offer(label,()=>{
-          if(!ready()||seq!==planSeq||toggle.disabled||savedOnly)return;
+          if(!ready()||seq!==planSeq||submit.disabled||savedOnly)return;
           forgetEstimate(!scanLinks);
           return previewScope();
         });
-      }else if(document.activeElement===scopeHelp)toggle.focus({preventScroll:true});
+      }else if(document.activeElement===scopeHelp)submit.focus({preventScroll:true});
+    }
+    function startAnalysis(){
+      if(!ready()||submit.disabled)return;
+      submit.disabled=toggle.disabled=scopeSelect.disabled=scopeNumber.disabled=true;
+      status.textContent=on?L("Дополняем замеры…","Measuring missing tracks…"):L("Готовим микс…","Preparing mix…");
+      return run("harmonic_start");
     }
     const toggle=h("button",{type:"button",class:"mix-toggle",role:"switch","aria-checked":String(on),
       "aria-describedby":"mix-help",onclick:()=>{
         if(!ready()||toggle.disabled)return;
-        toggle.disabled=true;
-        scopeSelect.disabled=true;
-        scopeNumber.disabled=true;
-        status.textContent=on?L("Возвращаем исходный порядок…","Restoring original order…"):L("Готовим микс…","Preparing mix…");
-        return run(on?"harmonic_off":"harmonic_start");
+        if(!on)return startAnalysis();
+        forgetEstimate();
+        submit.disabled=toggle.disabled=scopeSelect.disabled=scopeNumber.disabled=true;
+        status.textContent=L("Возвращаем исходный порядок…","Restoring original order…");
+        return run("harmonic_off");
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
+    const submit=on?button(L("Запустить анализ","Start analysis"),startAnalysis,"gbtn mix-resume"):toggle;
     function showSwitch(message){
       const focused=controls.contains?.(document.activeElement);
       if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
-        controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
+        controls.replaceChildren(toggle,...(on&&limited?[submit]:[]),...(limited?[scopeField]:[]));
       }
       if(limited)previewScope();
-      toggle.disabled=scopePending||limited&&!scopeValid;
+      toggle.disabled=false;
+      submit.disabled=scopePending||limited&&!scopeValid;
       scopeSelect.disabled=false;
       scopeNumber.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
       status.textContent=message||(on
-        ?measured?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order."):
-          L("Пока сохранён исходный порядок. Замеры появятся при воспроизведении. Включите микс повторно, чтобы их применить.",
-            "Original order retained. Playback adds measurements. Turn the mix off and on to use them.")
+        ?limited?L("Анализ сохранит текущий порядок треков.","Analysis keeps the current track order."):
+          measured?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order."):
+          L("Пока сохранён исходный порядок. Замеры появятся при воспроизведении.",
+            "Original order retained. Playback adds measurements.")
         :L("Расставит треки по темпу, тональности и звучанию.","Matches tracks by tempo, key and sound."));
       if(customizable&&!limited){
-        status.append(" ",button(L("Ограничить анализ","Limit analysis"),()=>{
+        status.append(" ",button(on?L("Анализ недостающих треков","Analyze missing tracks"):L("Ограничить анализ","Limit analysis"),()=>{
           if(!ready()||toggle.disabled)return;
           limited=true;
           showSwitch();
-        },"tint"));
+        },"tint mix-help-button"));
       }
       if(on&&!message&&!S.crossfade_seconds&&!edits.has("crossfade_seconds")){
         const enable=button(L("Включить умный кроссфейд","Enable Smart crossfade"),async()=>{
@@ -1043,9 +1055,10 @@ const Studio = (() => {
       const links=action==="harmonic_start"&&!saved&&scanLinks;
       // A retry after cancellation or an error starts local again.
       const reviewed=linkPlan;
-      if(links)forgetEstimate();
+      if(links||on&&action==="harmonic_start")forgetEstimate();
       const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
         await api(action,{instance,pid,job,
+          ...(on&&action==="harmonic_start"?{resume_mix:true}:{}),
           ...(saved?{saved_only:true}:links?{scan_links:true,link_plan:reviewed}:{}),
           ...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
       if(!ready()||current!==request)return;
@@ -1059,6 +1072,7 @@ const Studio = (() => {
       if(!res || (action==="harmonic_cancel"&&!res.state)){
         cancel.disabled=false;
         if(res?.error)toast(res.error);
+        if(action==="harmonic_start"||action==="harmonic_off")showSwitch(res?.error);
         if(lastJob!==null)poll();
         return;
       }
@@ -1072,6 +1086,7 @@ const Studio = (() => {
         if(other&&on){
           if(lastJob!==null)showSwitch();
           lastJob=null;
+          if(limited)poll();
           return;
         }
         if(other&&!estimateRequest&&!scopeValid&&controls.firstChild===toggle){
@@ -1109,7 +1124,7 @@ const Studio = (() => {
         if(done)progress.value=done;else progress.removeAttribute("value");
         cancel.disabled=!!res.result_pid;
         estimate.textContent=res.result_pid?L("Сохраняем плейлист…","Saving playlist…"):
-          done>=total?L("Собираем микс…","Arranging tracks…"):mixTime(res.eta_seconds);
+          done>=total?(on?L("Обновляем замеры…","Updating measurements…"):L("Собираем микс…","Arranging tracks…")):mixTime(res.eta_seconds);
         poll(action==="harmonic_start"?100:1000);
         return;
       }
@@ -1121,7 +1136,8 @@ const Studio = (() => {
       }
       // Only the library owns the switch. An old completed job can still
       // be reported after the user has restored the original order.
-      if(!on&&res.state==="done"&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
+      if(res.state==="done"&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
+        if(on)forgetEstimate();
         await loadLibrary();
         if(!ready()||current!==request)return;
       }

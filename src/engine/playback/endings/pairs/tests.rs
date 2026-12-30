@@ -4,6 +4,50 @@ mod horizon;
 mod interval_queue;
 
 #[tokio::test]
+async fn a_failed_preload_releases_the_pair_even_if_the_other_file_never_arrives() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let (cache, mut changes, next) = {
+        let mut e = app.inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(
+            &pid,
+            vec![json!({"url":"https://example.invalid/a","duration":180})],
+        );
+        e.take_next();
+        e.paused = false;
+        e.s["crossfade_seconds"] = json!(5);
+        e.s["crossfade_gapless"] = json!(true);
+        e.s["normalize"] = json!(true);
+        let next = e.entry(
+            Origin::Manual,
+            json!({"url":"https://example.invalid/b","duration":180}),
+            String::new(),
+        );
+        e.orders.push_back(next.clone());
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert_eq!(e.active_transition(false)["reason"], "files");
+        (e.cache.clone(), e.events.changes(), next)
+    };
+    tokio::task::yield_now().await;
+    cache.preload_failed(&next.key());
+    tokio::time::timeout(Duration::from_secs(2), changes.changed())
+        .await
+        .unwrap()
+        .unwrap();
+    let mut e = app.inner.lock();
+    assert_eq!(e.active_transition(false)["reason"], "source");
+    for _ in 0..3 {
+        e.prepare_pairs(std::slice::from_ref(&next));
+        assert!(e.endings.1.jobs.is_empty());
+    }
+    cache.retain_jobs(&Default::default());
+    e.prepare_pairs(&[next]);
+    assert_eq!(e.endings.1.jobs.len(), 1);
+    assert_eq!(e.active_transition(false)["reason"], "files");
+}
+
+#[tokio::test]
 async fn pair_jobs_follow_ordered_neighbors_and_forget_removed_edges() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
@@ -530,18 +574,21 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     );
     // Normalization can finish long after the two files are present.
     // The pair should wake without an unrelated edit or playback event.
+    let mut changes = app.inner.lock().events.changes();
     {
         let mut e = app.inner.lock();
         e.s["normalize"] = json!(true);
-        let next = e.lookahead();
-        e.prepare_pairs(&next[..1]);
+        e.prefetch_next();
     }
     assert!(warm().is_none());
     // No manual fetch: the pair itself requests missing gains for the
     // already downloaded files (the server is offline).
     tokio::time::timeout(Duration::from_secs(25), async {
-        while warm().is_none() {
-            sleep(Duration::from_millis(50)).await;
+        loop {
+            changes.changed().await.unwrap();
+            if app.inner.lock().active_transition(false)["status"] == "prepared" {
+                break;
+            }
         }
     })
     .await
