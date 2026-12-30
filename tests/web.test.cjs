@@ -2806,7 +2806,7 @@ test("another album's late error cannot replace the local Mix status",async()=>{
   data["/api/harmonic"]={state:"error",pid:"y",job:4,error:"Error in Y"};
   timers.get(1000)();await wait();
   assert.doesNotMatch(host.lastChild.textContent,/Error in Y/);
-  assert.match(host.lastChild.textContent,/Расставит треки/);
+  assert.match(host.lastChild.textContent,/Анализ сохранит порядок/);
   assert.equal(host.firstChild.firstChild.disabled,false);
   assert.ok(!timers.has(1000));
   data["/api/cmd"]={ok:false,error:"Error in X"};
@@ -2996,10 +2996,10 @@ test("smart ordering is opt-in and targets the exact source playlist",async()=>{
   await new Promise(resolve=>setImmediate(resolve));
   assert.deepEqual(posts,[]);
   const controls=get("mix-order").firstChild;
-  assert.equal(controls.children.length,1);
+  assert.equal(controls.children.length,2);
   assert.equal(controls.firstChild.role,"switch");
   assert.equal(controls.firstChild["aria-checked"],"false");
-  await controls.lastChild.onclick();
+  await controls.firstChild.onclick();
   assert.deepEqual(posts[0],{cmd:"harmonic_start",instance:22,pid:"x"});
   await controls.lastChild.onclick();
   assert.equal(posts[1].cmd,"harmonic_cancel");
@@ -6152,32 +6152,56 @@ test("link analysis is optional, scoped to one draft and never starts from an es
   assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"4",expected_total:4});
 });
 
-test("an active mix can analyze missing rows without restoring or sorting the playlist",async()=>{
+for(const on of [false,true])test("start analysis is visible immediately and preserves Smart mix "+on,async()=>{
   const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:120,...(i<100?{mix_intro:0,mix_bpm:120}:{})}));
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],crossfade_seconds:5},
-    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",smart_mix:true,tracks}]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",smart_mix:on,tracks}]},
     "/api/harmonic":{state:"idle"},
     "/api/cmd":{ok:true,total:500,cached:100,new_scans:0,link_scans:400,deferred:400}};
   const {get,run,posts}=await page("panel",data);
   const wait=()=>new Promise(resolve=>setImmediate(resolve));
   await run("openPlaylist('x')");await wait();
   const host=get("mix-order"),controls=host.firstChild;
-  assert.equal(posts.length,0);
-  await host.lastChild.lastChild.onclick();await wait();
+  assert.equal(controls.children[1].textContent,"Запустить анализ");
   assert.equal(posts.at(-1).scope,"all");
-  assert.equal(controls.firstChild["aria-checked"],"true");
+  assert.equal(controls.firstChild["aria-checked"],String(on));
   const help=controls.lastChild.lastChild;
   assert.match(help.textContent,/100/);
   data["/api/cmd"]={ok:true,total:500,cached:100,new_scans:400,link_scans:400,link_plan:"verified",eta_low:800,eta_high:4800};
   await help.lastChild.onclick();await wait();
   data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:500,processed:100};
   await controls.children[1].onclick();
-  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"all",expected_total:500,resume_mix:true,scan_links:true,link_plan:"verified"});
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"all",expected_total:500,analysis_only:true,scan_links:true,link_plan:"verified"});
   data["/api/cmd"]={ok:true,state:"cancelled",pid:"x",job:8};
   await controls.lastChild.onclick();
   assert.ok(posts.every(p=>p.cmd!=="harmonic_off"));
   assert.equal(posts.at(-1).cmd,"harmonic_plan");
   assert.equal(posts.at(-1).scan_links,undefined);
+});
+
+test("a fast analysis with deferred rows leaves a visible result and can run again",async()=>{
+  const tracks=[{url:"a",mix_intro:0},{url:"b"}];
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Short",tracks}]},
+    "/api/harmonic":{state:"idle"},
+    "/api/cmd":{ok:true,state:"running",pid:"x",job:8,total:2,processed:0,analysis_only:true}};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const host=get("mix-order"),controls=host.firstChild;
+  await controls.children[1].onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",analysis_only:true,expected_total:2});
+  data["/api/harmonic"]={...data["/api/cmd"],state:"done",result_pid:"x",measured:1,deferred:1};
+  timers.get(100)();await wait();
+  assert.match(host.lastChild.textContent,/Готово 1 \/ 2.*воспроизведении.*1/);
+  data["/api/library"]={...data["/api/library"],rev:4,lists:[{id:"x",name:"Short",tracks:[tracks[0],{url:"b",mix_intro:1}]}]};
+  await run("loadLibrary()");await wait();
+  assert.match(host.lastChild.textContent,/Готово 2 \/ 2/);
+  assert.doesNotMatch(host.lastChild.textContent,/воспроизведении/);
+  assert.equal(controls.firstChild["aria-checked"],"false");
+  assert.equal(controls.children[1].disabled,false);
+  await controls.children[1].onclick();
+  assert.equal(posts.length,2);
 });
 
 test("large playlist estimates the chosen scope before starting",async()=>{
@@ -6476,7 +6500,7 @@ test("small playlists can opt into a custom scope and retry failed estimates",as
   const wait=()=>new Promise(resolve=>setImmediate(resolve));
   await run("openPlaylist('x')");await wait();
   const root=get("mix-order"),controls=root.firstChild;
-  assert.equal(controls.children.length,1);
+  assert.equal(controls.children.length,2);
   assert.equal(posts.length,0);
   await root.lastChild.lastChild.onclick();await wait();
   assert.equal(posts.at(-1).scope,"all");

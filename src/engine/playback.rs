@@ -728,7 +728,12 @@ async fn attempt(
         }
         if let Some(tap) = capture.take() {
             let db = inner.lock().profiles.clone();
-            db.learn(key.clone(), length, tap);
+            let owner = Arc::downgrade(inner);
+            db.learn_with(key.clone(), length, tap, move |key| {
+                if let Some(inner) = owner.upgrade() {
+                    Engine::apply_playback_measurement(&inner, key);
+                }
+            });
         }
         let mix_settings = {
             let mut e = inner.lock();

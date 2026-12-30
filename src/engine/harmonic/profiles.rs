@@ -223,11 +223,17 @@ impl Profiles {
         .then(super::samples::Capture::new)
     }
 
-    pub(in crate::engine) fn learn(
+    #[cfg(test)]
+    pub(super) fn learn(self: &Arc<Self>, key: String, seconds: f64, pcm: super::samples::Capture) {
+        self.learn_with(key, seconds, pcm, |_| {});
+    }
+
+    pub(in crate::engine) fn learn_with(
         self: &Arc<Self>,
         key: String,
         seconds: f64,
         pcm: super::samples::Capture,
+        learned: impl FnOnce(&str) + Send + 'static,
     ) {
         if !pcm.complete(seconds)
             || self
@@ -260,6 +266,7 @@ impl Profiles {
                 profile.key = profile.key.or(old.key);
             }
             db.insert(&key, seconds, profile);
+            learned(&key);
         });
     }
 }

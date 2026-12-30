@@ -816,7 +816,7 @@ const Studio = (() => {
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
     let lastJob=null,request=0,savedOnly=false,busyJob=null,estimateRequest,planSaved=false,scanLinks=false,linkPlan;
-    let reloadRows=false,reloading;
+    let reloadRows=false,reloading,analysisResult;
     const refreshRows=()=>reloading??=loadLibrary().finally(()=>{reloading=null;});
     // The scope form and a busy scanner need the same local estimate.
     // Share it while this version of the list and the draft are current.
@@ -840,7 +840,7 @@ const Studio = (() => {
       }
       const ctrl=new AbortController();
       const timer=setTimeout(()=>ctrl.abort(),5000);
-      const promise=post("/api/cmd",{cmd:"harmonic_plan",instance,pid,scope,...(scanLinks?{scan_links:true}:{})},false,ctrl.signal);
+      const promise=post("/api/cmd",{cmd:"harmonic_plan",instance,pid,scope,...(limited&&(on||measured)?{analysis_only:true}:{}),...(scanLinks?{scan_links:true}:{})},false,ctrl.signal);
       estimateInFlight={instance,pid,seq,rows,scope,scanLinks,promise};
       try{return await promise;}
       finally{clearTimeout(timer);estimateInFlight=null;}
@@ -857,8 +857,8 @@ const Studio = (() => {
       linkPlan=undefined;
       clearTimeout(planTimer);
     }
-    let scope=!on&&p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer,lastPlan;
-    let limited=!on&&p.tracks.length>50;
+    let limited=p.tracks.length>50;
+    let scope=limited&&!on&&!measured?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer,lastPlan;
     const customizable=p.tracks.length>=2;
     const scopeHelp=hint("");
     const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
@@ -880,7 +880,7 @@ const Studio = (() => {
     scopeNumber.classList.toggle("hidden",scopeSelect.value==="all");
     scopeNumber.oninput=()=>{
       drafts[scopeSelect.value]=scopeNumber.value;
-      forgetEstimate();scopePending=true;scopeValid=false;scopeTotal=null;submit.disabled=true;
+      forgetEstimate();scopePending=true;scopeValid=false;scopeTotal=null;updateButtons();
       planTimer=setTimeout(previewScope,250);
     };
     scopeNumber.onchange=()=>{
@@ -905,7 +905,8 @@ const Studio = (() => {
       scopeValid=mode==="all" || (mode==="hours"?/^\d+(?:\.\d+)?$/.test(raw)&&Number.isFinite(value)&&value>0:
         /^\d+$/.test(raw)&&Number.isSafeInteger(value)&&value>=2);
       scopeNumber.setAttribute("aria-invalid",String(!scopeValid));
-      submit.disabled=true;
+      scopePending=true;
+      updateButtons();
       if(!scopeValid){
         scopePending=false;
         scopeHelp.textContent=mode==="hours"?L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u0447\u0438\u0441\u043b\u043e \u0447\u0430\u0441\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0443\u043b\u044f.","Enter a positive number of hours."):L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043c\u0438\u043d\u0438\u043c\u0443\u043c 2 \u0442\u0440\u0435\u043a\u0430.","Enter at least 2 tracks.");
@@ -922,7 +923,6 @@ const Studio = (() => {
         scopeHelp.append(" ",control);
         if(document.activeElement===scopeHelp)control.focus({preventScroll:true});
       }
-      scopePending=true;
       scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
       let res=await getEstimate(scope);
       if(!ready()||seq!==planSeq)return;
@@ -935,9 +935,9 @@ const Studio = (() => {
       }
       scopePending=false;
       scopeValid=!!res?.ok&&Number.isFinite(res.total);
-      submit.disabled=!scopeValid;
       if(!scopeValid){
         forgetEstimate();
+        updateButtons();
         scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
         offer(L("Повторить","Retry"),()=>previewScope());
         return;
@@ -949,13 +949,14 @@ const Studio = (() => {
       linkPlan=scanLinks?res.link_plan:undefined;
       if((savedOnly||planSaved)&&(on||res.can_mix_saved===false)){
         scopeValid=false;
-        submit.disabled=true;
+        updateButtons();
         // A delayed forecast may outlive the scanner's final status.
         if(planSaved&&busyJob===null)poll();
         scopeHelp.textContent=on?L("Дождитесь окончания другого анализа.","Wait for the other analysis to finish."):
           L("В выбранной части нужны замеры хотя бы двух треков.","Select at least two measured tracks.");
         return;
       }
+      updateButtons();
       const minutes=v=>Math.max(1,Math.ceil(v/60));
       const n=res.new_scans;
       let work=L("Без новых замеров","No new scans");
@@ -981,30 +982,41 @@ const Studio = (() => {
         });
       }else if(document.activeElement===scopeHelp)submit.focus({preventScroll:true});
     }
-    function startAnalysis(){
-      if(!ready()||submit.disabled)return;
+    function updateButtons(){
+      const blocked=scopePending||limited&&!scopeValid;
+      toggle.disabled=!on&&blocked;
+      submit.disabled=blocked||savedOnly||planSaved||busyJob!==null||!customizable;
+    }
+    function resultText({measured,total,deferred}){
+      const failed=total-measured-deferred;
+      return L("Готово ","Measured ")+measured+" / "+total+
+        (deferred?L(" · при воспроизведении ещё "," · waiting for playback ")+deferred:"")+
+        (failed>0?L(" · не удалось измерить "," · failed ")+failed:"");
+    }
+    function startAnalysis(analysisOnly){
+      if(!ready()||(analysisOnly?submit:toggle).disabled)return;
+      analysisResult=null;
       submit.disabled=toggle.disabled=scopeSelect.disabled=scopeNumber.disabled=true;
-      status.textContent=on?L("Дополняем замеры…","Measuring missing tracks…"):L("Готовим микс…","Preparing mix…");
-      return run("harmonic_start");
+      status.textContent=analysisOnly?L("Дополняем замеры…","Measuring missing tracks…"):L("Готовим микс…","Preparing mix…");
+      return run("harmonic_start",undefined,analysisOnly);
     }
     const toggle=h("button",{type:"button",class:"mix-toggle",role:"switch","aria-checked":String(on),
       "aria-describedby":"mix-help",onclick:()=>{
         if(!ready()||toggle.disabled)return;
-        if(!on)return startAnalysis();
+        if(!on)return startAnalysis(false);
         forgetEstimate();
         submit.disabled=toggle.disabled=scopeSelect.disabled=scopeNumber.disabled=true;
         status.textContent=L("Возвращаем исходный порядок…","Restoring original order…");
         return run("harmonic_off");
       }},icon("wave"),h("span",{text:L("Умный микс","Smart mix")}),h("span",{class:"mix-switch","aria-hidden":"true"}));
-    const submit=on?button(L("Запустить анализ","Start analysis"),startAnalysis,"gbtn mix-resume"):toggle;
+    const submit=button(L("Запустить анализ","Start analysis"),()=>startAnalysis(true),"gbtn mix-resume");
     function showSwitch(message){
       const focused=controls.contains?.(document.activeElement);
       if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
-        controls.replaceChildren(toggle,...(on&&limited?[submit]:[]),...(limited?[scopeField]:[]));
+        controls.replaceChildren(toggle,submit,...(limited?[scopeField]:[]));
       }
       if(limited)previewScope();
-      toggle.disabled=false;
-      submit.disabled=scopePending||limited&&!scopeValid;
+      updateButtons();
       scopeSelect.disabled=false;
       scopeNumber.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
@@ -1014,9 +1026,9 @@ const Studio = (() => {
           measured?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order."):
           L("Пока сохранён исходный порядок. Замеры появятся при воспроизведении.",
             "Original order retained. Playback adds measurements.")
-        :L("Расставит треки по темпу, тональности и звучанию.","Matches tracks by tempo, key and sound."));
+        :L("Анализ сохранит порядок треков. Умный микс изменит его.","Analysis keeps the track order. Smart mix rearranges it."));
       if(customizable&&!limited){
-        status.append(" ",button(on?L("Анализ недостающих треков","Analyze missing tracks"):L("Ограничить анализ","Limit analysis"),()=>{
+        status.append(" ",button(L("Ограничить анализ","Limit analysis"),()=>{
           if(!ready()||toggle.disabled)return;
           limited=true;
           showSwitch();
@@ -1048,17 +1060,17 @@ const Studio = (() => {
       clearTimeout(jobTimer);
       jobTimer=setTimeout(()=>{if(ready()&&tab==="lists"&&detail)run("harmonic_status");else jobPid="";},delay);
     }
-    async function run(action,job){
+    async function run(action,job,analysisOnly=false){
       clearTimeout(jobTimer);
       const current=++request;
       const saved=action==="harmonic_start"&&(savedOnly||planSaved);
       const links=action==="harmonic_start"&&!saved&&scanLinks;
       // A retry after cancellation or an error starts local again.
       const reviewed=linkPlan;
-      if(links||on&&action==="harmonic_start")forgetEstimate();
+      if(links||analysisOnly)forgetEstimate();
       const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
         await api(action,{instance,pid,job,
-          ...(on&&action==="harmonic_start"?{resume_mix:true}:{}),
+          ...(analysisOnly?{analysis_only:true,expected_total:scopeTotal??rows.length}:{}),
           ...(saved?{saved_only:true}:links?{scan_links:true,link_plan:reviewed}:{}),
           ...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
       if(!ready()||current!==request)return;
@@ -1084,9 +1096,12 @@ const Studio = (() => {
       if(res.state==="running") {
         const other=res.pid && res.pid!==pid;
         if(other&&on){
-          if(lastJob!==null)showSwitch();
+          busyJob=res.job;
+          if(lastJob!==null||controls.firstChild!==toggle)showSwitch();
           lastJob=null;
-          if(limited)poll();
+          updateButtons();
+          status.textContent=L("Дождитесь окончания другого анализа.","Wait for the other analysis to finish.");
+          poll();
           return;
         }
         if(other&&!estimateRequest&&!scopeValid&&controls.firstChild===toggle){
@@ -1114,17 +1129,17 @@ const Studio = (() => {
           status.replaceChildren(icon("clock"),estimate);
           status.classList.add("mix-eta");
         }
-        const total=Math.max(1,res.total),done=res.processed;
+        const total=Math.max(1,res.total),done=res.processed-(res.analysis_only?res.deferred||0:0);
         const ratio=100*done/total;
         count.textContent=other?L("Другой плейлист","Other playlist"):
-          done>=total?L("Умный микс","Smart mix"):L("Анализ","Analysis")+" · "+done+" / "+total;
+          done>=total&&!res.analysis_only?L("Умный микс","Smart mix"):L("Анализ","Analysis")+" · "+done+" / "+total;
         percent.textContent=done>0 && ratio<.1 ? L("<0,1%","<0.1%") :
           Math.min(done<total?99.9:100,ratio).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+"%";
         progress.max=total;
         if(done)progress.value=done;else progress.removeAttribute("value");
         cancel.disabled=!!res.result_pid;
         estimate.textContent=res.result_pid?L("Сохраняем плейлист…","Saving playlist…"):
-          done>=total?(on?L("Обновляем замеры…","Updating measurements…"):L("Собираем микс…","Arranging tracks…")):mixTime(res.eta_seconds);
+          done>=total?(res.analysis_only?L("Обновляем замеры…","Updating measurements…"):L("Собираем микс…","Arranging tracks…")):mixTime(res.eta_seconds);
         poll(action==="harmonic_start"?100:1000);
         return;
       }
@@ -1132,19 +1147,20 @@ const Studio = (() => {
         savedOnly=false;
         busyJob=null;
         forgetEstimate();
-        if(lastJob===null)previewScope();
+        if(lastJob===null)showSwitch();
       }
       // Only the library owns the switch. An old completed job can still
       // be reported after the user has restored the original order.
       if(res.state==="done"&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
-        if(on)forgetEstimate();
+        if(res.analysis_only)forgetEstimate();
         await loadLibrary();
         if(!ready()||current!==request)return;
       }
       if(lastJob!==null||action!=="harmonic_status"||res.state==="error"&&res.pid===pid){
         const cancelled=res.state==="cancelled"&&res.pid===pid;
         const error=action==="harmonic_status"&&res.pid!==pid?undefined:res.error;
-        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):error);
+        analysisResult=res.analysis_only&&res.state==="done"&&res.result_pid===pid?res:null;
+        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):error||(analysisResult&&resultText(analysisResult)));
       }
       lastJob=null;
     }
@@ -1156,6 +1172,14 @@ const Studio = (() => {
       reloadRows=false;
       const before=rows;
       rows=next;
+      if(analysisResult?.deferred&&controls.firstChild===toggle){
+        const {total,measured,deferred}=analysisResult;
+        const count=rows.slice(0,total).filter(t=>Number.isFinite(t.mix_intro)||Number.isFinite(t.mix_outro)).length;
+        if(count>measured){
+          analysisResult={...analysisResult,measured:count,deferred:Math.max(0,deferred-count+measured)};
+          showSwitch(resultText(analysisResult));
+        }
+      }
       if((!limited&&!estimateRequest)||!rows.some((a,i)=>{
         const b=before[i];
         return a.url!==b.url||a.row_id!==b.row_id||a.duration!==b.duration||

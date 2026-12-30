@@ -494,7 +494,7 @@ async fn resume_active_mix_fills_only_missing_rows_in_the_reviewed_prefix() {
     assert_eq!(plan["cached"], 100);
     assert_eq!(plan["new_scans"], 1);
     body["cmd"] = json!("harmonic_start");
-    body["resume_mix"] = json!(true);
+    body["analysis_only"] = json!(true);
     body["expected_total"] = plan["total"].clone();
     body["link_plan"] = plan["link_plan"].clone();
     let mut stale = body.clone();
@@ -517,6 +517,75 @@ async fn resume_active_mix_fills_only_missing_rows_in_the_reviewed_prefix() {
     assert!(mixed[100..].iter().all(|row| row["mix_bpm"] == 120));
     e.harmonic_off(pid);
     assert!(same_order(&e.lib.get(pid).unwrap().tracks, &rows));
+}
+
+#[tokio::test]
+async fn standalone_analysis_reports_deferred_youtube_rows_and_reuses_playback_after_restart() {
+    use crate::server::{json_response, post_request};
+    let dir = tempfile::tempdir().unwrap();
+    let pid = "album";
+    let rows: Vec<_> = (0..500).map(|i| {
+        let mut row = json!({"row_id":i.to_string(),"url":format!("https://youtu.be/{i:011}"),"duration":120});
+        if i < 100 {row["mix_intro"] = json!(0.);}
+        row
+    }).collect();
+    for pass in 0..2 {
+        let (app, _) = crate::App::new(dir.path());
+        let router = crate::server::router(app.clone());
+        let instance = {
+            let mut e = app.inner.lock();
+            if pass == 0 {
+                e.lib.save_broadcast(pid, "Album", rows.clone());
+            } else {
+                for row in &rows[101..] {
+                    e.seed_test_profile(
+                        &json!({"url":row["url"],"duration":120,"mix_intro":1,"mix_bpm":125}),
+                    );
+                }
+            }
+            e.instance
+        };
+        let start = json_response(
+            &router,
+            post_request(
+                "/api/cmd",
+                json!({
+                    "cmd":"harmonic_start","instance":instance,"pid":pid,"analysis_only":true,
+                    "scope":"all","expected_total":500
+                }),
+            ),
+        )
+        .await;
+        assert_eq!(start["state"], "running", "{start}");
+        let status = finished(&app.inner).await;
+        assert_eq!(status["state"], "done", "{status}");
+        assert_eq!(status["analysis_only"], true);
+        assert_eq!(status["measured"], 100 + 400 * pass);
+        assert_eq!(status["deferred"], 400 - 400 * pass);
+        if pass == 0 {
+            let row = &rows[100];
+            app.inner.lock().seed_test_profile(
+                &json!({"url":row["url"],"duration":120,"mix_intro":1,"mix_bpm":125}),
+            );
+            let key = url_key(string(row, "url"));
+            Engine::apply_playback_measurement(&app.inner, &key);
+            Engine::apply_playback_measurement(&app.inner, &key);
+            Library::flush_pending(&app.inner).await;
+            let update = app.inner.lock().harmonic_status();
+            assert_eq!(update["measured"], 101);
+            assert_eq!(update["deferred"], 399);
+        }
+        let e = app.inner.lock();
+        let list = e.lib.get(pid).unwrap();
+        assert!(!list.smart_mix());
+        assert!(same_order(&list.tracks, &rows));
+        assert!(list.tracks[..100].iter().all(|row| row["mix_intro"] == 0.));
+    }
+    let (app, _) = crate::App::new(dir.path());
+    let e = app.inner.lock();
+    let list = e.lib.get(pid).unwrap();
+    assert!(!list.smart_mix());
+    assert!(list.tracks[100..].iter().all(|row| row["mix_bpm"] == 125));
 }
 
 #[tokio::test]

@@ -987,6 +987,30 @@ impl Library {
         id
     }
 
+    pub(crate) fn update_measurements(&mut self, pid: &str, tracks: Vec<Value>) {
+        let Some(p) = self.get_mut(pid) else { return };
+        debug_assert_eq!(tracks.len(), p.tracks.len());
+        if *p.tracks != tracks {
+            p.tracks = Arc::new(tracks);
+            self.changed.insert(pid.to_owned());
+            self.save_later();
+        }
+    }
+
+    pub(crate) fn update_measured_rows(
+        &mut self,
+        pid: &str,
+        rows: impl Iterator<Item = (usize, Value)>,
+    ) {
+        let Some(p) = self.get_mut(pid) else { return };
+        let tracks = Arc::make_mut(&mut p.tracks);
+        for (index, row) in rows {
+            tracks[index] = row;
+        }
+        self.changed.insert(pid.to_owned());
+        self.save_later();
+    }
+
     pub(crate) fn apply_mix(
         &mut self,
         pid: &str,

@@ -18,13 +18,13 @@ two tracks. Unknown lengths use the known average or four minutes.
 The local estimate runs outside the playback lock. It separates deferred
 rows from new scans. **Include link analysis** shows how many additional
 recordings are eligible. It changes only the estimate until the user
-starts the mix. A new draft or a retry needs a fresh choice.
+starts analysis or Smart mix. A new draft or a retry needs a fresh choice.
 The estimate starts at 2 to 12 seconds per new scan and then follows
 the measured rate. A failed estimate can be retried in the playlist.
 
-Enabling Smart mix arranges only the selected prefix. In an enabled mix,
-**Analyze missing tracks** fills gaps in the first N visible rows without
-reordering. With 100 measured rows among 500, selecting 500 needs at most 400 new scans.
+**Start analysis** fills gaps in the first N visible rows without changing Smart mix or order.
+With 100 measured rows among 500, selecting 500 needs at most 400 new scans.
+Playback fills deferred rows in the last unchanged selection. A new job or restart ends this live update.
 
 The playlist file keeps a permutation in `original_order` only while the
 mix is on. Each entry maps one playing slot to its original position.

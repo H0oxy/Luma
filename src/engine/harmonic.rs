@@ -36,6 +36,10 @@ pub(super) struct Job {
     id: u64,
     pid: String,
     state: &'static str,
+    analysis_only: bool,
+    deferred: usize,
+    waiting: HashMap<String, Vec<usize>>,
+    measured: usize,
     total: usize,
     processed: usize,
     analyzed: usize,
@@ -444,7 +448,6 @@ impl Engine {
                 }
             }
         }
-        let focus = self.mix_focus(pid);
         // Sorting available profiles while another list owns the scanner
         // must not mark unvisited rows as scanned across a restart.
         if incomplete {
@@ -452,7 +455,25 @@ impl Engine {
         }
         if self.harmonic.pid == pid && self.harmonic.state == "running" {
             self.harmonic.analyzed = self.harmonic.analyzed.saturating_sub(stale);
+            if self.harmonic.analysis_only {
+                // Playback may have supplied a profile while the scan ran.
+                self.harmonic.waiting.retain(|_, indices| {
+                    indices.retain(|&i| !profiles[i].valid());
+                    !indices.is_empty()
+                });
+                self.harmonic.deferred = self.harmonic.waiting.values().map(Vec::len).sum();
+                self.harmonic.measured = tracks
+                    .iter()
+                    .take(profiles.len())
+                    .filter(|row| Profile::stored(row).is_some())
+                    .count();
+                self.lib.update_measurements(pid, tracks);
+                self.harmonic.source = Arc::downgrade(&self.lib.get(pid).unwrap().tracks);
+                self.events.state_changed();
+                return;
+            }
         }
+        let focus = self.mix_focus(pid);
         let pending = incomplete
             || !list.smart_mix()
                 && profiles.iter().any(|p| !p.valid())
@@ -460,6 +481,53 @@ impl Engine {
         self.lib.apply_mix(pid, tracks, order, focus, pending);
         self.discard_stale_auto();
         self.wake();
+    }
+
+    // Only the last explicit selection can adopt future playback results.
+    // A changed playlist invalidates the slot numbers. The shared index
+    // still keeps the measurement for the next explicit pass.
+    pub(super) fn apply_playback_measurement(inner: &Shared, key: &str) {
+        let mut e = inner.lock();
+        let job = &e.harmonic;
+        if job.state != "done" || !job.waiting.contains_key(key) || e.lib.save_error().is_some() {
+            return;
+        }
+        let pid = job.pid.clone();
+        let Some(list) = e.lib.get(&pid) else { return };
+        if !job.source.ptr_eq(&Arc::downgrade(&list.tracks)) {
+            return;
+        }
+        let updates: Vec<_> = job.waiting[key]
+            .iter()
+            .filter_map(|&i| {
+                let row = &list.tracks[i];
+                let profile = e.profiles.get(key, duration(row))?;
+                Some((i, profile.annotate(row.clone()), profile))
+            })
+            .collect();
+        if updates.is_empty() {
+            return;
+        }
+        let job = &mut e.harmonic;
+        for (i, _, profile) in &updates {
+            Arc::make_mut(&mut job.measurements)[*i] = *profile;
+            job.measured += 1;
+            job.analyzed += usize::from(profile.useful());
+            job.deferred -= 1;
+        }
+        job.waiting
+            .get_mut(key)
+            .unwrap()
+            .retain(|&i| !job.measurements[i].valid());
+        e.lib
+            .update_measured_rows(&pid, updates.into_iter().map(|(i, row, _)| (i, row)));
+        e.harmonic.source = Arc::downgrade(&e.lib.get(&pid).unwrap().tracks);
+        e.events.state_changed();
+        drop(e);
+        let inner = inner.clone();
+        tokio::spawn(async move {
+            Library::flush_pending(&inner).await;
+        });
     }
 
     pub fn harmonic_status(&self) -> Value {
@@ -474,7 +542,11 @@ impl Engine {
         let state = if error.is_some() {
             "error"
         } else if j.id == 0
-            || (j.state == "done" && !self.lib.get(&j.result_pid).is_some_and(|p| p.smart_mix()))
+            || (j.state == "done"
+                && !self
+                    .lib
+                    .get(&j.result_pid)
+                    .is_some_and(|p| j.analysis_only || p.smart_mix()))
         {
             "idle"
         } else {
@@ -482,6 +554,7 @@ impl Engine {
         };
         let mut status = json!({
             "job": j.id, "pid":j.pid, "state":state,
+            "analysis_only":j.analysis_only,"measured":j.measured,"deferred":j.deferred,
             "eta_seconds":j.remaining(Instant::now()),
             "total":j.total,"processed":j.processed,"analyzed":j.analyzed,"result_pid":j.result_pid
         });
@@ -567,11 +640,22 @@ impl Engine {
         Ok(())
     }
 
+    #[cfg(test)]
     pub async fn harmonic_plan(
         inner: &Shared,
         pid: &str,
         scope: &str,
         sources: MixSources,
+    ) -> Value {
+        Self::plan_analysis(inner, pid, scope, sources, false).await
+    }
+
+    pub async fn plan_analysis(
+        inner: &Shared,
+        pid: &str,
+        scope: &str,
+        sources: MixSources,
+        analysis_only: bool,
     ) -> Value {
         let unavailable =
             || json!({"error":crate::i18n::text("Оценка пока недоступна","Estimate unavailable")});
@@ -594,8 +678,9 @@ impl Engine {
                         .completed
                         .get(pid)
                         .copied()
-                        .filter(|_| !list.smart_mix()),
+                        .filter(|_| !analysis_only && !list.smart_mix()),
                     scan_settings(&e.s),
+                    analysis_only,
                 ),
                 if e.harmonic.task.is_some() && e.harmonic.pid != pid {
                     MixSources::Saved
@@ -627,7 +712,7 @@ impl Engine {
         mut saved: Measurements,
         cache: &Cache,
         rate: Option<f64>,
-        (completed, settings): (Option<u64>, Value),
+        (completed, settings, analysis_only): (Option<u64>, Value, bool),
         sources: MixSources,
     ) -> Value {
         let Some(count) = analysis_count(rows, scope) else {
@@ -639,9 +724,10 @@ impl Engine {
                 "Fewer than two tracks fit this limit. Choose a larger limit."
             )});
         }
-        let reference = rows
-            .windows(2)
-            .any(|p| crate::audio::crossfade::Reference::pair(&p[0], &p[1]).is_some());
+        let reference = !analysis_only
+            && rows
+                .windows(2)
+                .any(|p| crate::audio::crossfade::Reference::pair(&p[0], &p[1]).is_some());
         let saved_only = sources == MixSources::Saved;
         let mut links = 0;
         let mut deferred = 0;
@@ -711,7 +797,7 @@ impl Engine {
         expected_total: Option<usize>,
         expected_links: Option<&str>,
         sources: MixSources,
-        resume_mix: bool,
+        analysis_only: bool,
     ) -> Value {
         let (source, saved, count) = {
             let mut e = inner.lock();
@@ -721,9 +807,10 @@ impl Engine {
             let Some(count) = analysis_count(&list.tracks, scope) else {
                 return json!({"error":"Invalid playlist or analysis limit"});
             };
-            if resume_mix != list.smart_mix()
-                || resume_mix
+            if !analysis_only && list.smart_mix()
+                || analysis_only
                     && (expected_total.is_none()
+                        || sources == MixSources::Saved
                         || sources == MixSources::Allowed && expected_links.is_none())
                 || expected_total.is_some_and(|expected| expected != count)
                 || (sources == MixSources::Allowed
@@ -740,15 +827,15 @@ impl Engine {
                     "Fewer than two tracks fit this limit. Choose a larger limit."
                 )});
             }
-            if e.lib.save_error().is_none() && e.enable_reference_mix(pid) > 0 {
+            if !analysis_only && e.lib.save_error().is_none() && e.enable_reference_mix(pid) > 0 {
                 return json!({"state":"done","pid":pid,"result_pid":pid});
             }
             // The scanner can finish between displaying the saved-only
             // offer and the click. Never turn that click into a fresh scan.
             if sources != MixSources::Saved
-                && (resume_mix || e.harmonic.task.is_none() || e.harmonic.pid == pid)
+                && (analysis_only || e.harmonic.task.is_none() || e.harmonic.pid == pid)
             {
-                return e.harmonic_start_limit(inner.clone(), pid, count, sources);
+                return e.start_harmonic_job(inner.clone(), pid, count, sources, analysis_only);
             }
             let Some(list) = e
                 .lib
@@ -781,12 +868,24 @@ impl Engine {
         self.harmonic_start_limit(inner, pid, count, MixSources::Allowed)
     }
 
+    #[cfg(test)]
     fn harmonic_start_limit(
         &mut self,
         inner: Shared,
         pid: &str,
         count: usize,
         sources: MixSources,
+    ) -> Value {
+        self.start_harmonic_job(inner, pid, count, sources, false)
+    }
+
+    fn start_harmonic_job(
+        &mut self,
+        inner: Shared,
+        pid: &str,
+        count: usize,
+        sources: MixSources,
+        analysis_only: bool,
     ) -> Value {
         if self.harmonic.task.is_some() {
             return json!({"error":crate::i18n::text(
@@ -800,7 +899,6 @@ impl Engine {
         if let Some(error) = self.lib.save_error() {
             return json!({"error":error});
         }
-        let resume_mix = list.smart_mix();
         let source = list.tracks.clone();
         let count = count.min(source.len());
         if count < 2 {
@@ -814,7 +912,8 @@ impl Engine {
         // A request for missing measurements must revisit deferred and failed
         // rows even if an earlier pass visited every slot. Never reuse a
         // permutation keyed by the original order for the playing order.
-        let key = (!resume_mix && count == source.len()).then(|| scan_key(source.iter(), &self.s));
+        let key =
+            (!analysis_only && count == source.len()).then(|| scan_key(source.iter(), &self.s));
         let repeat = key.is_some_and(|key| completed.get(pid) == Some(&key));
         if key.is_none() {
             completed.remove(pid);
@@ -838,6 +937,10 @@ impl Engine {
         let mut job = Job {
             id,
             state: "running",
+            analysis_only,
+            deferred: 0,
+            waiting: HashMap::new(),
+            measured: 0,
             pid: pid.into(),
             total: count,
             source: Arc::downgrade(&source),
@@ -1055,6 +1158,13 @@ async fn analyze(
             let profiles = Arc::make_mut(&mut job.measurements);
             for (index, profile) in saved {
                 profiles[index] = profile;
+                if job.analysis_only && !profile.valid() {
+                    job.deferred += 1;
+                    job.waiting
+                        .entry(keys[index].clone())
+                        .or_default()
+                        .push(index);
+                }
                 job.processed += 1;
                 job.analyzed += usize::from(profile.useful());
             }
@@ -1146,7 +1256,7 @@ async fn analyze(
     if !repeat {
         db.flush(true).await;
     }
-    let (data, source, resume_mix, prior) = {
+    let (data, source, analysis_only, prior) = {
         let Some(inner) = owner.upgrade() else { return };
         let mut e = inner.lock();
         if !e.harmonic_current(id, &tracks) {
@@ -1156,13 +1266,13 @@ async fn analyze(
         (
             e.harmonic.measurements.clone(),
             list.tracks.clone(),
-            list.smart_mix(),
+            e.harmonic.analysis_only,
             e.harmonic.ranking.take(),
         )
     };
     let list = source.clone();
     let db = db.clone();
-    let refresh = resumed || !Arc::ptr_eq(&tracks, &source);
+    let refresh = resumed || !Arc::ptr_eq(&tracks, &source) || analysis_only && cached < count;
     let ordered = parallel::rank(move |stop| {
         // Full playback may have improved partial profiles since the last
         // mix. Read them again, including rows previously left unmeasured.
@@ -1205,7 +1315,7 @@ async fn analyze(
         if stop() {
             return None;
         }
-        if resume_mix {
+        if analysis_only {
             let mut rows = list.as_ref().clone();
             for (row, profile) in rows.iter_mut().zip(&profiles[..count]) {
                 if profile.valid() {

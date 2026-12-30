@@ -1282,11 +1282,18 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                 expected,
                 d.get("link_plan").map(|v| v.as_str().unwrap_or_default()),
                 sources,
-                d["resume_mix"] == true,
+                d["analysis_only"] == true || d["resume_mix"] == true,
             )
             .await
         } else if cmd == "harmonic_plan" {
-            Engine::harmonic_plan(&app.inner, text(&d["pid"]), text(&d["scope"]), sources).await
+            Engine::plan_analysis(
+                &app.inner,
+                text(&d["pid"]),
+                text(&d["scope"]),
+                sources,
+                d["analysis_only"] == true,
+            )
+            .await
         } else {
             let mut e = app.inner.lock();
             match cmd {
