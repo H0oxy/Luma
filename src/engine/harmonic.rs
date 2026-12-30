@@ -48,6 +48,8 @@ pub(super) struct Job {
     result_pid: String,
     error: Option<&'static str>,
     task: Option<AbortHandle>,
+    // Passive waiting must leave the scanner available to a new selection.
+    follow: Option<AbortHandle>,
     // Also keep incomplete measurements until the next playlist job.
     source: Weak<Vec<Value>>,
     measurements: Arc<Vec<Profile>>,
@@ -147,6 +149,9 @@ impl Job {
 
 impl Drop for Job {
     fn drop(&mut self) {
+        if let Some(task) = self.follow.take() {
+            task.abort();
+        }
         if let Some(task) = self.task.take() {
             task.abort();
         }
@@ -489,7 +494,8 @@ impl Engine {
     pub(super) fn apply_playback_measurement(inner: &Shared, key: &str) {
         let mut e = inner.lock();
         let job = &e.harmonic;
-        if job.state != "done" || !job.waiting.contains_key(key) || e.lib.save_error().is_some() {
+        if job.state != "waiting" || !job.waiting.contains_key(key) || e.lib.save_error().is_some()
+        {
             return;
         }
         let pid = job.pid.clone();
@@ -519,6 +525,12 @@ impl Engine {
             .get_mut(key)
             .unwrap()
             .retain(|&i| !job.measurements[i].valid());
+        if job.deferred == 0 {
+            job.state = "done";
+            if let Some(task) = job.follow.take() {
+                task.abort();
+            }
+        }
         e.lib
             .update_measured_rows(&pid, updates.into_iter().map(|(i, row, _)| (i, row)));
         e.harmonic.source = Arc::downgrade(&e.lib.get(&pid).unwrap().tracks);
@@ -534,7 +546,7 @@ impl Engine {
         let j = &self.harmonic;
         // A failed library replacement leaves the mix in memory. Report
         // the failure until the standard Save again action succeeds.
-        let error = if j.state == "done" {
+        let error = if matches!(j.state, "done" | "waiting") {
             self.lib.save_error()
         } else {
             j.error
@@ -542,6 +554,11 @@ impl Engine {
         let state = if error.is_some() {
             "error"
         } else if j.id == 0
+            || (j.state == "waiting"
+                && !self
+                    .lib
+                    .get(&j.pid)
+                    .is_some_and(|p| j.source.ptr_eq(&Arc::downgrade(&p.tracks))))
             || (j.state == "done"
                 && !self
                     .lib
@@ -566,15 +583,23 @@ impl Engine {
 
     pub fn harmonic_cancel(&mut self, id: u64) -> Value {
         // After publication only the explicit off command restores the list.
-        if id == self.harmonic.id && self.harmonic.result_pid.is_empty() {
+        if id == self.harmonic.id
+            && (self.harmonic.result_pid.is_empty() || self.harmonic.state == "waiting")
+        {
             self.stop_harmonic();
         }
         self.harmonic_status()
     }
 
     pub fn stop_harmonic(&mut self) {
-        if let Some(task) = self.harmonic.task.take() {
+        if let Some(task) = self
+            .harmonic
+            .task
+            .take()
+            .or_else(|| self.harmonic.follow.take())
+        {
             self.harmonic.state = "cancelled";
+            self.harmonic.waiting.clear();
             task.abort();
         }
     }
@@ -607,7 +632,9 @@ impl Engine {
         if !self.lib.get(pid).is_some_and(|p| p.smart_mix()) {
             return json!({});
         }
-        if self.harmonic.pid == pid && self.harmonic.result_pid.is_empty() {
+        if self.harmonic.pid == pid
+            && (self.harmonic.result_pid.is_empty() || self.harmonic.state == "waiting")
+        {
             self.stop_harmonic();
         }
         let focus = self.mix_focus(pid);
@@ -956,6 +983,7 @@ impl Engine {
             result_pid: String::new(),
             error: None,
             task: None,
+            follow: None,
         };
         let mut pending = Vec::new();
         if repeat {
@@ -1402,12 +1430,54 @@ async fn analyze(
             if !e.lib.write_pending() {
                 e.harmonic.task = None;
                 e.harmonic.state = "done";
+                if e.harmonic.deferred > 0 && e.lib.save_error().is_none() {
+                    e.harmonic.state = "waiting";
+                    let keys = e.harmonic.waiting.keys().cloned().collect();
+                    let task = tokio::spawn(follow_local_files(owner, id, e.cache.clone(), keys));
+                    e.harmonic.follow = Some(task.abort_handle());
+                }
                 e.events.state_changed();
                 return;
             }
         }
         // A concurrent position change superseded the snapshot.
         sleep(Duration::from_millis(100)).await;
+    }
+}
+
+// Playback and its ordinary prefetch can make a skipped row measurable.
+// Try each newly available recording once, using the local decoder only.
+async fn follow_local_files(
+    owner: Weak<parking_lot::Mutex<Engine>>,
+    id: u64,
+    cache: Arc<Cache>,
+    mut keys: HashSet<String>,
+) {
+    let pool = ranges::Pool::default();
+    while !keys.is_empty() {
+        let (key, file) = cache.wait_for_selected_file(&keys).await;
+        keys.remove(&key);
+        let (row, db) = {
+            let Some(inner) = owner.upgrade() else { return };
+            let e = inner.lock();
+            let job = &e.harmonic;
+            if job.id != id || job.state != "waiting" || e.lib.save_error().is_some() {
+                return;
+            }
+            let Some(list) = e.lib.get(&job.pid) else {
+                return;
+            };
+            if !job.source.ptr_eq(&Arc::downgrade(&list.tracks)) {
+                return;
+            }
+            let Some(&i) = job.waiting.get(&key).and_then(|rows| rows.first()) else {
+                continue;
+            };
+            (list.tracks[i].clone(), e.profiles.clone())
+        };
+        measure_track(&db, &key, &cache, &pool, &row, ScanInput::Local(file)).await;
+        let Some(inner) = owner.upgrade() else { return };
+        Engine::apply_playback_measurement(&inner, &key);
     }
 }
 

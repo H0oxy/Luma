@@ -24,7 +24,7 @@ the measured rate. A failed estimate can be retried in the playlist.
 
 **Start analysis** fills gaps in the first N visible rows without changing Smart mix or order.
 With 100 measured rows among 500, selecting 500 needs at most 400 new scans.
-Playback fills deferred rows in the last unchanged selection. A new job or restart ends this live update.
+The meter stays visible while waiting for playback or local files. Cancel, edits, a new job or restart end the wait.
 
 The playlist file keeps a permutation in `original_order` only while the
 mix is on. Each entry maps one playing slot to its original position.

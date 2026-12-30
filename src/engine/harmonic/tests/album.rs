@@ -558,7 +558,11 @@ async fn standalone_analysis_reports_deferred_youtube_rows_and_reuses_playback_a
         .await;
         assert_eq!(start["state"], "running", "{start}");
         let status = finished(&app.inner).await;
-        assert_eq!(status["state"], "done", "{status}");
+        assert_eq!(
+            status["state"],
+            if pass == 0 { "waiting" } else { "done" },
+            "{status}"
+        );
         assert_eq!(status["analysis_only"], true);
         assert_eq!(status["measured"], 100 + 400 * pass);
         assert_eq!(status["deferred"], 400 - 400 * pass);
@@ -574,6 +578,12 @@ async fn standalone_analysis_reports_deferred_youtube_rows_and_reuses_playback_a
             let update = app.inner.lock().harmonic_status();
             assert_eq!(update["measured"], 101);
             assert_eq!(update["deferred"], 399);
+            let job = update["job"].as_u64().unwrap();
+            let mut e = app.inner.lock();
+            assert_eq!(e.harmonic_cancel(job + 1)["state"], "waiting");
+            assert_eq!(e.harmonic_cancel(job)["state"], "cancelled");
+            assert!(e.harmonic.follow.is_none());
+            assert_eq!(e.lib.get(pid).unwrap().tracks[100]["mix_bpm"], 125);
         }
         let e = app.inner.lock();
         let list = e.lib.get(pid).unwrap();

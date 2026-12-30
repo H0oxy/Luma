@@ -6204,6 +6204,42 @@ test("a fast analysis with deferred rows leaves a visible result and can run aga
   assert.equal(posts.length,2);
 });
 
+test("unlimited analysis keeps the 120/427 meter, follows playback and cancels while waiting",async()=>{
+  const tracks=Array.from({length:427},(_,i)=>({url:String(i),...(i<120?{mix_intro:0}:{})}));
+  const library=(rev,tracks)=>({rev,active:"x",blacklist:[],lists:[{id:"x",name:"Album",tracks,smart_mix:true}]});
+  const plan={ok:true,total:427,cached:120,new_scans:0,deferred:307};
+  const job={ok:true,job:9,pid:"x",analysis_only:true,total:427,processed:427,deferred:307};
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":library(3,tracks),"/api/harmonic":{state:"idle"},"/api/cmd":plan};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const root=get("mix-order"),controls=root.firstChild;
+  assert.equal(posts.at(-1).scope,"all");
+  data["/api/cmd"]={...job,state:"running"};
+  await controls.children[1].onclick();
+  const meter=controls.firstChild;
+  assert.equal(meter.lastChild.value,120);
+  data["/api/harmonic"]={...job,state:"waiting",result_pid:"x",measured:120};
+  data["/api/cmd"]=plan;
+  timers.get(100)();await wait();
+  assert.equal(root.firstChild.firstChild,meter);
+  assert.equal(meter.firstChild.lastChild.textContent,"28,1%");
+  assert.match(root.children[1].textContent,/Ожидают аудио.*307/);
+  assert.equal(controls.children[1].disabled,false);
+  assert.equal(timers.has(1000),false);
+  data["/api/library"]=library(4,tracks.map((t,i)=>i===120?{...t,mix_intro:0}:t));
+  await run("loadLibrary()");await wait();
+  assert.equal(meter.lastChild.value,121);
+  assert.match(root.children[1].textContent,/306/);
+  data["/api/cmd"]={...job,state:"cancelled"};
+  await root.firstChild.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).cmd,"harmonic_cancel");
+  assert.equal(posts.at(-1).job,9);
+  assert.equal(root.firstChild,controls);
+  assert.match(root.lastChild.textContent,/отменён/);
+});
+
 test("large playlist estimates the chosen scope before starting",async()=>{
   const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:240}));
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},

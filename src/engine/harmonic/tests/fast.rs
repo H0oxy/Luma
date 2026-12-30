@@ -354,6 +354,68 @@ async fn playback_can_resolve_a_pending_measurement_before_the_decoder_is_free()
 }
 
 #[tokio::test]
+#[ignore = "Uses a loopback WAV published by normal playback after the playlist pass"]
+async fn waiting_analysis_follows_a_late_local_file_without_fetching_it() {
+    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    let hits = Arc::new(AtomicUsize::new(0));
+    let requests = hits.clone();
+    let data = wav(&synthetic([261.63, 329.63, 392.], 120, 0, 0));
+    let service = Router::new().route(
+        "/one.wav",
+        get(move || {
+            requests.fetch_add(1, Relaxed);
+            async move { data }
+        }),
+    );
+    let socket = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/one.wav", socket.local_addr().unwrap());
+    let server = tokio::spawn(async move { axum::serve(socket, service).await.unwrap() });
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let inner = &app.inner;
+    let pid = "album";
+    let rows = vec![
+        json!({"url":"https://example.invalid/a","mix_intro":0,"mix_bpm":95}),
+        json!({"url":url,"duration":12}),
+    ];
+    let cache = {
+        let mut e = inner.lock();
+        e.lib.save_broadcast(pid, "Album", rows.clone());
+        e.cache.clone()
+    };
+    Engine::harmonic_enable_scope(inner, pid, "all", Some(2), None, MixSources::Local, true).await;
+    let status = finished(inner).await;
+    assert_eq!(status["state"], "waiting");
+    assert_eq!(status["measured"], 1);
+    assert_eq!(hits.load(Relaxed), 0);
+    let track = music::direct::playlist(&url, &json!({"music_sites":["127.0.0.1"]}))
+        .await
+        .unwrap();
+    // The direct source validates a frame before the regular cache fetch.
+    assert_eq!(hits.load(Relaxed), 1);
+    cache.fetch(url_key(&url), Arc::new(track), 12., false);
+    timeout(Duration::from_secs(10), async {
+        while inner.lock().harmonic_status()["state"] == "waiting" {
+            sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    Library::flush_pending(inner).await;
+    let e = inner.lock();
+    let status = e.harmonic_status();
+    assert_eq!(status["state"], "done");
+    assert_eq!(status["measured"], 2);
+    assert_eq!(status["deferred"], 0);
+    let list = e.lib.get(pid).unwrap();
+    assert_eq!(list.tracks[1]["mix_bpm"], 120);
+    assert!(same_order(&rows, &list.tracks));
+    assert!(!list.smart_mix());
+    assert_eq!(hits.load(Relaxed), 2);
+    server.abort();
+}
+
+#[tokio::test]
 #[ignore = "Races two local WAV files against eviction from the playback cache"]
 async fn local_mix_retries_a_file_evicted_before_its_decoder_turn() {
     use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};

@@ -1154,6 +1154,25 @@ impl Cache {
             .find(|item| item.key == key)
             .cloned()
     }
+    // A single subscription for a playlist. Never start a download or pin
+    // more than the one local file the scanner is about to measure.
+    pub(crate) async fn wait_for_selected_file(&self, keys: &HashSet<String>) -> (String, Cached) {
+        loop {
+            let changed = self.downloaded.notified();
+            if let Some(copy) = self
+                .data
+                .lock()
+                .ready
+                .iter()
+                .find(|c| keys.contains(&c.key))
+                .cloned()
+            {
+                return (copy.key.clone(), copy);
+            }
+            changed.await;
+        }
+    }
+
     pub async fn wait_for_file(&self, key: &str) -> Cached {
         loop {
             // Register before looking under the lock so completion cannot be missed.

@@ -1015,6 +1015,15 @@ const Studio = (() => {
       if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
         controls.replaceChildren(toggle,submit,...(limited?[scopeField]:[]));
       }
+      if(analysisResult?.state==="waiting"&&analysisResult.deferred){
+        const {measured,total,deferred}=analysisResult;
+        drawProgress(measured,total,L("Анализ","Analysis"),true);
+        cancel.disabled=false;
+        waiting.replaceChildren(meter,cancel);
+        waitingHint.textContent=L("Ожидают аудио · ","Waiting for audio · ")+deferred+
+          L(". Анализ продолжится при загрузке треков для воспроизведения.",". Analysis resumes as tracks load for playback.");
+        if(root.firstChild!==waiting)root.replaceChildren(waiting,waitingHint,controls,status);
+      }else if(root.firstChild===waiting)root.replaceChildren(controls,status);
       if(limited)previewScope();
       updateButtons();
       scopeSelect.disabled=false;
@@ -1051,10 +1060,20 @@ const Studio = (() => {
     const count=h("span"),percent=h("b"),estimate=h("span");
     const progress=h("progress",{"aria-label":L("Анализ плейлиста","Playlist analysis")});
     const meter=h("div",{class:"mix-meter"},h("div",{class:"mix-count"},count,percent),progress);
+    const waiting=h("div",{class:"field"}),waitingHint=hint("");
+    waitingHint.setAttribute("role","status");
+    function drawProgress(done,total,label,determinate=false){
+      const ratio=100*done/total;
+      count.textContent=label+" · "+done+" / "+total;
+      percent.textContent=done>0 && ratio<.1 ? L("<0,1%","<0.1%") :
+        Math.min(done<total?99.9:100,ratio).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+"%";
+      progress.max=total;
+      if(done||determinate)progress.value=done;else progress.removeAttribute("value");
+    }
     const cancel=h("button",{type:"button",class:"gbtn mix-cancel",onclick:()=>{
       if(cancel.disabled||!ready())return;
       cancel.disabled=true;
-      return run("harmonic_cancel",lastJob);
+      return run("harmonic_cancel",lastJob??analysisResult?.job);
     }},icon("x"),tr("Отмена"));
     function poll(delay=1000){
       clearTimeout(jobTimer);
@@ -1124,19 +1143,17 @@ const Studio = (() => {
         if(other&&savedOnly){poll();return;}
         if(lastJob!==res.job){
           lastJob=res.job;
+          analysisResult=null;
+          if(root.firstChild===waiting)root.replaceChildren(controls,status);
           const action=other?button(L("Открыть","Open"),()=>openPlaylist(res.pid),"gbtn mix-open"):cancel;
           controls.replaceChildren(meter,action);
           status.replaceChildren(icon("clock"),estimate);
           status.classList.add("mix-eta");
         }
         const total=Math.max(1,res.total),done=res.processed-(res.analysis_only?res.deferred||0:0);
-        const ratio=100*done/total;
-        count.textContent=other?L("Другой плейлист","Other playlist"):
-          done>=total&&!res.analysis_only?L("Умный микс","Smart mix"):L("Анализ","Analysis")+" · "+done+" / "+total;
-        percent.textContent=done>0 && ratio<.1 ? L("<0,1%","<0.1%") :
-          Math.min(done<total?99.9:100,ratio).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+"%";
-        progress.max=total;
-        if(done)progress.value=done;else progress.removeAttribute("value");
+        drawProgress(done,total,L("Анализ","Analysis"));
+        if(other)count.textContent=L("Другой плейлист","Other playlist");
+        else if(done>=total&&!res.analysis_only)count.textContent=L("Умный микс","Smart mix");
         cancel.disabled=!!res.result_pid;
         estimate.textContent=res.result_pid?L("Сохраняем плейлист…","Saving playlist…"):
           done>=total?(res.analysis_only?L("Обновляем замеры…","Updating measurements…"):L("Собираем микс…","Arranging tracks…")):mixTime(res.eta_seconds);
@@ -1151,16 +1168,17 @@ const Studio = (() => {
       }
       // Only the library owns the switch. An old completed job can still
       // be reported after the user has restored the original order.
-      if(res.state==="done"&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
+      const pending=res.state==="waiting"&&res.result_pid===pid;
+      if((res.state==="done"||pending)&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
         if(res.analysis_only)forgetEstimate();
         await loadLibrary();
         if(!ready()||current!==request)return;
       }
-      if(lastJob!==null||action!=="harmonic_status"||res.state==="error"&&res.pid===pid){
+      if(pending||lastJob!==null||action!=="harmonic_status"||res.state==="error"&&res.pid===pid){
         const cancelled=res.state==="cancelled"&&res.pid===pid;
         const error=action==="harmonic_status"&&res.pid!==pid?undefined:res.error;
-        analysisResult=res.analysis_only&&res.state==="done"&&res.result_pid===pid?res:null;
-        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):error||(analysisResult&&resultText(analysisResult)));
+        analysisResult=res.analysis_only&&(res.state==="done"||pending)&&res.result_pid===pid?res:null;
+        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):error||(!pending&&analysisResult&&resultText(analysisResult)));
       }
       lastJob=null;
     }
@@ -1174,10 +1192,15 @@ const Studio = (() => {
       rows=next;
       if(analysisResult?.deferred&&controls.firstChild===toggle){
         const {total,measured,deferred}=analysisResult;
-        const count=rows.slice(0,total).filter(t=>Number.isFinite(t.mix_intro)||Number.isFinite(t.mix_outro)).length;
-        if(count>measured){
-          analysisResult={...analysisResult,measured:count,deferred:Math.max(0,deferred-count+measured)};
-          showSwitch(resultText(analysisResult));
+        if(rows.some((t,i)=>t.url!==before[i].url||t.row_id!==before[i].row_id)){
+          analysisResult=null;
+          showSwitch();
+        }else{
+          const count=rows.slice(0,total).filter(t=>Number.isFinite(t.mix_intro)||Number.isFinite(t.mix_outro)).length;
+          if(count>measured){
+            analysisResult={...analysisResult,measured:count,deferred:Math.max(0,deferred-count+measured)};
+            showSwitch(analysisResult.deferred?null:resultText(analysisResult));
+          }
         }
       }
       if((!limited&&!estimateRequest)||!rows.some((a,i)=>{
