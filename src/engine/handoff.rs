@@ -1,12 +1,50 @@
 //! Keep the audible entry and its device clocks alive until a manual selection has PCM.
 use super::*;
 
-#[derive(Clone, Copy, PartialEq)]
+// Retain the identity of the row traversed with Next, never its audio.
+// Switching Mix off can release the decoder before a queued song starts.
+#[derive(PartialEq)]
+pub(super) struct PassedAuto {
+    id: u64,
+    pid: String,
+    url: String,
+    row: Value,
+}
+
+impl PassedAuto {
+    fn capture(item: &Entry) -> Option<Arc<Self>> {
+        Some(Arc::new(Self {
+            id: item.id,
+            pid: item.playlist_id()?.to_owned(),
+            url: item.url().to_owned(),
+            row: item.meta["row_id"].clone(),
+        }))
+    }
+
+    fn position(&self, e: &Engine) -> Option<usize> {
+        let (p, i) = e.lib.peek()?;
+        // A replacement plan for the same recording has a different ID.
+        let same = if p.smart_mix() {
+            e.auto_row().is_some_and(|item| item.id == self.id)
+        } else {
+            e.auto_mix.is_none()
+                && p.id == self.pid
+                && p.tracks[i]["url"] == self.url
+                && p.tracks[i]["row_id"] == self.row
+        };
+        same.then_some(i)
+    }
+}
+
+#[derive(PartialEq)]
 pub(super) enum Mode {
-    Next,
+    Next { passed: Option<Arc<PassedAuto>> },
     Queue,
+    // Preserve the click's retry policy if the album disappears before PCM.
+    HeldQueue,
     History,
-    Playlist,
+    // Stable across rapid Next clicks and a resumed sign-in challenge.
+    Playlist { selected_at: u64 },
     Previous(usize),
     Restart,
 }
@@ -46,6 +84,11 @@ impl Engine {
             item.id
         } else {
             self.id()
+        };
+        let mode = if mode == Mode::Queue && self.deferred.contains(&item.id) {
+            Mode::HeldQueue
+        } else {
+            mode
         };
         self.selection = Some(Selection { token, item, mode });
         self.wake();
@@ -92,7 +135,7 @@ impl Engine {
                 self.queue_replay(last);
             }
         } else {
-            self.requeue(0., true);
+            self.requeue(0., Interruption::Previous);
         }
         for song in crossed.into_iter().rev() {
             self.queue_replay(song);
@@ -101,10 +144,18 @@ impl Engine {
         self.select_entry(item, 0.);
     }
 
+    // A sign-in prompt can outlive the last device callback. Both Next
+    // and the dialog's Skip button must advance from that held choice.
+    pub(super) fn selected_or_challenged(&self) -> Option<&Selection> {
+        self.selection
+            .as_ref()
+            .or_else(|| self.youtube_prompt.as_ref()?.choice.as_ref())
+    }
+
     // A click moves a private cursor. The playlist position, queue ownership
     // and redemption decisions change only when the chosen audio can start.
     pub(super) fn skip_live(&mut self) -> bool {
-        if let Some(Mode::Previous(depth)) = self.selection.as_ref().map(|s| s.mode) {
+        if let Some(&Mode::Previous(depth)) = self.selection.as_ref().map(|s| &s.mode) {
             if depth == 1 {
                 self.selection = None;
                 self.wake();
@@ -113,21 +164,72 @@ impl Engine {
             }
             return true;
         }
-        let cursor = self
-            .selection
-            .as_ref()
-            .or_else(|| self.youtube_prompt.as_ref()?.choice.as_ref())
-            .filter(|s| {
-                matches!(s.mode, Mode::Next | Mode::Queue | Mode::Playlist) && self.valid_choice(s)
-            });
+        let cursor = self.selected_or_challenged().filter(|s| {
+            matches!(
+                s.mode,
+                Mode::Next { .. } | Mode::Queue | Mode::HeldQueue | Mode::Playlist { .. }
+            ) && self.valid_choice(s)
+        });
         let priority = self.immediate().is_some();
+        // The new album is still private until its first frame. Repeated
+        // Next clicks must continue that choice, even across a playlist switch.
+        if !priority
+            && let Some(s) = cursor
+            && let Mode::Playlist { selected_at } = s.mode
+            && let Origin::Playlist(pid) = &s.item.origin
+            && let Some(i) = self.lib.find_row(pid, s.item.url(), &s.item.meta["row_id"])
+        {
+            let index = (i + 1) % self.lib.get(pid).unwrap().tracks.len();
+            let pid = pid.clone();
+            let Some(next) = self.playlist_entry(&pid, index) else {
+                return false;
+            };
+            self.arm(Mode::Playlist { selected_at }, next);
+            return true;
+        }
+        if !priority
+            && let Some(s) = cursor.filter(|s| s.mode == Mode::HeldQueue)
+            && self.deferred.contains(&s.item.id)
+            && let Some(next) = self
+                .orders
+                .iter()
+                .skip_while(|e| e.id != s.item.id)
+                .nth(1)
+                .cloned()
+        {
+            self.arm(Mode::Queue, next);
+            return true;
+        }
         let previous = cursor.map(|s| &s.item);
-        let mut queue = self.orders.iter().filter(|e| !priority || e.is_request());
-        let first = queue.clone().next();
-        let queued = match previous {
-            Some(item) if matches!(item.origin, Origin::Playlist(_)) && !priority => None,
-            Some(item) if queue.any(|e| e.id == item.id) => queue.next(),
-            _ => first,
+        let pair = self.auto_successor();
+        // An arriving viewer can mask the pair between clicks or while the
+        // decoder opens. Preserve the actual occurrence the user traversed.
+        let passed = cursor
+            .and_then(|choice| match &choice.mode {
+                Mode::Next { passed } => passed.as_ref(),
+                _ => None,
+            })
+            .filter(|step| step.position(self).is_some())
+            .cloned()
+            .or_else(|| pair.and_then(PassedAuto::capture));
+        let auto_id = passed.as_ref().map(|step| step.id);
+        let mode = Mode::Next { passed };
+        if previous.is_none()
+            && let Some(incoming) = pair
+        {
+            self.arm(mode, incoming.clone());
+            return true;
+        }
+        let (first, queued) = {
+            let mut queue = self.scheduled().filter(|e| !priority || e.is_request());
+            let first = queue.clone().next();
+            let queued = match previous {
+                Some(item) if auto_id == Some(item.id) => first,
+                Some(item) if matches!(item.origin, Origin::Playlist(_)) && !priority => None,
+                Some(item) if queue.any(|e| e.id == item.id) => queue.next(),
+                _ => first,
+            };
+            (first, queued)
         };
         // At the end of the queue, allow browsing the playlist as well.
         // A priority request would interrupt that playlist immediately.
@@ -146,14 +248,17 @@ impl Engine {
                     }
                     _ => None,
                 })
-                .map_or(i, |at| (at + 1) % pl.tracks.len());
+                .map_or_else(
+                    || (i + usize::from(auto_id.is_some())) % pl.tracks.len(),
+                    |at| (at + 1) % pl.tracks.len(),
+                );
             let pid = pl.id.clone();
             self.predict_song(&pid, index)
         } else {
             None
         };
         let Some(item) = next else { return false };
-        self.arm(Mode::Next, item);
+        self.arm(mode, item);
         true
     }
 
@@ -204,7 +309,7 @@ impl Engine {
                 self.lib
                     .find_row(pid, choice.item.url(), &choice.item.meta["row_id"])
                     .is_some()
-                    && (choice.mode != Mode::Next || *pid == self.lib.active)
+                    && (!matches!(choice.mode, Mode::Next { .. }) || *pid == self.lib.active)
             }
             Origin::Order(_)
             | Origin::Donation(_)
@@ -222,7 +327,13 @@ impl Engine {
     pub(super) fn fail_choice(&mut self, reason: &str) {
         let choice = self.selection.take().unwrap();
         if self.valid_choice(&choice) {
-            if matches!(choice.mode, Mode::Queue | Mode::Next) {
+            if choice.mode == Mode::HeldQueue {
+                // A failed attempt to resume a held queue must leave it intact.
+                // Forget any stale stream so another explicit click can retry.
+                if let Some(item) = self.orders.iter_mut().find(|e| e.id == choice.item.id) {
+                    item.ready = Arc::default();
+                }
+            } else if matches!(choice.mode, Mode::Queue | Mode::Next { .. }) {
                 self.discard_choice(&choice.item, reason);
             }
             if !matches!(choice.item.origin, Origin::Order(_) | Origin::Donation(_))
@@ -242,7 +353,7 @@ impl Engine {
     pub(super) fn activate(&mut self, choice: Selection, ended: bool) {
         let mut item = choice.item;
         match choice.mode {
-            Mode::Next => {
+            Mode::Next { passed } => {
                 // Rapid Next may cross several replay entries. Commit them
                 // only now. Never consume a waiting viewer or manual request.
                 let crossed = self
@@ -255,6 +366,11 @@ impl Engine {
                 if matches!(item.origin, Origin::Playlist(_)) {
                     self.clear_resume(&item);
                 } else {
+                    if let Some(step) = passed
+                        && let Some(index) = step.position(self)
+                    {
+                        self.lib.set_pos(&step.pid, index + 1);
+                    }
                     item = self.remove_queued(item.id).unwrap();
                 }
                 self.finish_current(ended);
@@ -265,7 +381,7 @@ impl Engine {
                 let at = item.resume_at;
                 self.select_entry(item, at);
             }
-            Mode::Queue => {
+            Mode::Queue | Mode::HeldQueue => {
                 if ended {
                     self.finish_current(true);
                 }
@@ -277,11 +393,11 @@ impl Engine {
                 }
                 self.play_selected(item);
             }
-            Mode::Playlist => {
+            Mode::Playlist { selected_at } => {
                 if ended {
                     self.finish_current(true);
                 }
-                self.play_playlist_entry(item);
+                self.play_playlist_entry(item, selected_at);
             }
             Mode::Previous(depth) => self.commit_previous(depth, item, ended),
             Mode::Restart => self.interrupt(0.),

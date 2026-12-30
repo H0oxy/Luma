@@ -101,6 +101,23 @@ pub fn uses_glass(value: &Value) -> bool {
     matches!(value.as_str(), Some("glass" | "pulse_glass"))
 }
 
+// The first activation starts with the user's current design. Once selected,
+// the desktop theme is independent, even when the OBS source is turned off.
+pub fn personal_theme(s: &Value) -> &str {
+    [&s["personal_overlay"]["theme"], &s["widget_theme"]]
+        .into_iter()
+        .find(|v| widget_theme(v))
+        .and_then(Value::as_str)
+        .unwrap_or("island")
+}
+
+pub fn personal_mode(s: &Value) -> &str {
+    match s["personal_overlay"]["mode"].as_str() {
+        Some(v @ ("mini" | "auto")) => v,
+        _ => "cover",
+    }
+}
+
 pub fn widget_theme(value: &Value) -> bool {
     matches!(
         value.as_str(),
@@ -620,6 +637,31 @@ fn mix_flag<S: serde::Serializer>(
     serializer.serialize_bool(order.is_some())
 }
 
+pub(crate) fn same_mix_duration(measured: f64, actual: f64) -> bool {
+    measured <= 0. || actual <= 0. || (measured - actual).abs() <= 1.
+}
+
+// A provisional annotation must not survive the discovery of a different cut.
+pub(crate) fn check_mix_duration(track: &mut Value) {
+    let Some(measured) = track["mix_duration"].as_f64() else {
+        return;
+    };
+    let Some(actual) = track["duration"].as_f64().filter(|v| *v > 0.) else {
+        return;
+    };
+    if let Some(fields) = track.as_object_mut() {
+        let usable = same_mix_duration(measured, actual);
+        if !usable || measured == actual.round() {
+            fields.remove("mix_duration");
+        }
+        if !usable {
+            for key in ["mix_bpm", "mix_key", "mix_intro", "mix_outro"] {
+                fields.remove(key);
+            }
+        }
+    }
+}
+
 pub(crate) fn row_key(track: &Value) -> &str {
     track["row_id"]
         .as_str()
@@ -638,6 +680,11 @@ pub fn track_keys(tracks: &[Value]) -> Vec<String> {
                 .unwrap_or_default()
         })
         .collect()
+}
+
+pub(crate) enum MixFocus {
+    Playing(String),
+    Resume(usize),
 }
 
 impl Playlist {
@@ -660,6 +707,29 @@ impl Playlist {
             .checked_sub(1)
             .filter(|&i| self.tracks.get(i).is_some_and(|t| row_key(t) == key))
             .or_else(|| self.tracks.iter().position(|t| row_key(t) == key))
+    }
+
+    fn mix_position(
+        &self,
+        focus: Option<MixFocus>,
+        remap: impl Fn(usize) -> Option<usize>,
+    ) -> usize {
+        // A live song advances to its successor. A return from a request
+        // stays on the queued occurrence, including a wrap back to slot zero.
+        match focus {
+            Some(MixFocus::Resume(i)) => return remap(i).unwrap_or(0),
+            Some(MixFocus::Playing(key)) => {
+                if let Some(i) = self.playing_slot(&key).and_then(&remap) {
+                    return i + 1;
+                }
+            }
+            None => {}
+        }
+        if self.pos == 0 {
+            0
+        } else {
+            remap(self.pos).unwrap_or(0)
+        }
     }
 
     pub(crate) fn preserve_mix_order(&mut self) {
@@ -922,23 +992,12 @@ impl Library {
         pid: &str,
         tracks: Vec<Value>,
         mut order: Vec<usize>,
-        playing: &str,
+        focus: Option<MixFocus>,
         scan_pending: bool,
     ) {
         let Some(p) = self.get_mut(pid) else { return };
         debug_assert_eq!(order.len(), p.tracks.len());
-        p.pos = p
-            .playing_slot(playing)
-            .and_then(|slot| order.iter().position(|&old| old == slot))
-            .map(|i| i + 1)
-            .or_else(|| {
-                if p.pos == 0 {
-                    None
-                } else {
-                    order.iter().position(|&old| old == p.pos)
-                }
-            })
-            .unwrap_or(0);
+        p.pos = p.mix_position(focus, |slot| order.iter().position(|&old| old == slot));
         p.tracks = Arc::new(tracks);
         // A refresh permutes playing slots. Compose with the first
         // permutation so turning the mix off still restores the user's list.
@@ -955,22 +1014,13 @@ impl Library {
         self.save_later();
     }
 
-    pub(crate) fn restore_order(&mut self, pid: &str, playing: &str) {
+    pub(crate) fn restore_order(&mut self, pid: &str, focus: Option<MixFocus>) {
         let Some(p) = self.get_mut(pid) else { return };
         let Some(order) = p.original_order.take() else {
             return;
         };
         p.mix_pending = false;
-        p.pos = p
-            .playing_slot(playing)
-            .map(|i| order[i] + 1)
-            .unwrap_or_else(|| {
-                if p.pos == 0 {
-                    0
-                } else {
-                    order.get(p.pos).copied().unwrap_or(0)
-                }
-            });
+        p.pos = p.mix_position(focus, |slot| order.get(slot).copied());
         // Resolve permutation cycles in place. Edits to metadata survive.
         let mut order = Arc::unwrap_or_clone(order);
         let rows = Arc::make_mut(&mut p.tracks);
@@ -1070,14 +1120,14 @@ impl Library {
             .position(|t| t["url"] == url && &t["row_id"] == row)
     }
 
-    pub(crate) fn requested_row(&self, pid: &str, url: &str, row: &Value) -> Option<usize> {
-        // A pre-existing untagged row wins over imported copies of the same URL.
-        // Older players can still start a track by URL alone.
-        let exact = self.find_row(pid, url, row);
-        if exact.is_none() && row.is_null() {
-            return self.find(pid, url);
+    pub(crate) fn requested_row(&self, pid: &str, url: &str, row: Option<&Value>) -> Option<usize> {
+        // Explicit null identifies the original, untagged occurrence. Only
+        // older docks that omit the field can fall back to another copy.
+        if let Some(row) = row {
+            return self.find_row(pid, url, row);
         }
-        exact
+        self.find_row(pid, url, &Value::Null)
+            .or_else(|| self.find(pid, url))
     }
 
     pub fn find(&self, pid: &str, url: &str) -> Option<usize> {
@@ -1132,9 +1182,13 @@ impl Library {
                     && (meta[k].as_str().is_some_and(|x| !x.is_empty())
                         || meta[k].as_f64().is_some_and(|x| x > 0.))
                 {
-                    Arc::make_mut(&mut p.tracks)[i][k] = meta[k].take();
-                    if k == "duration" && p.original_order.is_some() {
-                        p.mix_pending = true;
+                    let row = &mut Arc::make_mut(&mut p.tracks)[i];
+                    row[k] = meta[k].take();
+                    if k == "duration" {
+                        check_mix_duration(row);
+                        if p.original_order.is_some() {
+                            p.mix_pending = true;
+                        }
                     }
                     changed = true;
                 }

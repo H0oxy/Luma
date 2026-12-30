@@ -2,6 +2,27 @@
 //! stage's resource budget. Change admission only when a track finishes.
 use super::{Duration, Engine, SCAN_BUDGET};
 
+// Aborting an async job cannot stop a running blocking closure. Keep
+// its permit inside that closure so rapid toggles never stack full sorts.
+// A cancelled waiter leaves the queue before it can allocate a matrix.
+pub(super) async fn rank<T: Send + 'static>(
+    sort: impl FnOnce(&dyn Fn() -> bool) -> T + Send + 'static,
+) -> Result<T, tokio::task::JoinError> {
+    static SLOT: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(1);
+    let permit = SLOT
+        .acquire()
+        .await
+        .expect("ranking semaphore is never closed");
+    // Dropping the waiting future closes this receiver. The worker
+    // releases the permit itself, after its last bounded piece of work.
+    let (watch, _interest) = tokio::sync::oneshot::channel::<()>();
+    tokio::task::spawn_blocking(move || {
+        let _slot = permit;
+        sort(&|| watch.is_closed())
+    })
+    .await
+}
+
 pub(super) struct Limit {
     current: usize,
     ceiling: usize,
@@ -57,6 +78,33 @@ impl Limit {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn cancelling_a_sort_keeps_the_worker_exclusive_and_drops_stale_waiters() {
+        let (entered, started) = tokio::sync::oneshot::channel();
+        let (release, wait) = std::sync::mpsc::channel();
+        let (stopped, cancelled) = tokio::sync::oneshot::channel();
+        let first = tokio::spawn(rank(move |stop| {
+            assert!(!stop());
+            entered.send(()).unwrap();
+            wait.recv_timeout(Duration::from_secs(5)).unwrap();
+            stopped.send(stop()).unwrap();
+        }));
+        started.await.unwrap();
+        first.abort();
+        let _ = first.await;
+        let (signal, mut observed) = tokio::sync::oneshot::channel();
+        let mut stale = Box::pin(rank(move |_| signal.send(())));
+        assert!(futures_util::poll!(&mut stale).is_pending());
+        drop(stale);
+        assert!(matches!(
+            observed.try_recv(),
+            Err(tokio::sync::oneshot::error::TryRecvError::Closed)
+        ));
+        release.send(()).unwrap();
+        assert!(cancelled.await.unwrap());
+        assert!(!rank(|stop| stop()).await.unwrap());
+    }
 
     #[test]
     fn pipeline_grows_one_at_a_time_and_backs_off_on_slow_or_failed_lookups() {

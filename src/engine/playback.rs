@@ -1,5 +1,5 @@
 use super::*;
-use music::timing;
+use music::{Trace, timing};
 
 mod auto;
 mod crossfade;
@@ -10,6 +10,7 @@ pub(super) use crossfade::{FrozenMix, PendingMix};
 pub(super) use endings::Endings;
 
 pub(super) struct Start {
+    trace: Option<Trace>,
     capture: Option<super::harmonic::Capture>,
     pcm: crate::media::Prepared,
     continuation: Option<(crate::audio::Output, usize)>,
@@ -54,13 +55,100 @@ fn policy(item: &Entry, track: &Track, expected: f64, settings: &Value) -> Resul
     Ok(alternate)
 }
 
+// Bound one personal cold start, including all catalogues, retry sleeps
+// and the decoder's first read. Do not put a deadline on playback itself.
+const START_LIMIT: Duration = Duration::from_secs(22);
+const BACKUP_DELAY: Duration = Duration::from_millis(750);
+
+fn start_deadline(item: &Entry, requested: f64, trace: Option<Trace>) -> Option<Instant> {
+    match trace {
+        Some(Trace::Play(_, began)) if requested == 0. && item.heard == 0. => {
+            Some(began + START_LIMIT)
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn start_outage(error: &anyhow::Error) -> bool {
+    music::connection_lost(error)
+        || music::youtube_budget::is_limited(error)
+        || matches!(
+            error.downcast_ref::<music::Issue>(),
+            Some(music::Issue::StartTimeout | music::Issue::YoutubeStartTimeout)
+        )
+}
+
+fn opening_trace(item: &Entry, previous: Option<Trace>) -> Option<Trace> {
+    if item.is_request() {
+        return item.trace();
+    }
+    previous.or_else(|| {
+        let trace = Some(Trace::play());
+        timing(trace, "start");
+        trace
+    })
+}
+
 async fn prepare(
     inner: &Shared,
     item: &Entry,
     requested: f64,
     last_try: bool,
+    trace: Option<Trace>,
+    pending: Option<tokio::sync::oneshot::Receiver<Start>>,
 ) -> Result<Start, Failure> {
-    let (cache, settings, login, resuming) = {
+    let open = async {
+        if let Some(pending) = pending
+            && let Ok(mut start) = pending.await
+        {
+            start.trace = trace;
+            if matches!(trace, Some(Trace::Play(..))) {
+                timing(trace, "first_pcm");
+            }
+            return Ok(start);
+        }
+        prepare_audio(inner, item, requested, last_try, trace).await
+    };
+    let result = if let Some(deadline) = start_deadline(item, requested, trace) {
+        let expired = || {
+            // A whole-start deadline can expire before FFmpeg's own read
+            // timer. Keep the known stage without claiming CONNECT succeeded.
+            let issue = if item.track().is_some_and(|t| {
+                !t.proxy.is_empty()
+                    && t.streams().0.youtube_cdn()
+                    && music::fallback::youtube(string(&t.meta, "url"))
+                    && inner.lock().cache.file(&item.audio_key()).is_none()
+            }) {
+                music::Issue::YoutubeStartTimeout
+            } else {
+                music::Issue::StartTimeout
+            };
+            Err(Failure::Stream(issue.into()))
+        };
+        if deadline <= Instant::now() {
+            expired()
+        } else {
+            tokio::time::timeout_at(deadline.into(), open)
+                .await
+                .unwrap_or_else(|_| expired())
+        }
+    } else {
+        open.await
+    };
+    if result.is_err() && matches!(trace, Some(Trace::Play(..))) {
+        timing(trace, "open_failed");
+    }
+    result
+}
+
+async fn prepare_audio(
+    inner: &Shared,
+    item: &Entry,
+    requested: f64,
+    last_try: bool,
+    trace: Option<Trace>,
+) -> Result<Start, Failure> {
+    let (cache, settings, login, resuming, revision) = {
         let e = inner.lock();
         // Only the active personal track can use a previously approved session.
         // Pending orders and speculative preloads always stay anonymous.
@@ -78,7 +166,13 @@ async fn prepare(
             .unwrap_or_default();
         let resuming = (requested > 0. && requested == item.resume_at)
             || (e.current.as_ref().is_some_and(|cur| cur.id == item.id) && e.playback.starting());
-        (e.cache.clone(), e.s.clone(), login, resuming)
+        (
+            e.cache.clone(),
+            e.s.clone(),
+            login,
+            resuming,
+            e.proxy_revision,
+        )
     };
     let original_key = item.audio_key();
     let cached = cache.file(&original_key);
@@ -95,7 +189,7 @@ async fn prepare(
         };
         tokio::select! {
             biased;
-            result = music::URGENT.scope(item.trace(), item.resolve(&settings, mode, login)) =>
+            result = music::URGENT.scope(trace, item.resolve(&settings, mode, login)) =>
                 result.map_err(Failure::Stream)?,
             copy = cache.wait_for_file(&original_key) => {
                 item.remember_stream(&copy.track, &settings);
@@ -105,6 +199,16 @@ async fn prepare(
     };
     let key = item.audio_key();
     let mut cached = cached.or_else(|| cache.file(&key));
+    if matches!(trace, Some(Trace::Play(..))) {
+        timing(
+            trace,
+            if cached.is_some() {
+                "cache_hit"
+            } else {
+                "source_ready"
+            },
+        );
+    }
     loop {
         let track = cached
             .as_ref()
@@ -127,6 +231,14 @@ async fn prepare(
             cached = None;
         }
         let local = cached.is_some();
+        if !local {
+            if inner.lock().proxy_revision != revision {
+                return Err(Failure::RouteChanged);
+            }
+            if track.proxy != string(&settings, "music_proxy") {
+                return Err(Failure::Stream(music::Issue::Proxy.into()));
+            }
+        }
         let expected = cached.as_ref().map_or(known, |c| c.seconds);
         policy(item, &track, expected, &settings)?;
         let seek = cached
@@ -149,21 +261,26 @@ async fn prepare(
             gain,
             expected,
         };
-        // A cold order may have no copy in flight. If YouTube stalls before
-        // the first frame, start its usual download early. fetch() reuses
-        // any existing job and the faster of the two paths still wins.
+        // Two independent formats already protect a slow start. Give them
+        // one extra window before opening the same URL again. A finished
+        // copy can still take over immediately, even during the first window.
         let file = async {
             if key.starts_with("yt:") {
-                match tokio::time::timeout(Duration::from_millis(750), cache.wait_for_file(&key))
-                    .await
-                {
-                    Ok(copy) => return copy,
-                    Err(_) => cache.fetch(
+                let delay = if track.secondary.is_some() {
+                    BACKUP_DELAY * 2
+                } else {
+                    BACKUP_DELAY
+                };
+                if let Ok(copy) = tokio::time::timeout(delay, cache.wait_for_file(&key)).await {
+                    return copy;
+                }
+                if inner.lock().proxy_revision == revision {
+                    cache.fetch(
                         key.clone(),
                         track.clone(),
                         expected,
                         settings["normalize"] == true,
-                    ),
+                    );
                 }
             }
             cache.wait_for_file(&key).await
@@ -182,8 +299,9 @@ async fn prepare(
             }
             Failure::Stream(err)
         })?;
-        timing(item.trace(), "first_pcm");
+        timing(trace, "first_pcm");
         return Ok(Start {
+            trace,
             capture: if requested == 0. {
                 inner.lock().profiles.capture(&key, expected)
             } else {
@@ -209,11 +327,12 @@ pub(super) async fn prepare_head(
 ) -> Option<(Entry, Start)> {
     let mut number = 0;
     let mut transient = false;
+    let mut trace = None;
     loop {
         if number > 0 {
-            wait_retry(inner, generation, number, true).await;
+            wait_retry(inner, generation, number, true, trace).await;
         }
-        let (mut item, proxy, pending_mix) = {
+        let (mut item, proxy, revision, pending_mix) = {
             let mut e = inner.lock();
             if e.generation != generation || e.target() != Some(id) {
                 return None;
@@ -225,24 +344,21 @@ pub(super) async fn prepare_head(
             };
             let item = head.clone();
             let pending = e.claim_mix(&item);
-            (item, e.proxy.clone(), pending)
+            (item, e.proxy.clone(), e.proxy_revision, pending)
         };
         if number > 0 && !verified_file(&item, &proxy) {
             item.ready = Ready::default();
         }
-        let mut result = if let Some(pending) = pending_mix
-            && let Ok(start) = pending.await
-        {
-            Ok(start)
-        } else {
-            prepare(
-                inner,
-                &item,
-                item.resume_at,
-                number == RETRIES && !transient,
-            )
-            .await
-        };
+        trace = opening_trace(&item, trace);
+        let mut result = prepare(
+            inner,
+            &item,
+            item.resume_at,
+            number == RETRIES && !transient,
+            trace,
+            pending_mix,
+        )
+        .await;
         // The current track keeps playing while the ready decoder supplies
         // a small prefix. Never delay a priority/manual change for analysis.
         let (smart, trim, mark, fade) = {
@@ -287,7 +403,7 @@ pub(super) async fn prepare_head(
             }
         }
         let mut e = inner.lock();
-        if proxy != string(&e.s, "music_proxy") {
+        if revision != e.proxy_revision || proxy != string(&e.s, "music_proxy") {
             return None;
         }
         // The current song may have reached EOF while the request was in
@@ -374,11 +490,13 @@ pub(super) async fn prepare_head(
                 return None;
             }
             Err(Failure::Stream(err)) => {
-                if err.is::<music::YoutubeVerification>() && e.challenge_selection() {
+                if err.is::<music::YoutubeVerification>() && e.challenge_selection(&err) {
                     return None;
                 }
                 transient = music::connection_lost(&err);
-                if transient || (number < RETRIES && music::can_retry(&err)) {
+                let personal_outage =
+                    start_deadline(&item, item.resume_at, trace).is_some() && start_outage(&err);
+                if e.retry_stream(number, &err) && (!personal_outage || number == 0) {
                     if number == RETRIES {
                         e.notice(crate::i18n::text(
                             "Нет связи с площадкой. Следующий трек остаётся в очереди",
@@ -388,8 +506,21 @@ pub(super) async fn prepare_head(
                     number = number.saturating_add(1);
                     continue;
                 }
+                if !item.is_request()
+                    && (personal_outage
+                        || music::setup_failure(&err)
+                        || music::Issue::youtube_audio(&err).is_some())
+                {
+                    // The preceding track is still audible. Keep the requested
+                    // row in the personal queue for a later click.
+                    e.selection = None;
+                    e.notice(err.to_string());
+                    e.wake();
+                    return None;
+                }
                 err.to_string()
             }
+            Err(Failure::RouteChanged) => return None,
             Err(Failure::StreamDevice(reason) | Failure::Rejected(reason)) => reason,
         };
         if e.selection.is_some() {
@@ -416,10 +547,10 @@ pub(super) async fn continue_open(
     inner: &Shared,
     changed: &Notify,
     generation: u64,
-    proxy: &str,
+    revision: u32,
     mut pending: impl Future<Output = Option<(Entry, Start)>> + Unpin,
 ) {
-    let valid = |e: &Engine| e.generation == generation && string(&e.s, "music_proxy") == proxy;
+    let valid = |e: &Engine| e.generation == generation && e.proxy_revision == revision;
     let ready = loop {
         tokio::select! {
             _ = changed.notified() => if !valid(&inner.lock()) { return },
@@ -442,23 +573,29 @@ async fn attempt(
     generation: u64,
     item: Entry,
     last_try: bool,
+    trace: Option<Trace>,
 ) -> Result<(), Failure> {
-    let (start, requested, natural) = {
+    let (start, requested, natural, revision) = {
         let mut e = inner.lock();
+        if e.generation != generation {
+            return Err(Failure::RouteChanged);
+        }
         (
             e.prepared.take(),
             e.position,
             e.natural_intro_for == Some(item.id),
+            e.proxy_revision,
         )
     };
     let mut start = match start {
         Some(ready) => ready,
-        None => prepare(inner, &item, requested, last_try).await?,
+        None => prepare(inner, &item, requested, last_try, trace, None).await?,
     };
     if natural {
         crossfade::apply_natural_intro(inner, generation, &item, &mut start).await;
     }
     let Start {
+        trace,
         mut capture,
         pcm,
         continuation,
@@ -484,6 +621,10 @@ async fn attempt(
             ));
         }
         let same_route = track.proxy == string(&e.s, "music_proxy");
+        if e.proxy_audio_error.is_some() && same_route && !local && track.streams().0.youtube_cdn()
+        {
+            e.proxy_audio_error = None;
+        }
         let current = e.current.as_mut().unwrap();
         if alternate {
             current.alternative = Some(string(&track.meta, "url").to_owned());
@@ -513,6 +654,7 @@ async fn attempt(
             e.mark_entry_mix(seek, true);
         }
         e.session += 1;
+        e.clip_video = Default::default();
         e.sync_volume();
         if item.is_request() && !string(&e.s, "device_stream").is_empty() {
             e.playback.require_stream();
@@ -651,9 +793,9 @@ async fn attempt(
                 ));
             }
             e.wake();
-            track.proxy == string(&e.s, "music_proxy")
+            e.proxy_revision == revision && track.proxy == string(&e.s, "music_proxy")
         };
-        timing(item.trace(), "first_output");
+        timing(trace, "first_output");
         if !same_route {
             // An evicted local copy must never restart a download via its former route.
             if local && settings["normalize"] == true {
@@ -676,8 +818,19 @@ async fn attempt(
             copy = cache.wait_for_file(&key) => return Some(copy.seconds),
             _ = sleep(Duration::from_secs(2)) => {}
         }
-        music::meta(string(&track.meta, "url"), string(&settings, "music_proxy"))
-            .await
+        let interrupted = {
+            let e = inner.lock();
+            if e.proxy_revision != revision || e.generation != generation {
+                return None;
+            }
+            e.interrupted.clone().notified_owned()
+        };
+        let result = tokio::select! {
+            biased;
+            _ = interrupted => return None,
+            result = music::meta(string(&track.meta, "url"), string(&settings, "music_proxy")) => result,
+        };
+        result
             .ok()
             .and_then(|v| v["duration"].as_f64())
             .filter(|seconds| *seconds > 0.)
@@ -694,13 +847,21 @@ async fn attempt(
                 confirmed.notify_one();
                 if let Some(seconds) = duration {
                     let mut e = inner.lock();
-                    if e.generation == generation && let Some(current) = &mut e.current {
+                    if e.generation == generation && e.proxy_revision == revision && let Some(current) = &mut e.current {
                         current.meta["duration"] = json!(seconds);
                     }
                 }
             }
         }
     };
+    // Report once per completed attempt, outside the device callback.
+    let (events, missing) = playback.underruns();
+    if events > 0 {
+        crate::log(crate::tr!(
+            "Нехватка PCM на локальном выходе. Эпизодов {events}, пропущено кадров {missing}",
+            "Local PCM underruns. Episodes {events}, missing frames {missing}"
+        ));
+    }
     if let Some(seconds) = backup.probed.get().copied().flatten()
         && let Some(copy) = cache.file(&key)
         && crate::media::check_duration(copy.seconds, seconds).is_err()
@@ -716,7 +877,8 @@ async fn attempt(
         if err.is::<crate::audio::StreamUnavailable>() {
             return Err(Failure::StreamDevice(err.to_string()));
         }
-        if local && seek == 0. && playback.played() > 0. {
+        // A failed output did not invalidate the verified recording.
+        if local && seek == 0. && playback.played() > 0. && !err.is::<crate::audio::DeviceError>() {
             cache.invalidate(&key);
         }
         return Err(Failure::Stream(err));
@@ -750,8 +912,14 @@ fn verified_file(item: &Entry, proxy: &str) -> bool {
 
 // Do not carry a sleeping retry across EOF or wait out a network
 // backoff after an independently validated copy has already arrived.
-async fn wait_retry(inner: &Shared, generation: u64, number: u8, pending: bool) {
-    let (cache, key, interrupted) = {
+async fn wait_retry(
+    inner: &Shared,
+    generation: u64,
+    number: u8,
+    pending: bool,
+    trace: Option<Trace>,
+) {
+    let (cache, key, interrupted, delay) = {
         let e = inner.lock();
         if e.generation != generation {
             return;
@@ -765,16 +933,22 @@ async fn wait_retry(inner: &Shared, generation: u64, number: u8, pending: bool) 
             e.current.as_ref()
         };
         let Some(item) = target else { return };
+        let pos = if pending { item.resume_at } else { e.position };
+        let delay = retry_delay(number);
+        let delay = start_deadline(item, pos, trace).map_or(delay, |end| {
+            delay.min(end.saturating_duration_since(Instant::now()))
+        });
         (
             e.cache.clone(),
             item.audio_key(),
             e.interrupted.clone().notified_owned(),
+            delay,
         )
     };
     tokio::select! {
         _ = cache.wait_for_file(&key) => {}
         _ = interrupted => {}
-        _ = sleep(retry_delay(number)) => {}
+        _ = sleep(delay) => {}
     }
 }
 
@@ -793,13 +967,14 @@ fn retry_delay(number: u8) -> Duration {
 pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64, u64)> {
     let mut number = 0;
     let mut transient = false;
+    let mut trace = None;
     loop {
         if number > 0 {
             // The outer select drops this sleep (or a pending lookup) on
             // pause, skip, seek or a new selection.
-            wait_retry(inner, generation, number, false).await;
+            wait_retry(inner, generation, number, false, trace).await;
         }
-        let item = {
+        let (item, revision, prepared) = {
             let mut e = inner.lock();
             if e.generation != generation {
                 return None;
@@ -815,9 +990,21 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
             {
                 e.current.as_mut().unwrap().ready = Ready::default();
             }
-            e.current.clone().unwrap()
+            (
+                e.current.clone().unwrap(),
+                e.proxy_revision,
+                e.prepared.as_ref().map(|ready| ready.trace),
+            )
         };
-        let outcome = attempt(inner, generation, item, number == RETRIES && !transient).await;
+        trace = prepared.unwrap_or_else(|| opening_trace(&item, trace));
+        let outcome = attempt(
+            inner,
+            generation,
+            item,
+            number == RETRIES && !transient,
+            trace,
+        )
+        .await;
         {
             let mut e = inner.lock();
             if e.generation != generation {
@@ -832,6 +1019,9 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
                     let target = e
                         .target()
                         .filter(|_| e.selection.as_ref().is_none_or(|s| e.valid_choice(s)));
+                    if target.is_none() && e.finish_auto_lead(true) {
+                        return None;
+                    }
                     let marked = target.is_none() && crossfade::marked_successor(&mut e);
                     e.finish(true);
                     if let Some(token) = target {
@@ -845,6 +1035,7 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
                         e.natural_intro_for = e.current.as_ref().map(|current| current.id);
                     }
                 }
+                Err(Failure::RouteChanged) => return None,
                 Err(Failure::Rejected(reason)) => e.failed(&reason),
                 Err(Failure::StreamDevice(error)) => {
                     let pos = e.position + e.playback.resume_position();
@@ -856,6 +1047,16 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
                     ));
                 }
                 Err(Failure::Stream(error)) => {
+                    if revision != e.proxy_revision && !error.is::<crate::audio::DeviceError>() {
+                        // This decoder had already buffered audio at the save.
+                        // Retain its played position, never its route's failure.
+                        e.retire_stream(&error);
+                        e.reconnecting = false;
+                        number = 0;
+                        transient = false;
+                        trace = None;
+                        continue;
+                    }
                     if e.playback.played() >= 3. {
                         number = 0;
                     }
@@ -869,6 +1070,70 @@ pub(super) async fn play_current(inner: &Shared, generation: u64) -> Option<(u64
         }
         return None;
     }
+}
+
+#[tokio::test]
+async fn expired_proxy_audio_deadline_preserves_the_known_media_stage() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let item = {
+        let mut e = app.inner.lock();
+        e.s["music_proxy"] = json!("http://127.0.0.1:8124");
+        e.refresh_route();
+        let page = "https://www.youtube.com/watch?v=fixture0001";
+        let entry = e.entry(Origin::Manual, json!({"url":page}), String::new());
+        let t = Track {
+            initial: None,
+            checked: Instant::now(),
+            site: "youtube.com".into(),
+            meta: entry.meta.clone(),
+            audio: music::Stream {
+                url: "https://fixture.googlevideo.com/stream".into(),
+                headers: String::new(),
+            },
+            secondary: None,
+            video: None,
+            proxy: e.proxy.clone(),
+        };
+        assert!(entry.ready.set(Ok(Arc::new(t))).is_ok());
+        e.orders.push_back(entry);
+        e.take_next();
+        e.current.clone().unwrap()
+    };
+    let trace = Some(Trace::Play(1, Instant::now() - START_LIMIT));
+    let Err(Failure::Stream(error)) = prepare(&app.inner, &item, 0., false, trace, None).await
+    else {
+        panic!("expired launch started work")
+    };
+    let mut e = app.inner.lock();
+    assert!(!e.retry(0, &error));
+    assert!(e.paused && e.current.as_ref().unwrap().id == item.id);
+    assert!(e.proxy_audio_error.is_some());
+}
+
+#[tokio::test]
+async fn expired_personal_open_cannot_start_another_lookup_or_advance_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let item = {
+        let mut e = app.inner.lock();
+        e.enqueue_manual(json!({"url":"https://example.test/unavailable","title":"Test"}));
+        e.take_next();
+        e.current.clone().unwrap()
+    };
+    let trace = Some(Trace::Play(1, Instant::now() - START_LIMIT));
+    let Err(Failure::Stream(error)) = prepare(&app.inner, &item, 0., false, trace, None).await
+    else {
+        panic!("expired launch started work")
+    };
+    assert_eq!(
+        error.downcast_ref::<music::Issue>(),
+        Some(&music::Issue::StartTimeout)
+    );
+    let mut e = app.inner.lock();
+    assert!(!e.retry(0, &error));
+    assert!(e.paused && e.current.as_ref().unwrap().id == item.id);
+    assert!(item.ready.get().is_none());
 }
 
 #[tokio::test]
@@ -892,7 +1157,7 @@ async fn natural_end_does_not_inherit_the_previous_network_timer() {
         assert!(e.skip_live());
         e.generation
     };
-    let waiting = wait_retry(&app.inner, generation, 7, true);
+    let waiting = wait_retry(&app.inner, generation, 7, true, None);
     tokio::pin!(waiting);
     assert!(futures_util::poll!(&mut waiting).is_pending());
     app.inner.lock().finish(true);

@@ -38,6 +38,7 @@ svg { display:block }
 .progress b { transition:width .25s linear }
 .fish { transition:left .25s linear }
 .needle { transition:rotate .09s linear }
+:host([data-desktop]) .progress b { transition:none }
 .widget .info .line,.widget .info .line span {
   font:inherit; letter-spacing:inherit; color:inherit; vertical-align:top;
 }

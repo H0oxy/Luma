@@ -43,12 +43,26 @@ function Assert-PlayerToolHash([string]$Path, [string]$Digest, [string]$Version)
     }
 }
 Assert-PlayerToolHash $yt $sha 'yt-dlp 2026.12.12'
+# The SDK shim loads an existing Evergreen Runtime. Never install or fetch a browser.
+$shim = 'WebView2Loader.dll'
+$sdkRoot = if ($env:NUGET_PACKAGES) { $env:NUGET_PACKAGES } else { Join-Path $HOME '.nuget\packages' }
+$loader = @(
+    (Join-Path $cache "webview2-1.0.4443.33\$shim")
+    (Join-Path $cache $shim)
+    (Join-Path $sdkRoot "microsoft.web.webview2\1.0.4443.33\runtimes\win-x64\native\$shim")
+    (Join-Path ${env:ProgramFiles(x86)} "Microsoft Visual Studio\2022\BuildTools\Common7\IDE\CommonExtensions\Microsoft\Markdown\runtimes\win-x64\native\$shim")
+) | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (!$loader) { throw "Provide Microsoft.Web.WebView2 1.0.4443.33 x64 $shim in $cache" }
+Assert-PlayerToolHash $loader 'dd047a017443d2464760e48a135908e95a87d4b2a08e12e2b60ce54d94596044' 'WebView2 SDK 1.0.4443.33 x64'
+Copy-Item -LiteralPath $loader -Destination (Join-Path $helpers $shim) -Force
 $tools = @{
-    'ffmpeg.exe' = @('3256173f3f8bffd7df12227c68adf68025edb1832273a9530688a7bb1ed8edec', 'FFmpeg 9.0.2 essentials_build (Gyan)')
-    'deno.exe' = @('924397800533d3eb0ed0c889b20ad70e18b970d93acd8135bc043f425e528266', 'Deno 2.9.8 x86_64-pc-windows-msvc')
+    'ffmpeg.exe' = @('ed8f66cb877087a96f5bbb40a2944f0e764f2ad8870d5cb647360d912e62bc07', 'FFmpeg 9.1 essentials_build (Gyan)', 'ffmpeg-9.1')
+    'deno.exe' = @('428008ea031e5de664a50d321e1f628bde45d6d40d333e861868b1af412340b2', 'Deno 2.9.10 x86_64-pc-windows-msvc', 'deno-2.9.10')
 }
 foreach ($name in 'ffmpeg.exe','deno.exe') {
-    $source = Join-Path $cache $name
+    # Keep versioned binaries beside older caches for reproducible offline builds.
+    $source = Join-Path (Join-Path $cache $tools[$name][2]) $name
+    if (!(Test-Path -LiteralPath $source -PathType Leaf)) { $source = Join-Path $cache $name }
     if (!(Test-Path -LiteralPath $source)) {
         $source = (Get-Command $name -CommandType Application | Select-Object -First 1).Source
     }
@@ -87,7 +101,7 @@ $stream = [IO.File]::Create("$archive.tmp")
 try {
     $zip = [IO.Compression.ZipArchive]::new($stream, [IO.Compression.ZipArchiveMode]::Create)
     try {
-        $files = @('luma.exe',$guide,'tools/ffmpeg.exe','tools/deno.exe') + $ytFiles
+        $files = @('luma.exe',$guide,'tools/ffmpeg.exe','tools/deno.exe',"tools/$shim") + $ytFiles
         foreach ($file in $files) {
             [IO.Compression.ZipFileExtensions]::CreateEntryFromFile(
                 $zip, (Join-Path $out $file), "Luma/$file"

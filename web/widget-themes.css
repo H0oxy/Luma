@@ -2,7 +2,7 @@
   --ui:"Segoe UI Variable Text","Segoe UI",system-ui,sans-serif;
   --display:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
   --tone:var(--tint,#efaeff); --cool:var(--wave-top,#ac94ff);
-  --art:url("/icon.png"); --hubA:0deg; --hubB:0deg;
+  --art:url("/icon.png");
   --progress:0%; --spring:cubic-bezier(.2,1.3,.33,1); --ease:cubic-bezier(.18,.72,.24,1);
   font:15px/1.35 var(--ui); font-variant-numeric:tabular-nums; color:white; text-align:left;
   pointer-events:none; overflow:hidden;
@@ -284,8 +284,7 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .tapeLabel .eq{color:#d84622;justify-self:end}
 .tapeStripe{grid-column:1/-1;background:linear-gradient(#db4d2a 33.333%,#ff7a36 33.333% 66.667%,#ffbd50 66.667%);margin:0 -12px;height:100%;display:grid;place-items:center}
 .tapeDeck{display:flex;align-items:center;justify-content:space-between;width:197px;height:38px;border-radius:28px;padding:4px 9px;background:repeating-radial-gradient(circle at 16% 50%,#2e211d 0 1px,#161216 1.4px 3px);box-shadow:0 0 0 2px #171518,inset 0 2px 4px #000b}
-.tapeDeck i{height:29px;width:29px;display:block;border-radius:50%;box-shadow:0 0 0 1px #a39786,0 0 0 3px #18141a;background:radial-gradient(circle,#131317 0 25%,transparent 26% 52%,#fff5d5 53%),repeating-conic-gradient(#fff5d5 0 29deg,#19161f 29deg 60deg);transform:rotate(var(--hubA))}
-.tapeDeck i:last-child{transform:rotate(var(--hubB))}
+.tapeDeck i{height:29px;width:29px;display:block;border-radius:50%;box-shadow:0 0 0 1px #a39786,0 0 0 3px #18141a;background:radial-gradient(circle,#131317 0 25%,transparent 26% 52%,#fff5d5 53%),repeating-conic-gradient(#fff5d5 0 29deg,#19161f 29deg 60deg)}
 .tapeDeck .pTime{background:#292323;box-shadow:inset 0 1px 6px #140b0b;color:#fff4d6;font:700 19px/1.1 Consolas,monospace;padding:2px 10px;border-radius:5px}
 .tapeBody .bridge{height:21px;padding-top:6px;bottom:2px}.tapeBody .bridge:after{top:7px}.tapeBody .bridge i{width:10px;height:10px}
 .miniCard .tapeBody{border-radius:10px}
@@ -410,10 +409,9 @@ svg {fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-li
 .frame .track i {transition:width .25s linear}
 .w .artist:empty {display:none}
 .w .pText {min-width:0}
-.reel.left i {transform:rotate(var(--hubA))}
-.reel.right i {transform:rotate(var(--hubB))}
 .frame .player .title,.frame .player .artist {min-width:0}
 .frame [data-bars="6"] i,.frame .radial i {transition:transform 18ms cubic-bezier(.2,.6,.35,1)}
+:host([data-desktop]) .frame :is(.track,[data-bars="6"],.radial) i {transition:none}
 .w .notice small {font-size:13px}
 .w .notice strong {overflow-wrap:anywhere}
 .player .notice strong {display:-webkit-box;white-space:normal;-webkit-line-clamp:2;-webkit-box-orient:vertical;line-height:1.15}

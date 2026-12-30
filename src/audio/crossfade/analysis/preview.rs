@@ -181,7 +181,7 @@ pub(crate) fn drift(a: u32, b: u32) -> f32 {
 impl Shape {
     // The full four-bar handoff requires two local grids that playback
     // can actually align. A track-wide BPM or octave match cannot prove it.
-    pub(crate) fn direct_fit(self, next: Self, local: Option<(u32, u32)>) -> (f32, f32) {
+    pub(crate) fn direct_fit(&self, next: &Self, local: Option<(u32, u32)>) -> (f32, f32) {
         let Some((a, b)) = local else {
             return (0., 0.);
         };
@@ -205,15 +205,24 @@ impl Shape {
 }
 
 impl Change {
+    // Older profiles lack the quarter-window trace. Estimate the loss
+    // below half the reference power at the equal-power midpoint.
+    fn dip_penalty(self, next: Self) -> f32 {
+        let middle = (f32::from(self.0).powi(2) + f32::from(next.0).powi(2)) * 0.00005;
+        (0.5 - middle).max(0.) * 1.6
+    }
+
     fn penalty(self, next: Self, aligned: bool) -> f32 {
         let Self(drop, upper, left) = self;
         let Self(rise, bright, right) = next;
-        let style = phrase::style(
-            f32::from(drop) * 0.01,
-            f32::from(upper) * 0.01,
-            f32::from(rise) * 0.01,
-            left.saturating_sub(right) >= 2,
-        );
+        let aligned_handoff = aligned
+            && phrase::style(
+                f32::from(drop) * 0.01,
+                f32::from(upper) * 0.01,
+                f32::from(rise) * 0.01,
+                left.saturating_sub(right) >= 2,
+            )
+            .is_some();
         // Two dips can leave a hole even with matching five-second RMS.
         // Also check both upper bands: bass exchange alone cannot make
         // room for two sustained leads. These ratios are not vocal labels.
@@ -222,18 +231,14 @@ impl Change {
         let collision = f32::from(upper.min(bright).saturating_sub(80).min(45)) * 0.018;
         let gap = left.abs_diff(right);
         let jump = f32::from(gap.min(12)) * 0.06 + f32::from(gap.saturating_sub(5).min(10)) * 0.10;
-        let handoff = if aligned && style.is_some() { 0. } else { 0.35 };
-        // Old profiles lack the quarter-window trace. Estimate how deep a
-        // simultaneous dip would sound at the equal-power midpoint.
-        let middle = (f32::from(drop).powi(2) + f32::from(rise).powi(2)) * 0.00005;
-        let hole = (0.5 - middle).max(0.) * 1.6;
-        collision + space + handoff + jump + hole
+        let handoff = if aligned_handoff { 0. } else { 0.35 };
+        collision + space + handoff + jump + self.dip_penalty(next)
     }
 }
 
 // Keep this allocation-free. The greedy pass may compare half a million
 // pairs for a thousand tracks. Empty confidence means a pre-upgrade row.
-pub(crate) fn penalty(tempo: Option<(u32, u32)>, shape: Option<(Shape, Shape)>, bass: u8) -> f32 {
+pub(crate) fn penalty(tempo: Option<(u32, u32)>, shape: Option<(&Shape, &Shape)>, bass: u8) -> f32 {
     let steady = shape.map(|(a, b)| a.steady && b.steady);
     let folded = tempo.is_some_and(|(a, b)| a.max(b) * 2 > a.min(b) * 3);
     let (pulse, matched, stretch) = if let Some((a, b)) = tempo {
@@ -269,23 +274,48 @@ pub(crate) fn penalty(tempo: Option<(u32, u32)>, shape: Option<(Shape, Shape)>, 
     } else {
         f32::from(bass) * 0.012
     };
-    let Some((mut old, mut new)) = shape else {
+    let Some((old, new)) = shape else {
         return pulse + conflict;
     };
+    let confidence = if old.steady != new.steady {
+        0.14
+    } else if old.steady && matched {
+        -0.16
+    } else {
+        0.
+    };
+    const NEUTRAL: f32 = 0.8;
     // At 80 → 160 BPM, eight beats of the outgoing track occupy the
-    // same time as sixteen beats of the incoming track. Do not compare
-    // the two eight-beat windows or invent an unavailable longer one.
-    if folded
-        && old.steady
-        && new.steady
-        && let Some((a, b)) = tempo
-    {
-        let faster = if a > b { &mut old } else { &mut new };
-        faster.changes = [faster.changes[1], None];
+    // same time as sixteen beats of the incoming track. Only compare
+    // these exact durations when both grids are trustworthy.
+    let (mut exits, mut entries) = (old.changes, new.changes);
+    if folded && let Some((a, b)) = tempo {
+        let (fast, slow) = if a > b {
+            (&mut exits, &entries)
+        } else {
+            (&mut entries, &exits)
+        };
+        if old.steady && new.steady {
+            *fast = [fast[1], None];
+        } else if let ([Some(short), Some(long)], Some(other)) = (*fast, slow[0])
+            && (short.dip_penalty(other) > 0. || long.dip_penalty(other) > 0.)
+        {
+            // A weak pulse may come from another section. If a dip is
+            // possible and changing the window reverses the preference,
+            // keep only the loss predicted by both windows.
+            let effect = |fast: Change| {
+                let (exit, entry) = if a > b { (fast, other) } else { (other, fast) };
+                exit.penalty(entry, false) - NEUTRAL
+            };
+            if effect(short) * effect(long) < 0. {
+                let dip = short.dip_penalty(other).min(long.dip_penalty(other));
+                return pulse + conflict + confidence + dip;
+            }
+        }
     }
     let mut first = None;
     let mut best = f32::INFINITY;
-    for (exit, entry) in old.changes.into_iter().zip(new.changes) {
+    for (exit, entry) in exits.into_iter().zip(entries) {
         let (Some(exit), Some(entry)) = (exit, entry) else {
             continue;
         };
@@ -298,16 +328,9 @@ pub(crate) fn penalty(tempo: Option<(u32, u32)>, shape: Option<(Shape, Shape)>, 
     // Missing the sixteen-beat side of an octave match is weak evidence,
     // not a reason to prefer it over a measured direct match.
     let adjustment = match first {
-        Some(short) => 0.5 * (best + short) - 0.8,
+        Some(short) => 0.5 * (best + short) - NEUTRAL,
         None if folded && old.steady && new.steady => 0.6,
         None => 0.,
-    };
-    let confidence = if old.steady != new.steady {
-        0.14
-    } else if old.steady && matched {
-        -0.16
-    } else {
-        0.
     };
     (pulse + conflict + adjustment + confidence).max(0.)
 }
@@ -334,15 +357,15 @@ mod tests {
         let old = long(40, 8);
         let new = long(100, 10);
         let close = Some((120, 122));
-        assert_eq!(old.direct_fit(new, close), (1., 1.));
-        assert_eq!(old.direct_fit(old, close), (1., 0.));
-        assert_eq!(old.direct_fit(long(100, 18), close), (1., 0.));
-        assert_eq!(old.direct_fit(shape(true, 100), close), (1., 0.));
-        assert_eq!(old.direct_fit(shape(false, 100), close), (0., 0.));
+        assert_eq!(old.direct_fit(&new, close), (1., 1.));
+        assert_eq!(old.direct_fit(&old, close), (1., 0.));
+        assert_eq!(old.direct_fit(&long(100, 18), close), (1., 0.));
+        assert_eq!(old.direct_fit(&shape(true, 100), close), (1., 0.));
+        assert_eq!(old.direct_fit(&shape(false, 100), close), (0., 0.));
         for tempo in [None, Some((60, 120)), Some((120, 60)), Some((120, 130))] {
-            assert_eq!(old.direct_fit(new, tempo), (0., 0.));
+            assert_eq!(old.direct_fit(&new, tempo), (0., 0.));
         }
-        let (grid, link) = old.direct_fit(new, Some((100, 108)));
+        let (grid, link) = old.direct_fit(&new, Some((100, 108)));
         assert!(grid > 0. && grid < 1.);
         assert_eq!(link, 1.);
     }
@@ -357,9 +380,36 @@ mod tests {
         };
         let good = fast(20, 100);
         let bad = fast(100, 20);
-        let score = |a, b, x, y| penalty(Some((a, b)), Some((x, y)), 60);
+        let score = |a, b, x, y| penalty(Some((a, b)), Some((&x, &y)), 60);
         assert!(score(80, 160, slow, good) < score(80, 160, slow, bad));
         assert!(score(160, 80, good, slow) < score(160, 80, bad, slow));
+        // An uncertain or replaced pulse cannot identify the matching
+        // eight and sixteen beat windows. In particular 3 s is not 6 s.
+        let uncertain = |s: Shape| Shape { steady: false, ..s };
+        let open = uncertain(fast(100, 100));
+        let dip = uncertain(fast(20, 20));
+        assert!(score(80, 160, slow, open) < score(80, 160, slow, dip));
+        let quieter = shape(true, 40);
+        let both_dip = uncertain(fast(50, 87));
+        let unknown = Shape {
+            changes: [None; 2],
+            ..both_dip
+        };
+        assert!(score(80, 160, quieter, both_dip) > score(80, 160, quieter, unknown));
+        let reversed = uncertain(fast(87, 50));
+        assert_eq!(
+            score(80, 160, quieter, reversed),
+            score(80, 160, quieter, both_dip)
+        );
+        assert!(score(160, 80, reversed, quieter) > score(160, 80, unknown, quieter));
+        for (a, b, c) in [
+            (slow, uncertain(good), uncertain(bad)),
+            (uncertain(slow), good, bad),
+            (uncertain(slow), uncertain(good), uncertain(bad)),
+        ] {
+            assert_eq!(score(80, 160, a, b), score(80, 160, a, c));
+            assert_eq!(score(160, 80, b, a), score(160, 80, c, a));
+        }
     }
 
     #[test]
@@ -375,7 +425,7 @@ mod tests {
                 steady: true,
                 changes: [Some(Change(100, upper, level)), Some(Change(100, 100, 8))],
             };
-            penalty(Some((120, 120)), Some((old, new)), 60)
+            penalty(Some((120, 120)), Some((&old, &new)), 60)
         };
         assert!(score(60, 8) < score(100, 8));
         assert!(score(100, 8) < score(100, 19));
@@ -408,7 +458,7 @@ mod tests {
     #[test]
     fn pitch_preserving_correction_requires_two_stable_direct_grids() {
         let regular = shape(true, 100);
-        let compare = |from, to, entry| penalty(Some((from, to)), Some((regular, entry)), 70);
+        let compare = |from, to, entry| penalty(Some((from, to)), Some((&regular, &entry)), 70);
         let near = compare(125, 132, regular);
         assert!(compare(75, 75, regular) < compare(75, 150, regular));
         assert!(near < compare(125, 132, shape(false, 100)));
@@ -419,7 +469,13 @@ mod tests {
 
     #[test]
     fn prefer_one_active_section_over_a_double_drop_or_a_collision() {
-        let score = |a, b| penalty(Some((120, 120)), Some((shape(true, a), shape(true, b))), 60);
+        let score = |a, b| {
+            penalty(
+                Some((120, 120)),
+                Some((&shape(true, a), &shape(true, b))),
+                60,
+            )
+        };
         assert!(score(30, 100) < score(30, 30));
         assert!(score(100, 30) < score(100, 100));
         assert!(score(30, 100) < score(100, 100));

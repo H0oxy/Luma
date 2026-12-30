@@ -150,3 +150,59 @@ full three seconds, produced one completion and no refund. These
 controls exercised the real output path without any payment, broadcast
 or listening evaluation. The musical recordings stayed on the
 software outputs described above.
+
+## Padding after the indexed search replaces the plan
+
+The local pickup and relative cut repairs in 0.11.0 already restore B's
+ordinary entrance. B10 from the [accent study](crossfade-accents.md)
+exposed a different failure. An indexed phrase won after the planner
+had checked the incumbent. Building its new plan discarded the amount
+of padding that a natural ending could safely omit. On a missed handoff
+the existing cue guard restored the whole introduction as intended.
+A still played 2.01 seconds of verified near silence.
+
+Run the existing check on the selected plan, after both indexed
+searches. The live path checks its own final choice. Both paths use
+the same ordinary opening window as before. They verify the outgoing
+audio off the device thread, limit the result by the actual exit and
+keep the 40 ms release. Inexact seek reuse still clears the permission.
+The stereo gate, deadline, queue policy, reference and paid protections
+are unchanged. No new filter or musical cut is involved.
+
+### Indexed playback check
+
+An isolated copy of the router handled both `mix_preview` and
+`play_transition` against two cached local PCM edges in loopback WAV
+containers. The indexed label was at 12.35 s of B. The plan began B
+at 9.35 s, blended for 6.50 s and left 11.83 s of A after the blend.
+Software callbacks advanced the real playback cursor before the engine
+attempted the transition. Both outputs matched at every block. The
+full router preview agreed before and after each change.
+
+| Delay (frames) | Block | Output frames before | Output frames after | B start (frames) | Result |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 0 | 441 | 1,572,165 | 1,572,165 | 412,335 | Original blend |
+| 2,205 | 441 | 984,753 | 896,112 | 0 | Natural ending |
+| 2,560 | 512 | 984,753 | 896,112 | 0 | Natural ending |
+
+The punctual measurement runs from the clicked start through the rest
+of the 41 s B head. Those output bytes were identical, including the
+initial ramp. The two late counts measure A through the natural ending.
+B retained all 1,808,100 frames byte for byte. The graph returned to
+pending. The playlist and track epoch each advanced once. The A clock
+moved from 22.33 to 20.32 s, excluding the 88,641 discarded frames.
+The final 205 consecutive 10 ms blocks were quiet in both channels.
+The highest absolute sample removed was 15 in signed 16-bit PCM.
+After the 50 ms startup ramp, all 893,907 retained frames matched A.
+The former fallback release had begun 2.5 seconds before EOF. Its
+largest change before the removed region was five sample units.
+
+The [synthetic regression](../src/audio/crossfade/analysis/structure/cues.rs)
+selects an indexed drop over a repeated pulse. A final right-only
+sound falls below the combined RMS gate. The test originally found
+no padding permission. It now verifies 33,516 removable frames after
+the one-sided sound and release. Existing controls cover active output,
+required streams, an inexact retained tail and a real late return.
+The local `Luma-Accent-Lab-20261229/expiry` receipt begins
+`4ff8bbd33eefa0eb`. The two imposed delays are not estimates of
+the rate of missed handoffs on a physical device.

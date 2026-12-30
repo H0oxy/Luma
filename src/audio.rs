@@ -20,12 +20,15 @@ const CAPACITY: usize = 4 * RATE * FRAME;
 const MAX_LAG: usize = RATE / 4;
 const KEEP: usize = RATE / 10;
 const WINDOW: usize = 2048;
+mod clock;
 pub(crate) mod crossfade;
 mod devices;
 pub(crate) mod duck;
 mod normalize;
 mod spectrum;
 mod transport;
+mod underrun;
+pub(crate) use cpal::Error as DeviceError;
 use devices::Devices;
 pub use normalize::LiveGain;
 
@@ -125,15 +128,15 @@ struct Buffers {
     // Each CPAL stream has its own clock. Wait for a later callback on the
     // same device to cross the playback timestamp of its final source frame.
     pending: [Option<StreamInstant>; 2],
+    retry_frame: Option<u64>,
     #[cfg(test)]
     callbacks: [Option<(Instant, Instant)>; 2],
-    #[cfg(test)]
-    silence: (usize, usize),
+    underrun: underrun::Underrun,
     last_frame: Option<Instant>,
     volume: [f32; 2],
     duck: duck::Ducker,
     live_gain: Option<LiveGain>,
-    failure: Option<String>,
+    failure: Option<DeviceError>,
     warning: Option<String>,
 }
 
@@ -162,10 +165,10 @@ impl Default for Buffers {
             stream_frames: 0,
             stream_position: 0,
             pending: [None; 2],
+            retry_frame: None,
             #[cfg(test)]
             callbacks: [None; 2],
-            #[cfg(test)]
-            silence: (0, 0),
+            underrun: Default::default(),
             last_frame: None,
             volume: [0.5, 0.7],
             duck: duck::Ducker::default(),
@@ -306,7 +309,12 @@ impl Playback {
 
     #[cfg(test)]
     pub fn inserted_silence(&self) -> usize {
-        self.buffers.lock().silence.0
+        self.underruns().1 as usize
+    }
+
+    pub(crate) fn underruns(&self) -> (u64, u64) {
+        let b = self.buffers.lock();
+        (b.underrun.events, b.underrun.missing)
     }
 
     pub fn played(&self) -> f64 {
@@ -329,6 +337,17 @@ impl Playback {
             b.frames
         };
         frames as f64 / RATE as f64
+    }
+
+    // Only the personal retry caller may use this estimate. The submitted
+    // frame count, streaming cursor and credit continue to use their clocks.
+    pub(crate) fn local_retry_position(&self, error: &anyhow::Error) -> f64 {
+        if error.is::<DeviceError>()
+            && let Some(n) = self.buffers.lock().retry_frame
+        {
+            return n as f64 / RATE as f64;
+        }
+        self.resume_position()
     }
 
     pub async fn first_output(&self) {
@@ -380,8 +399,27 @@ impl Playback {
         spectrum::bands(&samples)
     }
 
-    fn render_output(&self, out: &mut [i16], mirror: bool, timestamp: OutputStreamTimestamp) {
+    fn render_output(
+        &self,
+        out: &mut [i16],
+        mirror: bool,
+        timestamp: OutputStreamTimestamp,
+        rejoin: &mut Option<[i16; 2]>,
+    ) {
         let mut b = self.buffers.lock();
+        let mut start = None;
+        if !mirror {
+            // A continuing endpoint invalidates a prior loss estimate.
+            b.retry_frame = None;
+            if !out.is_empty() && (b.frames == 0 || b.parked) {
+                // A fade can take over a device in mid-recovery. A blank
+                // primary block before the first write replaces its tail.
+                if b.fade.is_some() && !b.transport.starting() {
+                    start = *rejoin;
+                }
+                *rejoin = Some([0; 2]);
+            }
+        }
         if b.parked {
             out.fill(0);
             return;
@@ -439,15 +477,17 @@ impl Playback {
             let now = Instant::now();
             b.callbacks[usize::from(mirror)].get_or_insert((now, now)).1 = now;
         }
-        // Count only speaker underruns between two valid source blocks.
-        // Ignore the lead-in and the final padding of a short last block.
-        #[cfg(test)]
         if !mirror && b.frames > 0 {
-            if n > 0 {
-                b.silence.0 += b.silence.1;
-                b.silence.1 = 0;
+            if let Some(from) = start {
+                b.underrun.recover_from(from);
             }
-            b.silence.1 += out.len() / 2 - n;
+            let remaining = (b.transport.pausing() || b.underrun.ended)
+                .then(|| b.transport.limit(b.pcm.len() / FRAME));
+            let muted = b.volume[0] == 0.;
+            b.underrun.output(out, n, remaining, muted);
+            if !out.is_empty() {
+                *rejoin = b.underrun.pending();
+            }
         }
         let copied = mirror
             && n > 0
@@ -510,7 +550,7 @@ impl Output {
                 }
             }
             if let Some(e) = &buf.failure {
-                bail!(crate::tr!(
+                return Err(e.clone()).context(crate::tr!(
                     "Устройство вывода: {e}",
                     "Audio output error: {e}"
                 ));
@@ -542,6 +582,7 @@ impl Output {
                     buf.fade = None;
                 }
                 let n = pcm.len().min(buf.limit.saturating_sub(buf.pcm.len()));
+                buf.underrun.ended = false;
                 buf.pcm.extend(&pcm[..n]);
                 n
             };
@@ -553,7 +594,12 @@ impl Output {
         Ok(())
     }
 
+    pub(crate) fn end_input(&self) {
+        self.playback.buffers.lock().underrun.ended = true;
+    }
+
     pub async fn finish(&mut self) -> Result<()> {
+        self.end_input();
         let keep_open = self.playback.idle.is_some() && self.devices.is_some();
         self.check()?;
         while self.playback.buffers.lock().pcm.len() >= FRAME {
@@ -644,6 +690,7 @@ mod tests {
                     callback: StreamInstant::from_millis(0),
                     playback: StreamInstant::from_millis(10),
                 },
+                &mut None,
             );
         }
 
@@ -732,6 +779,18 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn announced_eof_keeps_the_last_partial_block_and_device_padding_exact() {
+        let (p, mut output) = silent();
+        p.volume(1., 1.);
+        output.write(&[232, 3, 24, 252]).await.unwrap();
+        output.end_input();
+        assert_eq!(p.callback(3, false), [1000, -1000, 0, 0, 0, 0]);
+        assert_eq!(p.callback(2, false), [0; 4]);
+        assert_eq!(p.played(), 1. / RATE as f64);
+        assert_eq!(p.underruns(), (0, 0));
+    }
+
+    #[tokio::test]
     async fn backpressure_and_cancel_preserve_rendered_position() {
         let (p, mut output) = silent();
         output.write(&vec![1; CAPACITY]).await.unwrap();
@@ -780,6 +839,7 @@ mod tests {
                     callback: StreamInstant::from_millis(callback),
                     playback: StreamInstant::from_millis(playback),
                 },
+                &mut None,
             );
         };
         output.write(&[0; FRAME * 441]).await.unwrap();
@@ -846,8 +906,13 @@ mod tests {
     async fn disconnected_device_is_an_error_not_an_end_of_track() {
         let (p, mut output) = silent();
         output.write(&[1; FRAME]).await.unwrap();
-        p.buffers.lock().failure = Some("отключено".into());
-        assert!(output.finish().await.is_err());
+        p.buffers.lock().failure = Some(DeviceError::with_message(
+            ErrorKind::DeviceNotAvailable,
+            "отключено",
+        ));
+        let error = output.finish().await.unwrap_err();
+        assert!(error.is::<DeviceError>());
+        assert!(error.to_string().contains("отключено"));
         assert_eq!(p.played(), 0.);
     }
 

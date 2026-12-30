@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod artwork;
 mod audio;
 mod bridge;
 mod donations;
@@ -80,13 +81,21 @@ fn log(text: impl AsRef<str>) {
 }
 
 fn open_url(url: &str) {
-    #[cfg(windows)]
-    {
-        let u = url.to_owned();
-        tokio::task::spawn_blocking(move || tray::open_url(&u));
-    }
-    #[cfg(not(windows))]
-    let _ = std::process::Command::new("xdg-open").arg(url).spawn();
+    drop(launch_url(url));
+}
+
+// The shell can confirm dispatch, never a successful sign-in on the website.
+fn launch_url(url: &str) -> tokio::task::JoinHandle<bool> {
+    let url = url.to_owned();
+    tokio::task::spawn_blocking(move || {
+        #[cfg(windows)]
+        return tray::open_url(&url);
+        #[cfg(not(windows))]
+        std::process::Command::new("xdg-open")
+            .arg(url)
+            .spawn()
+            .is_ok()
+    })
 }
 
 async fn running_player(base: &str) -> Result<bool> {
@@ -197,9 +206,13 @@ async fn start(dir: &Path) -> Result<()> {
     if panel {
         open_url(&format!("{base}/panel{}", if first { "#tw" } else { "" }));
     }
+    let tools = tokio::spawn(music::helpers::startup());
 
     #[cfg(windows)]
-    let quit = async { tokio::task::spawn_blocking(move || tray::run(&base, !panel)).await? };
+    let quit = {
+        let player = app.inner.clone();
+        async move { tokio::task::spawn_blocking(move || tray::run(&base, !panel, player)).await? }
+    };
     #[cfg(not(windows))]
     let quit = async { Ok::<_, anyhow::Error>(tokio::signal::ctrl_c().await?) };
     tokio::pin!(quit);
@@ -221,6 +234,7 @@ async fn start(dir: &Path) -> Result<()> {
             Some((oid,ok))=answers.recv()=>app.twitch.answer(&oid,ok),
         }
     };
+    tools.abort();
     canvas.abort();
     microphone.abort();
     let _ = microphone.await;

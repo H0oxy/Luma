@@ -1,11 +1,12 @@
 //! A small, explicit set of single-file audio formats. Never hand a viewer
 //! page, playlist, local path or redirect to the direct decoder.
+use super::proxy::Child;
 use super::*;
 use crate::media::Prepared;
 use parking_lot::Mutex;
 use std::sync::Arc;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, BufReader, Lines};
-use tokio::process::{Child, ChildStderr};
+use tokio::process::ChildStderr;
 
 // Don't park remote connections behind earlier songs, validation or pause.
 // Only an immediate start can consume this one-shot decoder.
@@ -133,9 +134,7 @@ async fn open_file(
         "-rw_timeout",
         "15000000",
     ]);
-    if !proxy.is_empty() {
-        cmd.args(["-http_proxy", proxy]);
-    }
+    let lease = proxy::attach(&mut cmd, proxy, page).ok()?;
     if matches!(format, "wav" | "mp3") {
         cmd.args(["-probesize", "32768", "-analyzeduration", "100000"]);
     }
@@ -153,11 +152,12 @@ async fn open_file(
         cmd.args(["-ac", "2", "-ar", "44100"]);
     }
     cmd.args(["-f", "s16le", "pipe:1"]);
-    let mut child = cmd
+    let child = cmd
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .ok()?;
+    let mut child = Child::new(child, lease);
     let mut lines = BufReader::new(child.stderr.take()?).lines();
     let mut header = String::new();
     let seconds = loop {

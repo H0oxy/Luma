@@ -1116,6 +1116,34 @@ mod tests {
     }
 
     #[test]
+    fn indexed_pickup_keeps_the_stereo_padding_check_for_a_late_exit() {
+        let mut tail = pulses(28, 0);
+        tail.truncate(tail.len() - 4 * HOP * FRAME);
+        // The extra right-only sound falls below the combined RMS gate.
+        // A missed mix must still play it and the following 40 ms release.
+        tail.extend([[0; 2], 23i16.to_le_bytes()].concat().repeat(10 * HOP));
+        tail.resize(tail.len() + 80 * HOP * FRAME, 0);
+        let head = pulses(41, 26);
+        let plan = crate::audio::crossfade::render_preview_with_cues(
+            &tail,
+            &head,
+            180.,
+            crate::audio::crossfade::CueHints {
+                incoming_seconds: 180.,
+                deep_entry: true,
+                ..Default::default()
+            },
+            [None, None],
+            Some(&CueIndex::new(&head).unwrap()),
+        )
+        .unwrap();
+        assert!(plan.info.get("cue_at").is_some());
+        assert!(plan.leading > 19 * RATE);
+        assert!(plan.trailing > 80 * HOP);
+        assert_eq!(plan.missed_padding, Some(76 * HOP));
+    }
+
+    #[test]
     fn extended_local_cue_preserves_pickup_and_selects_real_drop() {
         let tail = pulses(28, 0);
         let head = pulses(41, 26);

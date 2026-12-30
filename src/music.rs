@@ -1,11 +1,17 @@
 //! Resolve catalog metadata and signed stream URLs using the standalone yt-dlp.
+mod diagnostics;
 pub mod direct;
 pub mod fallback;
+pub(crate) mod helpers;
 pub mod jam;
+pub(crate) mod proxy;
 mod sources;
 pub(crate) mod variety;
 pub(crate) mod youtube;
+pub(crate) mod youtube_budget;
 use anyhow::{Context, Result, ensure};
+pub(crate) use diagnostics::{Issue, extraction_error, setup_failure};
+use helpers::Tool;
 use regex::Regex;
 use serde_json::{Value, json};
 use std::{
@@ -36,7 +42,11 @@ pub fn tool(name: &str) -> PathBuf {
 }
 
 pub fn command(name: &str) -> Command {
-    let mut cmd = Command::new(tool(name));
+    program(tool(name))
+}
+
+fn program(path: PathBuf) -> Command {
+    let mut cmd = Command::new(path);
     #[cfg(windows)]
     cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
     cmd.kill_on_drop(true).stdin(Stdio::null());
@@ -155,6 +165,19 @@ fn check(info: &Value, settings: &Value) -> Result<()> {
 }
 
 pub fn sanitize(error: &str) -> String {
+    let lower = error.to_ascii_lowercase();
+    if [
+        "authorization:",
+        "set-cookie:",
+        "cookie:",
+        "proxy-authorization",
+        "password=",
+    ]
+    .iter()
+    .any(|key| lower.contains(key))
+    {
+        return crate::i18n::text("Данные доступа скрыты", "Credentials hidden").into();
+    }
     static URL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"(?i)https?://\S+").unwrap());
     let clean = URL.replace_all(error, crate::i18n::text("<ссылка>", "<link>"));
     clean.trim().chars().take(400).collect()
@@ -190,7 +213,24 @@ impl std::fmt::Display for YoutubeVerification {
 impl std::error::Error for YoutubeVerification {}
 
 pub(crate) fn can_retry(error: &anyhow::Error) -> bool {
-    !error.is::<Unavailable>() && !error.is::<YoutubeVerification>()
+    !error.is::<Unavailable>()
+        && !error.is::<YoutubeVerification>()
+        && !matches!(
+            error.downcast_ref::<Issue>(),
+            Some(
+                Issue::Dependency(_)
+                    | Issue::StartTimeout
+                    | Issue::YoutubeStartTimeout
+                    | Issue::Proxy
+                    | Issue::ProxyAuth
+                    | Issue::YoutubeAudioRejected
+                    | Issue::Certificate
+                    | Issue::RateLimit
+                    | Issue::Busy
+                    | Issue::Login
+                    | Issue::Restricted
+            )
+        )
 }
 
 // yt-dlp and FFmpeg report socket failures as text. Rights blocks and
@@ -199,10 +239,19 @@ pub fn connection_lost(error: &anyhow::Error) -> bool {
     if !can_retry(error) {
         return false;
     }
-    if error.is::<tokio::time::error::Elapsed>() {
+    if matches!(error.downcast_ref::<Issue>(), Some(Issue::Network))
+        || error.is::<tokio::time::error::Elapsed>()
+        || matches!(
+            error.downcast_ref::<fallback::Miss>(),
+            Some(fallback::Miss::Offline | fallback::Miss::Timeout)
+        )
+    {
         return true;
     }
-    let message = format!("{error:#}").to_lowercase();
+    connection_message(&format!("{error:#}").to_lowercase())
+}
+
+fn connection_message(message: &str) -> bool {
     [
         "timed out",
         "timeout",
@@ -243,62 +292,10 @@ pub fn connection_lost(error: &anyhow::Error) -> bool {
     .any(|needle| message.contains(needle))
 }
 
-pub(crate) fn extraction_error(stderr: &str) -> anyhow::Error {
-    // Check the error line before truncating diagnostics. yt-dlp can emit
-    // warnings first and uses both straight and curved apostrophes.
-    if stderr.lines().any(|line| {
-        let line = line.to_ascii_lowercase();
-        line.contains("[youtube]")
-            && line.contains("sign in to confirm")
-            && line.contains("not a bot")
-    }) {
-        return YoutubeVerification.into();
-    }
-    let error = sanitize(stderr);
-    let lower = error.to_ascii_lowercase();
-    if lower.contains("[youtube]") {
-        let claim = "blocked due to the claimed content by ";
-        if let Some(i) = lower.find(claim) {
-            let owner = error[i + claim.len()..]
-                .lines()
-                .next()
-                .unwrap_or("")
-                .trim_end_matches('.');
-            let suffix = if owner.is_empty() || owner.chars().count() > 80 {
-                String::new()
-            } else {
-                format!(" ({owner})")
-            };
-            return Unavailable(crate::tr!(
-                "YouTube заблокировал видео по требованию правообладателя{suffix}",
-                "YouTube blocked this video at the request of the copyright holder{suffix}"
-            ))
-            .into();
-        }
-        if lower.contains("on copyright grounds") || lower.contains("due to a copyright claim") {
-            return Unavailable(
-                crate::i18n::text(
-                    "YouTube заблокировал видео по требованию правообладателя",
-                    "YouTube blocked this video at the request of the copyright holder",
-                )
-                .into(),
-            )
-            .into();
-        }
-    }
-    anyhow::anyhow!(
-        "yt-dlp: {}",
-        error.lines().next().unwrap_or(crate::i18n::text(
-            "ошибка получения трека",
-            "could not retrieve the track"
-        ))
-    )
-}
-
 // A scope follows nested retries and SoundCloud searches. Spawned preloads
 // deliberately do not inherit it. All background users share the same limit.
 tokio::task_local! {
-    pub static URGENT: Option<(u64, Instant)>;
+    pub static URGENT: Option<Trace>;
     pub static PRELOAD: tokio::sync::watch::Receiver<bool>;
 }
 
@@ -319,12 +316,34 @@ async fn background_permit(pool: &Semaphore) -> Result<Option<tokio::sync::Semap
     }
 }
 
-pub fn timing(trace: Option<(u64, Instant)>, stage: &str) {
-    if let Some((id, start)) = trace {
-        crate::log(format!(
-            "order={id} stage={stage} ms={}",
+#[derive(Clone, Copy)]
+pub(crate) enum Trace {
+    Order(u64, Instant),
+    Play(u64, Instant),
+}
+
+impl Trace {
+    pub(crate) fn play() -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self::Play(NEXT.fetch_add(1, Ordering::Relaxed), Instant::now())
+    }
+
+    fn line(self, stage: &str) -> String {
+        let (kind, id, start) = match self {
+            Self::Order(id, start) => ("order", id, start),
+            Self::Play(id, start) => ("play", id, start),
+        };
+        format!(
+            "{kind}={id} stage={stage} ms={}",
             start.elapsed().as_millis()
-        ));
+        )
+    }
+}
+
+pub fn timing(trace: Option<Trace>, stage: &str) {
+    if let Some(trace) = trace {
+        crate::log(trace.line(stage));
     }
 }
 
@@ -335,7 +354,12 @@ pub const MAX_PREFETCH: usize = 5;
 pub const PRELOAD_RETRIES: [u64; 4] = [1, 5, 20, 60];
 static BACKGROUND: Semaphore = Semaphore::const_new(MAX_PREFETCH);
 
-async fn extract(query: &str, proxy: &str, options: &[&str]) -> Result<Value> {
+async fn run_extractor(
+    query: &str,
+    proxy: &str,
+    options: &[&str],
+    executable: PathBuf,
+) -> Result<std::process::Output> {
     // Shared across lookups from the player, Twitch and simultaneous imports.
     static SLOTS: Semaphore = Semaphore::const_new(MAX_PREFETCH + 1);
     ensure!(
@@ -346,13 +370,28 @@ async fn extract(query: &str, proxy: &str, options: &[&str]) -> Result<Value> {
         crate::i18n::text("Нужна ссылка HTTP или HTTPS", "Enter an HTTP or HTTPS link")
     );
     let urgent = URGENT.try_with(|v| *v).ok();
-    let _background = background_permit(&BACKGROUND).await?;
-    let _slot = SLOTS.acquire().await?;
+    let youtube = youtube_budget::applies(query);
+    let (_admission, _slots) = youtube_budget::admit(youtube, async {
+        Ok((
+            background_permit(&BACKGROUND).await?,
+            SLOTS.acquire().await?,
+        ))
+    })
+    .await?;
     timing(urgent.flatten(), "extract_start");
-    let mut cmd = command("yt-dlp");
+    let mut cmd = program(executable);
+    cmd.env("DENO_NO_UPDATE_CHECK", "1");
+    // The bounded private diagnostic pipe also sees throttled subrequests
+    // reported as warnings even when the extractor returns usable metadata.
+    if !youtube
+        && !options
+            .iter()
+            .any(|arg| matches!(*arg, "--cookies" | "--cookies-from-browser"))
+    {
+        cmd.arg("--no-warnings");
+    }
     cmd.args([
         "--ignore-config",
-        "--no-warnings",
         "--no-progress",
         "--encoding",
         "utf-8",
@@ -360,9 +399,9 @@ async fn extract(query: &str, proxy: &str, options: &[&str]) -> Result<Value> {
         "--socket-timeout",
         "15",
         "--retries",
-        "1",
+        if youtube { "0" } else { "1" },
         "--extractor-retries",
-        "1",
+        if youtube { "0" } else { "1" },
         "--js-runtimes",
         "node",
     ]);
@@ -376,29 +415,41 @@ async fn extract(query: &str, proxy: &str, options: &[&str]) -> Result<Value> {
         cmd.arg("--ffmpeg-location").arg(ff);
     }
     if !proxy.is_empty() {
+        ensure!(proxy::Route::parse(proxy).is_some(), Issue::Proxy);
+        cmd.env_remove("no_proxy").env_remove("NO_PROXY");
         cmd.args(["--proxy", proxy]);
     }
-    let result = timeout(
+    let (result, limited) = timeout(
         Duration::from_secs(90),
-        cmd.args(options).arg("--").arg(query).output(),
+        diagnostics::run(cmd.args(options).arg("--").arg(query), youtube),
     )
     .await
     .context(crate::i18n::text(
         "истекло время ожидания yt-dlp",
         "yt-dlp timed out",
     ))?
-    .context(crate::i18n::text(
-        "не удалось запустить yt-dlp",
-        "could not start yt-dlp",
-    ))?;
+    .map_err(|_| Issue::Dependency(Tool::YtDlp))?;
     timing(urgent.flatten(), "extract_end");
+    if youtube {
+        // An extractor may still return metadata after a throttled subrequest.
+        // Honor that pause even when this lookup produced usable information.
+        if limited {
+            if !result.status.success() {
+                return Err(Issue::RateLimit.into());
+            }
+        } else if result.status.success() {
+            youtube_budget::success();
+        }
+    }
+    Ok(result)
+}
+
+async fn extract(query: &str, proxy: &str, options: &[&str]) -> Result<Value> {
+    let result = run_extractor(query, proxy, options, tool("yt-dlp")).await?;
     if !result.status.success() {
         return Err(extraction_error(&String::from_utf8_lossy(&result.stderr)));
     }
-    serde_json::from_slice(&result.stdout).context(crate::i18n::text(
-        "не удалось прочитать данные yt-dlp",
-        "could not read data from yt-dlp",
-    ))
+    serde_json::from_slice(&result.stdout).map_err(|_| Issue::unknown().into())
 }
 
 fn live(e: &Value) -> bool {
@@ -414,6 +465,24 @@ fn first<'a>(v: &'a Value, keys: &[&str]) -> &'a str {
         .map(|k| string(v, k))
         .find(|x| !x.is_empty())
         .unwrap_or_default()
+}
+
+// Flat SoundCloud search can return the publisher's credits only as a list.
+// A partial credit (e.g. the first of two artists) identifies a different release.
+fn artists(e: &Value) -> Option<String> {
+    let names = e["artists"].as_array()?;
+    let mut joined = String::new();
+    for name in names {
+        let name = name.as_str()?.trim();
+        if name.is_empty() {
+            return None;
+        }
+        if !joined.is_empty() {
+            joined.push_str(", ");
+        }
+        joined.push_str(name);
+    }
+    (!joined.is_empty()).then_some(joined)
 }
 
 fn metadata(e: &Value) -> Value {
@@ -448,15 +517,28 @@ fn metadata(e: &Value) -> Value {
     if thumb.is_empty() && e["ie_key"] == "Youtube" && e["id"].is_string() {
         thumb = format!("https://i.ytimg.com/vi/{}/hqdefault.jpg", string(e, "id"));
     }
-    json!({"url":page,"title":title,"artist":first(e,&["artist","channel","uploader"]),
+    let credit = (string(e, "artist").trim().is_empty()
+        && e["artists"].is_array()
+        && host(page) == "soundcloud.com")
+        .then(|| artists(e))
+        .flatten();
+    let artist = credit
+        .as_deref()
+        .unwrap_or_else(|| first(e, &["artist", "channel", "uploader"]));
+    json!({"url":page,"title":title,"artist":artist,
         "duration":e["duration"].as_f64().unwrap_or_default(),"thumbnail":thumb})
 }
 
-pub async fn listing(
-    url: &str,
-    proxy: &str,
-    single: bool,
-) -> Result<(String, Vec<Value>, bool, bool)> {
+pub(crate) type Listing = (String, Vec<Value>, bool, bool);
+
+pub async fn listing(url: &str, proxy: &str, single: bool) -> Result<Listing> {
+    // Keep the extractor state in this future. Moving it through each
+    // pending lookup, OnceCell and caller can overflow a Windows worker.
+    let fetch = std::pin::pin!(read_listing(url, proxy, single));
+    youtube_budget::listing(url, proxy, single, fetch).await
+}
+
+async fn read_listing(url: &str, proxy: &str, single: bool) -> Result<Listing> {
     // A dock add may be a watch link with a list parameter. Resolve the
     // selected video only, and never fetch a whole list just to reject it.
     let mut opts = vec![
@@ -493,15 +575,31 @@ pub async fn listing(
 }
 
 fn missing_format(error: &anyhow::Error) -> bool {
-    let message = error.to_string().to_ascii_lowercase();
-    !error.is::<Unavailable>()
-        && (message.contains("requested format is not available")
-            || message.contains("no video formats")
-            || message.contains("no formats found"))
+    matches!(error.downcast_ref::<Issue>(), Some(Issue::Format))
 }
 
 async fn one(q: &str, proxy: &str, light: bool) -> Result<Value> {
     lookup_one(q, proxy, light, false).await
+}
+
+// Validate the selected recording before a second format lookup, playback,
+// order validation or caching can attach the result to the original row.
+fn single_recording(query: &str, mut data: Value) -> Result<Value> {
+    if data["entries"].is_array() {
+        ensure!(
+            data["entries"][0].is_object(),
+            crate::i18n::text("ничего не найдено", "no results found")
+        );
+        data = data["entries"][0].take();
+    }
+    if let Some(expected) = youtube::watch_url(query) {
+        let page = first(&data, &["webpage_url", "url"]);
+        ensure!(
+            youtube::watch_url(page).as_ref() == Some(&expected),
+            Issue::Missing
+        );
+    }
+    Ok(data)
 }
 
 async fn lookup_one(q: &str, proxy: &str, light: bool, analysis: bool) -> Result<Value> {
@@ -518,17 +616,7 @@ async fn lookup_one(q: &str, proxy: &str, light: bool, analysis: bool) -> Result
     } else {
         opts.extend(["-f", FORMAT]);
     }
-    let read = async |options: &[&str]| {
-        let mut data = extract(q, proxy, options).await?;
-        if data["entries"].is_array() {
-            ensure!(
-                data["entries"][0].is_object(),
-                crate::i18n::text("ничего не найдено", "no results found")
-            );
-            data = data["entries"][0].take();
-        }
-        Ok(data)
-    };
+    let read = async |options: &[&str]| single_recording(q, extract(q, proxy, options).await?);
     if !fallback::youtube(q) && !q.starts_with("ytsearch1:") {
         return read(&opts).await;
     }
@@ -544,8 +632,8 @@ async fn lookup_one(q: &str, proxy: &str, light: bool, analysis: bool) -> Result
     if light || q.starts_with("ytsearch1:") {
         return lookup(&opts).await;
     }
-    // Try direct renditions first. An audio-only match may still have a
-    // clip in the manifests. Both attempts share the same deadline.
+    // Audio can start as soon as a direct rendition is available. Only a
+    // live clip consumer may spend another lookup on optional video.
     let mut quick = opts.clone();
     quick.extend([
         "--extractor-args",
@@ -553,36 +641,30 @@ async fn lookup_one(q: &str, proxy: &str, light: bool, analysis: bool) -> Result
         "--socket-timeout",
         "6",
     ]);
-    with_manifests(lookup(&quick).await, lookup(&opts), proxy, !analysis).await
+    with_manifests(lookup(&quick).await, lookup(&opts), proxy).await
 }
 
 async fn with_manifests(
     quick: Result<Value>,
     full: impl Future<Output = Result<Value>>,
     proxy: &str,
-    need_clip: bool,
 ) -> Result<Value> {
-    let audio_only = match quick {
-        Ok(info) if live(&info) => return Ok(info),
-        Ok(info) => match parse_track(&info, proxy) {
-            Ok(track) if !need_clip || track.video.is_some() => return Ok(info),
-            Ok(_) => info,
-            Err(_) => return full.await,
-        },
-        Err(e) if missing_format(&e) => return full.await,
-        Err(e) => return Err(e),
-    };
-    match full.await {
-        Ok(info) if !live(&info) && parse_track(&info, proxy).is_err() => Ok(audio_only),
-        Err(e) if !e.is::<Unavailable>() => Ok(audio_only),
+    match quick {
+        Ok(info) if !live(&info) && parse_track(&info, proxy).is_err() => full.await,
+        Err(e) if missing_format(&e) => full.await,
         result => result,
     }
 }
 
 pub async fn meta(url: &str, proxy: &str) -> Result<Value> {
-    let mut m = metadata(&one(url, proxy, true).await?);
+    let fetch = async { Ok(display_metadata(&one(url, proxy, true).await?)) };
+    youtube_budget::metadata(url, proxy, std::pin::pin!(fetch)).await
+}
+
+fn display_metadata(info: &Value) -> Value {
+    let mut m = metadata(info);
     m.as_object_mut().unwrap().remove("url");
-    Ok(m)
+    m
 }
 
 // Re-run the rules at queue insertion, including the original site before
@@ -624,6 +706,7 @@ pub async fn vet(text: &str, s: &Value, imminent: bool) -> Result<(Value, Option
         lookup = retry;
     }
     let info = match lookup {
+        Err(err) if youtube_budget::is_limited(&err) => return Err(err),
         Err(err) if can_switch => {
             let Ok(original) = fallback::order_meta(&q, proxy).await else {
                 anyhow::bail!(crate::tr!(
@@ -660,6 +743,11 @@ pub struct Stream {
 }
 
 impl Stream {
+    pub(crate) fn youtube_cdn(&self) -> bool {
+        let domain = host(&self.url);
+        domain == "googlevideo.com" || domain.ends_with(".googlevideo.com")
+    }
+
     fn from_format(format: &Value, info: &Value) -> Result<Self> {
         let url = string(format, "url");
         ensure!(
@@ -938,6 +1026,53 @@ pub(crate) async fn analysis_track(page: &str, proxy: &str) -> Result<Track> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn a_wrong_recording_does_not_trigger_a_second_format_lookup() {
+        let page = "https://youtu.be/abcd1234567";
+        let result =
+            json!({"entries":[{"webpage_url":"https://www.youtube.com/watch?v=abcd1234568"}]});
+        let err = with_manifests(
+            single_recording(page, result.clone()),
+            async { panic!("wrong item should never cause a retry") },
+            "",
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(err.downcast_ref::<Issue>(), Some(&Issue::Missing));
+        for query in ["ytsearch1:demo", "https://youtu.be/abcd1234568"] {
+            let item = single_recording(query, result.clone()).unwrap();
+            assert_eq!(item, result["entries"][0]);
+        }
+    }
+
+    #[test]
+    fn personal_timings_have_no_source_details_and_do_not_look_like_orders() {
+        let first = Trace::play().line("first_pcm");
+        let second = Trace::play().line("first_pcm");
+        assert_ne!(
+            first.split_whitespace().next(),
+            second.split_whitespace().next()
+        );
+        for line in [first, second] {
+            let parts: Vec<_> = line.split(' ').collect();
+            assert_eq!(parts.len(), 3);
+            assert!(
+                parts[0]
+                    .strip_prefix("play=")
+                    .unwrap()
+                    .parse::<u64>()
+                    .is_ok()
+            );
+            assert_eq!(parts[1], "stage=first_pcm");
+            assert!(parts[2].strip_prefix("ms=").unwrap().parse::<u64>().is_ok());
+        }
+        assert!(
+            Trace::Order(7, Instant::now())
+                .line("queued")
+                .starts_with("order=7 stage=queued ms=")
+        );
+    }
+
     #[test]
     fn download_quality_limits_every_video_branch_and_checks_selected_height() {
         assert_eq!(
@@ -1050,58 +1185,42 @@ mod tests {
         );
     }
     #[tokio::test]
-    async fn quick_lookup_keeps_clips_and_falls_back_to_playable_audio() {
+    async fn quick_lookup_never_waits_for_optional_video_and_recovers_missing_audio() {
         let audio = json!({"url":"https://cdn.test/a", "vcodec":"none", "acodec":"opus"});
         let video = json!({"url":"https://cdn.test/v", "vcodec":"avc1", "acodec":"none"});
         let both = json!({"requested_formats":[audio, video]});
-        let complete = with_manifests(
-            Ok(both.clone()),
-            async { panic!("duplicate lookup") },
-            "",
-            true,
-        )
-        .await
-        .unwrap();
-        assert_eq!(complete, both);
-        assert_eq!(
-            with_manifests(
-                Ok(audio.clone()),
-                async { panic!("mix analysis requested video") },
-                "",
-                false
-            )
-            .await
-            .unwrap(),
-            audio
-        );
-        for partial in [&audio, &video] {
+        for ready in [&both, &audio] {
             assert_eq!(
-                with_manifests(Ok(partial.clone()), async { Ok(both.clone()) }, "", true)
+                with_manifests(
+                    Ok(ready.clone()),
+                    async { panic!("unnecessary lookup") },
+                    ""
+                )
+                .await
+                .unwrap(),
+                *ready
+            );
+        }
+        for partial in [Ok(video.clone()), Err(Issue::Format.into())] {
+            assert_eq!(
+                with_manifests(partial, async { Ok(both.clone()) }, "")
                     .await
                     .unwrap(),
                 both
             );
         }
-        assert_eq!(
-            with_manifests(
-                Ok(audio.clone()),
-                async { anyhow::bail!("timeout") },
-                "",
-                true
-            )
-            .await
-            .unwrap(),
-            audio
+        let denied = || Err(Unavailable("rights".into()).into());
+        assert!(
+            with_manifests(denied(), async { panic!("denied") }, "")
+                .await
+                .unwrap_err()
+                .is::<Unavailable>()
         );
         assert!(
-            with_manifests(
-                Ok(audio),
-                async { Err(Unavailable("rights".into()).into()) },
-                "",
-                true
-            )
-            .await
-            .is_err()
+            with_manifests(Ok(video), async { denied() }, "")
+                .await
+                .unwrap_err()
+                .is::<Unavailable>()
         );
     }
 

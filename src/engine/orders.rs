@@ -13,6 +13,7 @@ pub type Validation = Result<Accepted>;
 pub(super) struct Check {
     query: String,
     settings: Value,
+    revision: u32,
     imminent: bool,
     result: OnceCell<Result<Accepted, String>>,
 }
@@ -33,8 +34,8 @@ impl Check {
 }
 
 impl Entry {
-    pub(super) fn trace(&self) -> Option<(u64, Instant)> {
-        self.received.map(|time| (self.id, time))
+    pub(super) fn trace(&self) -> Option<music::Trace> {
+        self.received.map(|time| music::Trace::Order(self.id, time))
     }
     fn matches_order(&self, oid: &str) -> bool {
         matches!(&self.origin,Origin::Order(id) if id==oid)
@@ -70,7 +71,10 @@ impl Engine {
     pub fn widget_shown(&self, instance: u32, id: u64, status: &str) {
         if self.instance == instance && matches!(status, "received" | "accepted" | "rejected") {
             timing(
-                self.traces.iter().find(|(k, _)| *k == id).copied(),
+                self.traces
+                    .iter()
+                    .find(|(k, _)| *k == id)
+                    .map(|&(id, time)| music::Trace::Order(id, time)),
                 &format!("widget_{status}"),
             );
         }
@@ -209,8 +213,10 @@ impl Engine {
         track: Option<Arc<Track>>,
     ) {
         item.meta = meta;
+        // A completed check may have waited for an earlier viewer in
+        // the FIFO. Keep the reservation but drop an obsolete stream.
         if let Some(t) = track
-            && t.proxy == string(&self.s, "music_proxy")
+            && self.current_stream_route(&t)
         {
             if t.meta["repeatable"] == true
                 && music::fallback::youtube(item.url())
@@ -256,19 +262,30 @@ impl Engine {
     }
 
     fn check_for(&mut self, query: String) -> Arc<Check> {
+        // Only share public YouTube aliases. Each viewer's original
+        // text still passes the request rules before and after the lookup.
+        let query = music::fallback::public_page(&query)
+            .filter(|page| music::fallback::youtube(page))
+            .unwrap_or(query);
         let imminent = !self.paused && self.personal_start() < self.prefetch_count();
         self.checks.retain(|c| c.strong_count() > 0);
         if let Some(check) = self
             .checks
             .iter()
             .filter_map(std::sync::Weak::upgrade)
-            .find(|c| c.query == query && c.imminent == imminent && c.settings == self.s)
+            .find(|c| {
+                c.revision == self.proxy_revision
+                    && c.query == query
+                    && c.imminent == imminent
+                    && c.settings == self.s
+            })
         {
             return check;
         }
         let check = Arc::new(Check {
             query,
             settings: self.s.clone(),
+            revision: self.proxy_revision,
             imminent,
             result: OnceCell::new(),
         });
@@ -308,10 +325,8 @@ impl Engine {
     }
 
     fn recent_track(&self, key: &str) -> Option<(Arc<Track>, f64)> {
-        let eligible =
-            |t: &Track| t.meta["repeatable"] == true && url_key(string(&t.meta, "url")) == key;
         if let Some(cached) = self.cache.file(key) {
-            if !eligible(&cached.track)
+            if !repeatable(&cached.track, key)
                 || cached.track.checked.elapsed() > METADATA_TTL
                 || !cached.path.is_file()
             {
@@ -319,38 +334,66 @@ impl Engine {
             }
             Some((cached.track, cached.seconds))
         } else {
-            // A second viewer can request a song while its verified catalogue
-            // stream is already in use but its cache download is unfinished.
-            let track = self
-                .current
-                .iter()
-                .chain(&self.orders)
-                .chain(self.upcoming.iter().map(|j| &j.item))
-                .chain(self.resume.iter().map(|(item, _)| item))
-                .filter_map(Entry::track)
-                .find(|t| {
-                    t.checked.elapsed() <= STREAM_TTL
-                        && t.proxy == string(&self.s, "music_proxy")
-                        && eligible(t)
-                })?;
-            Some((track.clone(), 0.))
+            self.recent_stream(key).map(|track| (track, 0.))
         }
     }
+
+    pub(super) fn current_stream_route(&self, track: &Track) -> bool {
+        track.proxy == string(&self.s, "music_proxy")
+            && self.proxy_changed_at.is_none_or(|at| track.checked >= at)
+    }
+
+    // A viewer or a queued library row can name a recording whose stream
+    // is already verified but whose local cache file is not ready yet.
+    pub(super) fn recent_stream(&self, key: &str) -> Option<Arc<Track>> {
+        self.current
+            .iter()
+            .chain(self.auto_successor())
+            .chain(&self.orders)
+            .chain(self.upcoming.iter().map(|j| &j.item))
+            .chain(self.resume.iter().map(|(item, _)| item))
+            .filter_map(Entry::track)
+            .find(|t| {
+                t.checked.elapsed() <= STREAM_TTL
+                    && self.current_stream_route(t)
+                    && repeatable(t, key)
+            })
+            .cloned()
+    }
+}
+
+fn repeatable(t: &Track, key: &str) -> bool {
+    t.meta["repeatable"] == true && url_key(string(&t.meta, "url")) == key
 }
 
 // A pasted watch link refers to one video even when it also carries a mix.
 // Resolve its public metadata and stream together. A playlist import, stale
 // search result or non-video link must never take this path.
-pub async fn queue_video(inner: &Shared, source: &str) -> Option<Value> {
+impl ManualAdd {
+    fn enqueue_resolved(&self, e: &mut Engine, track: Arc<Track>) -> Value {
+        e.queue_manual(track.meta.clone(), Some(track), Some(self))
+    }
+
+    pub(crate) async fn queue_video(&self, inner: &Shared, source: &str) -> Option<Value> {
+        queue_video_with(self, inner, source, music::resolve).await
+    }
+}
+
+async fn queue_video_with(
+    add: &ManualAdd,
+    inner: &Shared,
+    source: &str,
+    resolve: impl AsyncFnOnce(&str, &str) -> Result<Track>,
+) -> Option<Value> {
     let key = url_key(source);
     let video_id = key.strip_prefix("yt:")?;
-    let proxy = {
+    let (proxy, revision) = {
         let mut e = inner.lock();
         if let Some(reason) = store::banned(&e.s, &json!({"url":source})) {
             return Some(json!({"error":reason}));
         }
         if let Some((track, _)) = e.recent_track(&key) {
-            return Some(e.enqueue_resolved(track));
+            return Some(add.enqueue_resolved(&mut e, track));
         }
         // A pasted library recording is equivalent to adding the saved
         // row in the dock. The ID check avoids parsing thousands of URLs.
@@ -365,35 +408,53 @@ pub async fn queue_video(inner: &Shared, source: &str) -> Option<Value> {
             })
             .cloned()
         {
-            return Some(e.enqueue_manual(meta));
+            return Some(add.enqueue(&mut e, meta));
         }
         // Far-away requests would sit on expiring links. Let the usual
         // metadata import handle them until they enter the lookahead.
-        if e.paused || e.orders.len() >= e.prefetch_count() {
+        if e.paused || e.scheduled().count() >= e.prefetch_count() {
             return None;
         }
-        string(&e.s, "music_proxy").to_owned()
+        (string(&e.s, "music_proxy").to_owned(), e.proxy_revision)
     };
-    let track = match music::URGENT
-        .scope(None, music::resolve(source, &proxy))
-        .await
-    {
-        Ok(track) => track,
-        // A second catalogue lookup can take another 90 s during an outage.
-        Err(err) if music::connection_lost(&err) => return Some(json!({"error":err.to_string()})),
-        Err(_) => return None,
+    let current = |e: &Engine| {
+        e.proxy_revision == revision
+            && string(&e.s, "music_proxy") == proxy
+            && music::allow(source, &e.s).is_ok()
+    };
+    let changed = || {
+        Some(json!({"error":crate::i18n::text(
+            "Источники музыки изменились. Добавьте трек ещё раз",
+            "Music sources changed. Add the track again."
+        )}))
+    };
+    let lookup = music::URGENT.scope(None, resolve(source, &proxy));
+    let track = match Engine::while_current(inner, current, lookup).await {
+        Some(Ok(track)) => track,
+        // A flat listing can still supply metadata when no playable format
+        // was advertised. It cannot resolve an access refusal or an outage.
+        Some(Err(err))
+            if matches!(
+                err.downcast_ref::<music::Issue>(),
+                Some(music::Issue::Format)
+            ) =>
+        {
+            return None;
+        }
+        Some(Err(err)) => return Some(json!({"error":err.to_string()})),
+        None => return changed(),
     };
     if url_key(string(&track.meta, "url")) != key {
-        return None;
+        return Some(json!({"error":music::Issue::Missing.to_string()}));
     }
     let mut e = inner.lock();
-    if let Err(err) = music::allow(source, &e.s) {
-        return Some(json!({"error":err.to_string()}));
+    if !current(&e) {
+        return changed();
     }
     if let Some(reason) = store::banned(&e.s, &json!({"url":source})) {
         return Some(json!({"error":reason}));
     }
-    Some(e.enqueue_resolved(Arc::new(track)))
+    Some(add.enqueue_resolved(&mut e, Arc::new(track)))
 }
 
 // A local rehearsal uses the same checks, widget events and queue priority,
@@ -569,29 +630,36 @@ pub async fn validate(inner: Shared, oid: String, text: String) -> Validation {
 }
 
 async fn check_request(inner: Shared, oid: Option<&str>, text: &str) -> Validation {
-    let (check, trace) = {
-        let mut e = inner.lock();
-        let trace = match oid {
-            Some(id) => e
-                .checking
-                .get(id)
-                .context(crate::i18n::text("Заказ отменён", "Request canceled"))?
-                .trace(),
-            None => None,
-        };
-        timing(trace, "validation_start");
-        let query = music::query(text, &e.s)?;
-        if let Some(reason) = store::banned(&e.s, &json!({"url":query})) {
-            anyhow::bail!(reason);
+    let trace = oid.and_then(|id| inner.lock().checking.get(id).and_then(Entry::trace));
+    let active = |e: &Engine| oid.is_none_or(|id| e.checking.contains_key(id));
+    timing(trace, "validation_start");
+    // A route change retires the shared lookup. Retry only live
+    // reservations within the same overall timeout, in FIFO order.
+    let lookup = async {
+        loop {
+            let check = {
+                let mut e = inner.lock();
+                anyhow::ensure!(
+                    active(&e),
+                    crate::i18n::text("Заказ отменён", "Request canceled")
+                );
+                let query = music::query(text, &e.s)?;
+                if let Some(reason) = store::banned(&e.s, &json!({"url":query})) {
+                    anyhow::bail!(reason);
+                }
+                if let Some(repeat) = e.repeat(&query, text) {
+                    timing(trace, "repeat_hit");
+                    return Ok(repeat);
+                }
+                e.check_for(query)
+            };
+            let current = |e: &Engine| active(e) && e.proxy_revision == check.revision;
+            let work = music::URGENT.scope(trace, check.lookup(text));
+            if let Some(result) = Engine::while_current(&inner, current, work).await {
+                return result;
+            }
         }
-        if let Some(repeat) = e.repeat(&query, text) {
-            timing(trace, "repeat_hit");
-            timing(trace, "validation_end");
-            return Ok(repeat);
-        }
-        (e.check_for(query), trace)
     };
-    let lookup = music::URGENT.scope(trace, check.lookup(text));
     let result = tokio::time::timeout(VALIDATION_BUDGET, lookup).await;
     timing(trace, "validation_end");
     result.context(crate::i18n::text(
@@ -711,6 +779,143 @@ mod tests {
         assert_eq!(hub.local(&auth, &data).unwrap()["duplicate"], true);
     }
 
+    fn watch_track(url: &str) -> Track {
+        Track {
+            initial: None,
+            secondary: None,
+            checked: Instant::now(),
+            meta: json!({"url":url,"title":"Manual"}),
+            site: "youtube.com".into(),
+            audio: music::Stream {
+                url: "https://cdn.test/a".into(),
+                headers: String::new(),
+            },
+            video: None,
+            proxy: String::new(),
+        }
+    }
+
+    #[tokio::test]
+    async fn manual_watch_priority_follows_the_click_instead_of_the_lookup() {
+        for added_first in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let (app, _) = crate::App::new(dir.path());
+            let url = "https://youtu.be/fixture0004";
+            let pid = {
+                let mut e = app.inner.lock();
+                let pid = e.lib.active.clone();
+                let song = |n| json!({"title":n,"url":format!("https://example.com/{n}")});
+                e.lib.add(&pid, vec![song("A"), song("B"), song("C")]);
+                if !added_first {
+                    e.play_at(&pid, 1);
+                }
+                pid
+            };
+            let ready = Notify::new();
+            let add = ManualAdd::new(&app.inner);
+            let work = queue_video_with(&add, &app.inner, url, async |_, _| {
+                ready.notified().await;
+                Ok(watch_track(url))
+            });
+            tokio::pin!(work);
+            assert!(futures_util::poll!(&mut work).is_pending());
+            if added_first {
+                app.inner.lock().play_at(&pid, 1);
+            }
+            ready.notify_one();
+            assert_eq!(work.await, Some(json!({})));
+            let mut e = app.inner.lock();
+            let expected = if added_first { "C" } else { "Manual" };
+            assert_eq!(e.lookahead()[0].meta["title"], expected);
+            let held = e.orders[0].id;
+            assert_eq!(e.deferred.contains(&held), added_first);
+            let current = e.current.as_ref().unwrap().id;
+            let skip = json!({"cmd":"skip","instance":e.instance,"eid":current});
+            assert_eq!(e.command(&skip), Some(json!({})));
+            e.take_next();
+            assert_eq!(e.current.as_ref().unwrap().meta["title"], expected);
+            if added_first {
+                assert!(e.play_now(held));
+                assert_eq!(e.current.as_ref().unwrap().url(), url);
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn terminal_watch_failures_do_not_fall_through_to_a_second_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::App::new(dir.path());
+        let url = "https://youtu.be/fixture0003";
+        for error in [
+            anyhow::Error::from(music::Issue::Restricted),
+            music::Issue::ProxyAuth.into(),
+            music::Issue::Login.into(),
+            music::Issue::RateLimit.into(),
+            music::YoutubeVerification.into(),
+            music::Unavailable("unavailable".into()).into(),
+        ] {
+            let message = error.to_string();
+            let reply = queue_video_with(
+                &ManualAdd::new(&app.inner),
+                &app.inner,
+                url,
+                async move |_, _| Err(error),
+            )
+            .await;
+            assert_eq!(reply.unwrap()["error"], message);
+        }
+        let missing_format = queue_video_with(
+            &ManualAdd::new(&app.inner),
+            &app.inner,
+            url,
+            async |_, _| Err(music::Issue::Format.into()),
+        )
+        .await;
+        assert!(missing_format.is_none());
+        let mismatch = queue_video_with(
+            &ManualAdd::new(&app.inner),
+            &app.inner,
+            url,
+            async |_, _| Ok(watch_track("https://youtu.be/fixture0088")),
+        )
+        .await;
+        assert_eq!(
+            mismatch.unwrap()["error"],
+            music::Issue::Missing.to_string()
+        );
+        assert!(app.inner.lock().orders.is_empty());
+    }
+
+    #[tokio::test]
+    async fn returning_to_the_previous_route_drops_the_old_watch_lookup() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::App::new(dir.path());
+        let ready = Notify::new();
+        let opened = Cell::new(false);
+        let add = ManualAdd::new(&app.inner);
+        let work = queue_video_with(
+            &add,
+            &app.inner,
+            "https://youtu.be/fixture0004",
+            async |_, _| {
+                ready.notified().await;
+                opened.set(true);
+                Err(music::Issue::Network.into())
+            },
+        );
+        tokio::pin!(work);
+        assert!(futures_util::poll!(&mut work).is_pending());
+        for route in ["http://127.0.0.1:8080", ""] {
+            let mut e = app.inner.lock();
+            e.s["music_proxy"] = json!(route);
+            e.refresh_route();
+        }
+        ready.notify_one();
+        assert!(work.await.unwrap()["error"].is_string());
+        assert!(!opened.get());
+        assert!(app.inner.lock().orders.is_empty());
+    }
+
     #[tokio::test]
     async fn manual_watch_link_reuses_a_saved_song_offline_and_enforces_the_stop_list() {
         use futures_util::FutureExt;
@@ -729,13 +934,14 @@ mod tests {
             );
         }
         let add = || {
-            queue_video(
-                &app.inner,
-                "https://youtu.be/abcdef12345?list=RDMMabcdef12345",
-            )
-            .now_or_never()
-            .unwrap()
-            .unwrap()
+            ManualAdd::new(&app.inner)
+                .queue_video(
+                    &app.inner,
+                    "https://youtu.be/abcdef12345?list=RDMMabcdef12345",
+                )
+                .now_or_never()
+                .unwrap()
+                .unwrap()
         };
         assert_eq!(add(), json!({}));
         {
@@ -768,8 +974,13 @@ mod tests {
             video: None,
             proxy: String::new(),
         });
-        let add = |page| queue_video(&app.inner, page).now_or_never().unwrap();
-        app.inner.lock().enqueue_resolved(t.clone());
+        let add = |page| {
+            ManualAdd::new(&app.inner)
+                .queue_video(&app.inner, page)
+                .now_or_never()
+                .unwrap()
+        };
+        ManualAdd::new(&app.inner).enqueue_resolved(&mut app.inner.lock(), t.clone());
         assert_eq!(add(link), Some(json!({})));
         {
             let mut e = app.inner.lock();
@@ -1020,6 +1231,49 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn concurrent_orders_abandon_the_old_route_without_dropping_the_viewer() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::App::new(dir.path());
+        let url = "https://youtu.be/abcdef12345";
+        let previous = {
+            let mut e = app.inner.lock();
+            e.received("one", "Alice", url);
+            e.received("two", "Bob", url);
+            e.check_for(url.into())
+        };
+        let hold = previous.result.get_or_init(std::future::pending);
+        tokio::pin!(hold);
+        assert!(futures_util::poll!(&mut hold).is_pending());
+        let one = validate(app.inner.clone(), "one".into(), url.into());
+        let two = validate(app.inner.clone(), "two".into(), url.into());
+        tokio::pin!(one, two);
+        assert!(futures_util::poll!(&mut one).is_pending());
+        assert!(futures_util::poll!(&mut two).is_pending());
+        let current = {
+            let mut e = app.inner.lock();
+            e.external_status("one", false);
+            for proxy in ["http://127.0.0.1:5000", ""] {
+                e.s["music_proxy"] = json!(proxy);
+                e.refresh_route();
+            }
+            e.check_for(url.into())
+        };
+        assert!(!Arc::ptr_eq(&previous, &current));
+        let meta = json!({"title":"Fresh","url":url,"duration":120});
+        assert!(current.result.set(Ok((meta, None))).is_ok());
+        let (cancelled, result) =
+            tokio::time::timeout(Duration::from_secs(1), async { tokio::join!(one, two) })
+                .await
+                .unwrap();
+        assert!(cancelled.is_err());
+        let mut e = app.inner.lock();
+        e.commit_order("two".into(), url.into(), result);
+        assert_eq!(e.orders.len(), 1);
+        assert_eq!(e.orders[0].meta["title"], "Fresh");
+        assert_eq!(e.orders[0].user, "Bob");
+    }
+
     #[test]
     fn reuse_requires_matching_rules_route_and_fresh_track() {
         let dir = tempfile::tempdir().unwrap();
@@ -1028,6 +1282,18 @@ mod tests {
         let url = "https://youtu.be/abcdef12345";
         let first = e.check_for(url.into());
         assert!(Arc::ptr_eq(&first, &e.check_for(url.into())));
+        assert!(Arc::ptr_eq(
+            &first,
+            &e.check_for("https://www.youtube.com/watch?v=abcdef12345".into())
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &e.check_for("https://youtu.be/abcdef12346".into())
+        ));
+        assert!(!Arc::ptr_eq(
+            &first,
+            &e.check_for("https://example.test/watch?v=abcdef12345".into())
+        ));
         e.s["music_min_likes"] = json!(1);
         assert!(!Arc::ptr_eq(&first, &e.check_for(url.into())));
         drop(first);
@@ -1066,5 +1332,17 @@ mod tests {
                 .is_ok()
         );
         assert!(e.repeat(url, url).is_none());
+
+        // The second result was ready before the first viewer, then the
+        // original route was restored while it was waiting for insertion.
+        let delayed = stream(Duration::from_secs(1));
+        for proxy in ["http://127.0.0.1:5000", ""] {
+            e.s["music_proxy"] = json!(proxy);
+            e.refresh_route();
+        }
+        let item = e.entry(Origin::Order("later".into()), meta.clone(), "b".into());
+        e.queue_validated(item, url, meta, Some(delayed));
+        assert!(e.orders.back().unwrap().matches_order("later"));
+        assert!(e.orders.back().unwrap().track().is_none());
     }
 }

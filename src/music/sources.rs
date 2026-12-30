@@ -68,6 +68,26 @@ pub(super) fn secondary(info: &Value, primary: &Value) -> Option<Secondary> {
     })
 }
 
+// Wait for both failures. A different stream may still succeed, but a
+// specific refusal must never disappear behind a retryable socket error.
+fn open_error(primary: anyhow::Error, alternate: anyhow::Error) -> anyhow::Error {
+    use super::Issue;
+    let priority = |error: &anyhow::Error| match error.downcast_ref::<Issue>() {
+        Some(Issue::ProxyAuth) => 6,
+        Some(Issue::Certificate) => 5,
+        Some(Issue::Dependency(_) | Issue::Proxy) => 4,
+        _ if !super::can_retry(error) => 3,
+        _ if Issue::youtube_audio(error).is_some() => 2,
+        _ if super::connection_lost(error) => 1,
+        _ => 0,
+    };
+    if priority(&alternate) > priority(&primary) {
+        alternate
+    } else {
+        primary
+    }
+}
+
 impl Track {
     pub fn streams(&self) -> (&Stream, Option<&Stream>) {
         match &self.secondary {
@@ -83,26 +103,43 @@ impl Track {
     // drops its kill-on-drop child. A fast error never beats valid audio.
     pub async fn fastest<'a, T, F: Future<Output = Result<T>>>(
         &'a self,
+        promotion: Option<tokio::sync::oneshot::Receiver<()>>,
         open: impl Fn(&'a Stream) -> F,
     ) -> Result<T> {
         let Some(other) = &self.secondary else {
             return open(&self.audio).await;
         };
-        let primary = open(&self.audio);
-        let alternate = open(&other.stream);
-        tokio::pin!(primary, alternate);
+        // A speculative CDN decoder can coexist with the recovery copy.
+        // Race a second rendition only when playback claims this start.
+        let preferred = promotion.is_some() && other.preferred.load(Ordering::Relaxed);
+        let (first, second) = if preferred {
+            (&other.stream, &self.audio)
+        } else {
+            (&self.audio, &other.stream)
+        };
+        let primary = open(first);
+        tokio::pin!(primary);
+        if let Some(promote) = promotion {
+            tokio::select! {
+                biased;
+                result = &mut primary => return result,
+                claimed = promote => claimed?,
+            }
+        }
+        let alternate = open(second);
+        tokio::pin!(alternate);
         let (won, result) = tokio::select! {
             biased;
             r = &mut primary => match r {
                 Ok(v) => (false, v),
-                Err(e) => (true, alternate.await.map_err(|_| e)?),
+                Err(e) => (true, alternate.await.map_err(|other| open_error(e, other))?),
             },
             r = &mut alternate => match r {
                 Ok(v) => (true, v),
-                Err(_) => (false, primary.await?),
+                Err(other) => (false, primary.await.map_err(|e| open_error(e, other))?),
             }
         };
-        other.preferred.store(won, Ordering::Relaxed);
+        other.preferred.store(won != preferred, Ordering::Relaxed);
         Ok(result)
     }
 }
@@ -143,11 +180,44 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn two_failures_preserve_the_actionable_error_in_either_order() {
+        use crate::music::Issue;
+        let track = parse_track(&info(), "").unwrap();
+        for issue in [
+            Issue::ProxyAuth,
+            Issue::Certificate,
+            Issue::Proxy,
+            Issue::YoutubeAudioRejected,
+        ] {
+            for primary in [false, true] {
+                for late in [false, true] {
+                    let error = track
+                        .fastest(None, |stream| async move {
+                            let specific = (stream.url == "https://one.test/a") == primary;
+                            if late == specific {
+                                tokio::task::yield_now().await;
+                            }
+                            Err::<(), _>(anyhow::Error::from(if specific {
+                                issue
+                            } else {
+                                Issue::Network
+                            }))
+                        })
+                        .await
+                        .unwrap_err();
+                    assert_eq!(error.downcast_ref::<Issue>(), Some(&issue));
+                    assert!(!crate::music::can_retry(&error));
+                }
+            }
+        }
+    }
+
+    #[tokio::test]
     async fn a_fast_error_cannot_win_and_the_cache_uses_the_winner() {
         let t = parse_track(&info(), "").unwrap();
         for winning in ["https://two.test/b", "https://one.test/a"] {
             let url = t
-                .fastest(|s| async move {
+                .fastest(None, |s| async move {
                     anyhow::ensure!(s.url == winning, "unavailable");
                     tokio::task::yield_now().await;
                     Ok(s.url.clone())
@@ -157,6 +227,56 @@ mod tests {
             assert_eq!(url, winning);
             assert_eq!(t.streams().0.url, winning);
         }
+    }
+
+    #[tokio::test]
+    async fn a_speculative_open_races_a_second_format_only_after_promotion() {
+        let track = parse_track(&info(), "").unwrap();
+        let calls = std::cell::RefCell::new(Vec::new());
+        let open = |stream: &Stream| {
+            let url = stream.url.clone();
+            calls.borrow_mut().push(url.clone());
+            async move {
+                if url.ends_with("/a") {
+                    std::future::pending::<()>().await;
+                }
+                Ok(url)
+            }
+        };
+        let (promote, start) = tokio::sync::oneshot::channel();
+        let pending = track.fastest(Some(start), open);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        assert_eq!(*calls.borrow(), ["https://one.test/a"]);
+        promote.send(()).unwrap();
+        assert_eq!(pending.await.unwrap(), "https://two.test/b");
+        assert_eq!(
+            *calls.borrow(),
+            ["https://one.test/a", "https://two.test/b"]
+        );
+        // Losing a stale standby is not a request for another rendition.
+        let cancelled = parse_track(&info(), "").unwrap();
+        let (stop, start) = tokio::sync::oneshot::channel();
+        let stale = cancelled.fastest(Some(start), open);
+        tokio::pin!(stale);
+        assert!(futures_util::poll!(&mut stale).is_pending());
+        drop(stop);
+        assert!(stale.await.is_err());
+        assert_eq!(calls.borrow().len(), 3);
+        // The known fast format alone suffices on a later standby.
+        let (_hold, start) = tokio::sync::oneshot::channel();
+        assert_eq!(
+            track.fastest(Some(start), open).await.unwrap(),
+            "https://two.test/b"
+        );
+        assert_eq!(calls.borrow().len(), 4);
+        // A failed speculation must also release its slot before promotion.
+        let (_hold, start) = tokio::sync::oneshot::channel();
+        let failure = track.fastest(Some(start), |_| async {
+            Err::<(), _>(super::super::Issue::RateLimit.into())
+        });
+        tokio::pin!(failure);
+        assert!(futures_util::poll!(&mut failure).is_ready());
     }
 
     #[tokio::test]

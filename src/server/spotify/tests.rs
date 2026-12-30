@@ -181,9 +181,8 @@ fn soundcloud_only_import_creates_a_separate_playlist_and_preserves_the_original
             &Destination::Playlist(pid.clone()),
             link,
             &route,
-            "My music",
-            vec![track],
-            true,
+            None,
+            ("My music".into(), vec![track], true, false),
         )
         .0
     };
@@ -196,6 +195,54 @@ fn soundcloud_only_import_creates_a_separate_playlist_and_preserves_the_original
     let new = e.lib.get(text(&result["pid"])).unwrap();
     assert_eq!(new.source, link);
     assert_eq!(new.tracks.as_slice(), [matched]);
+}
+
+#[tokio::test]
+async fn spotify_queue_priority_is_reserved_before_expansion_and_matching() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let server = Server::new(app);
+    let route = server.import_settings();
+    let input = json!({"url":"https://spoti.fi/fixture","queue":true});
+    let target = import_target(&server, &input, async |link| {
+        assert_eq!(link, "https://spoti.fi/fixture");
+        tokio::task::yield_now().await;
+        Some(("track".into(), ID.into()))
+    });
+    tokio::pin!(target);
+    assert!(futures_util::poll!(&mut target).is_pending());
+    {
+        let mut e = server.app.inner.lock();
+        let pid = e.lib.active.clone();
+        e.lib.add(
+            &pid,
+            vec![json!({"url":"https://example.com/A","title":"A"})],
+        );
+        e.command(&json!({"cmd":"pl_play","id":pid,"index":0}));
+    }
+    let save = |add| {
+        commit(
+            &server,
+            &Destination::Queue,
+            &format!("https://open.spotify.com/track/{ID}"),
+            &route,
+            Some(add),
+            ("Song".into(), vec![hit("Song", "Artist", 88)], false, false),
+        )
+        .0
+    };
+    let (_, _, earlier) = target.await.unwrap();
+    let later = import_target(&server, &input, async |_| Some(("track".into(), ID.into())))
+        .await
+        .unwrap()
+        .2;
+    assert_eq!(save(earlier.unwrap())["ok"], true);
+    assert_eq!(save(later.unwrap())["ok"], true);
+    let state = server.app.inner.lock().snapshot();
+    let rows = state["personal_queue"].as_array().unwrap();
+    assert_eq!(rows.len(), 2);
+    assert_ne!(rows[0]["deferred"], true);
+    assert_eq!(rows[1]["deferred"], true);
 }
 
 #[test]
@@ -215,9 +262,8 @@ fn playlist_commit_rechecks_sources_destination_and_blocks_in_match_order() {
             &Destination::Playlist(target.into()),
             &url,
             &route,
-            "My music",
-            rows,
-            true,
+            None,
+            ("My music".into(), rows, true, false),
         )
         .0
     };
@@ -263,9 +309,13 @@ fn explicit_targets_append_without_renaming_and_batch_choices_always_create() {
             dest,
             "https://open.spotify.com/collection/tracks",
             &route,
-            "Liked Songs",
-            vec![hit("One", "Artist", 88)],
-            true,
+            None,
+            (
+                "Liked Songs".into(),
+                vec![hit("One", "Artist", 88)],
+                true,
+                false,
+            ),
         )
         .0
     };

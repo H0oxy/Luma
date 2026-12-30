@@ -57,7 +57,7 @@ async fn upgrade_uses_saved_measurements_once_and_keeps_original_slots() {
     let rev = reopened.inner.lock().lib.rev;
     Engine::refresh_smart_mixes(reopened.inner.clone()).await;
     assert_eq!(reopened.inner.lock().lib.rev, rev);
-    lib.restore_order("1", "");
+    lib.restore_order("1", None);
     assert_eq!(titles(&lib, "1"), "CBAX");
     assert_eq!(lib.get("1").unwrap().pos, 0);
 }
@@ -286,6 +286,6 @@ async fn ranking_upgrade_preserves_imported_pairs_even_with_usable_local_profile
     let mut lib = Library::load(dir.path());
     assert_eq!(titles(&lib, "1"), "ABC");
     assert!(!lib.get("1").unwrap().needs_mix_refresh());
-    lib.restore_order("1", "");
+    lib.restore_order("1", None);
     assert_eq!(titles(&lib, "1"), "BCA");
 }

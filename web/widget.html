@@ -10,6 +10,32 @@
   html,body{height:100%;margin:0;background:transparent;overflow:hidden;font-family:"Segoe UI Variable Display","Segoe UI",system-ui,sans-serif;
     -webkit-font-smoothing:antialiased;color:#fff}
   body.hidpi{position:relative;zoom:2;height:50vh}
+  /* The desktop host scales the same viewer in logical coordinates. */
+  body.desktop{width:536px;position:relative;transform-origin:0 0;overflow:visible}
+  body.desktop #viewport{inset:10px 8px 10px}
+  body.desktop #themes{overflow:visible}
+  body.desktop #themes.jelly-halo{top:46px}
+  body.desktop.edit #viewport{bottom:62px}
+  /* The spring already animates the meter. Interpolating width between the
+     four clock ticks per second also keeps the entire desktop surface busy. */
+  body.desktop .live:not(.still) .bars i,body.desktop .track i{transition:none}
+  #desktop-tools{display:none}
+  .desktop.edit #desktop-tools{display:flex;position:absolute;bottom:8px;left:168px;
+    background:#101016f5;box-shadow:0 0 0 1px #ffffff30,0 2px 6px #0005;
+    border-radius:24px;color:#faf9ff;align-items:center}
+  #desktop-tools i{display:grid;place-items:center;width:40px;height:40px;position:relative}
+  #desktop-tools i::before{content:"";position:absolute;inset:4px;border-radius:50%}
+  #desktop-tools i.hover::before{background:#ffffff28}
+  #desktop-tools i[data-action="pause"]{color:#111019}
+  #desktop-tools i[data-action="pause"]::before{background:var(--tint)}
+  #desktop-tools i[data-action="pause"].hover::before{background:#fff}
+  #desktop-tools svg{width:18px;height:18px;position:relative;fill:currentColor}
+  #desktop-tools.paused .desktop-pause,#desktop-tools:not(.paused) .desktop-play{display:none}
+  #desktop-tools i[data-action="resize"]{position:absolute;left:324px;top:0}
+  #desktop-tools i[data-action="resize"]::before{background:#101016cc;inset:6px;border:1px solid #ffffff36}
+  #desktop-tools i[data-action="resize"].hover::before{background:#494554}
+  #desktop-idle{position:absolute;left:50%;bottom:54px;translate:-50% 0;white-space:nowrap;
+    padding:9px 16px;border-radius:20px;background:#101016ed;font-size:14px;font-weight:600}
   #viewport{position:absolute;inset:0;transform-origin:top left;--ax:50%;--ay:0%}
   #stage{position:absolute;inset:10px}
   #island{position:absolute;left:var(--ax);top:var(--ay);
@@ -287,6 +313,15 @@
   </div>
 </div>
 </div>
+<div id="desktop-tools" aria-hidden="true">
+  <span id="desktop-idle" hidden></span>
+  <i data-action="previous"><svg viewBox="0 0 24 24"><path d="M5 5h2v14H5zM19 5v14L8 12z"/></svg></i>
+  <i data-action="pause"><svg viewBox="0 0 24 24"><path class="desktop-pause" d="M6 4h4v16H6zM14 4h4v16h-4z"/><path class="desktop-play" d="M7 4v16l13-8z"/></svg></i>
+  <i data-action="next"><svg viewBox="0 0 24 24"><path d="M17 5h2v14h-2zM5 5v14l11-7z"/></svg></i>
+  <i data-action="lock"><svg viewBox="0 0 24 24"><path d="M6 10V8a6 6 0 0 1 12 0v2h1q2 0 2 2v8q0 2-2 2H5q-2 0-2-2v-8q0-2 2-2zm2 0h8V8a4 4 0 0 0-8 0zm3 4v4h2v-4z" fill-rule="evenodd"/></svg></i>
+  <i data-action="close"><svg viewBox="0 0 24 24"><path d="M5 5l14 14m0-14L5 19" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></i>
+  <i data-action="resize"><svg viewBox="0 0 24 24"><path d="M6 18L18 6m-5 12 5-5" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"/></svg></i>
+</div>
 <script src="/widget-themes.js"></script>
 <script>
 "use strict";
@@ -295,6 +330,28 @@ const text = (ru, en) => document.documentElement.lang === "en" ? en : ru;
 const I = $("island"), V = $("video");
 const density = location.search && new URLSearchParams(location.search).get("scale") === "2" ? 2 : 1;
 if (density===2) document.body.classList.add("hidpi");
+const desktop = !!location.search && new URLSearchParams(location.search).get("desktop") === "1";
+const desktopHost = desktop && window.chrome?.webview;
+let displayed, desktopReady = false;
+if (desktop) {
+  document.body.classList.add("desktop");
+  $("themes").setAttribute("data-desktop","");
+  function sizeDesktop() {
+    if (!(innerWidth > 0)) return;
+    const scale = innerWidth / 536;
+    document.body.style.height = innerHeight / scale + "px";
+    document.body.style.transform = "scale(" + scale + ")";
+  }
+  sizeDesktop();
+  addEventListener("resize", sizeDesktop);
+  desktopHost?.addEventListener("message", ({data}) => {
+    document.body.classList.toggle("edit", !data.locked);
+    document.body.style.opacity = String(data.opacity / 100);
+    for (const item of $("desktop-tools").querySelectorAll("i")) {
+      item.classList.toggle("hover", item.dataset.action === data.hover);
+    }
+  });
+}
 
 // OBS sends only the part of this source that survives cropping and canvas edges.
 let placement = null, lastLayout = "";
@@ -342,6 +399,17 @@ let state = "hidden", want = "hide", mode = null, eid = null, clipKey = null, fa
 let turnPending = false;
 let booted = false;  // виджет только что открыт (OBS перезагрузил источник): трек уже шёл — сразу капсула
 let hideTimer = 0, pauseTimer = 0, base = 0, at = 0, dur = 0, moving = false;
+let running = false, sleepTimer = 0, tickTimer, progressTimer, marqueeTimer, levelTimer;
+let obsVisible, obsActive, pageGone = false, obsExited = false;
+const frames = new Set();
+function nextFrame(fn) {
+  let id;
+  id = requestAnimationFrame(() => {
+    frames.delete(id);
+    if (running) fn();
+  });
+  if (id !== undefined) frames.add(id);
+}
 
 /* --- форма островка ---------------------------------------------------------------------------------- */
 function setState(s) {
@@ -349,7 +417,7 @@ function setState(s) {
   if (s === state) return;
   if (!themed && state === "hidden" && s !== "pill" && s !== "notice") {  // карточка заказа появляется сразу
     state = "pill"; I.dataset.state = "pill";
-    requestAnimationFrame(() => requestAnimationFrame(render));
+    nextFrame(() => nextFrame(render));
     return;
   }
   state = s; I.dataset.state = s;
@@ -377,6 +445,11 @@ function render() {  // want — что нужно по треку; новый �
   }
   placeWidget();
   renderTheme();
+  if (desktopReady && eid !== displayed) {
+    displayed = eid;
+    // The host accepts a displayed occurrence ID only. Controls stay native.
+    desktopHost?.postMessage(String(eid ?? 0));
+  }
 }
 /* --- бегущая строка ------------------------------------------------------------------------------- */
 // Длинное название проезжает один раз до конца и обратно: через 1,5 с после смены формы островка, потом раз в 15 с
@@ -408,10 +481,9 @@ document.addEventListener("animationend", e => {
   if (e.animationName === "mq") e.target.parentElement.classList.remove("run");
   if (e.animationName === "roll-light") I.classList.remove("turn");
 });
-setInterval(marqueeRun, 500);
 
 /* --- цвет и содержимое ----------------------------------------------------------------------------- */
-let tintVersion = 0, tintFrame = 0, palette;
+let tintVersion = 0, tintFrame = 0, tintImage, palette;
 function paintTint(rgb, top, artLevel) {
   palette = {rgb,top,artLevel};
   const v = rgb.map(Math.round).join(",");
@@ -446,16 +518,21 @@ function setTint(rgb, top, artLevel = .75, blend = false) {
   tintFrame = requestAnimationFrame(step);
 }
 function tint(src, keepPrevious = false) {  // цвет волны — самый «живой» цвет обложки, как у iOS
+  if (tintImage) {
+    tintImage.onload = tintImage.onerror = null;
+    tintImage.removeAttribute?.("src");
+    tintImage = null;
+  }
   const version = ++tintVersion;
   function fallback() {
     if (version === tintVersion) setTint([181, 156, 255], [240, 203, 255], .75, keepPrevious);
   }
   if (!src || !keepPrevious) fallback();
   if (!src) return;
-  const img = new Image();
-  img.crossOrigin = "anonymous";  // обложки YouTube и SoundCloud отдаются с CORS; нет — останется фиолетовый
-  img.onerror = fallback;
+  const img = tintImage = new Image();
+  img.onerror = () => { if (tintImage === img) tintImage = null; fallback(); };
   img.onload = () => {
+    if (tintImage === img) tintImage = null;
     if (version !== tintVersion) return;
     try {
       const c = document.createElement("canvas"); c.width = c.height = 16;
@@ -503,7 +580,15 @@ function showArtwork(src) {
 }
 function cancelArtwork() {
   clearTimeout(artTimer);
+  if (pendingArt?.removeAttribute) {
+    pendingArt.onload = pendingArt.onerror = null;
+    pendingArt.removeAttribute("src");
+  }
   pendingArt = null;
+}
+// If the shared artwork bundle failed to load, only relative assets are safe.
+function localArt(src) {
+  return src && /^(?!\/\/)[\w./-][\w ./-]*$/.test(src) ? src : "";
 }
 function loadArtwork(src) {
   cancelArtwork();
@@ -516,7 +601,8 @@ function loadArtwork(src) {
       cancelArtwork();
       if (entry.url?.startsWith("blob:")) {
         if (artwork !== entry.url) showArtwork(entry.url);
-      } else loadOriginal(src);
+      } else if (entry.url) loadOriginal(entry.url);
+      else showArtwork("");
     };
     pendingArt = entry;
     if (entry.url) display();
@@ -526,7 +612,9 @@ function loadArtwork(src) {
     }
     return;
   }
-  loadOriginal(src);
+  const asset = localArt(src);
+  if (asset) loadOriginal(asset);
+  else showArtwork("");
 }
 function loadOriginal(src) {
   if (artwork === src) return;
@@ -578,13 +666,13 @@ function fill(n) {
   I.classList.remove("order-only");
   $("glow").style.backgroundImage = "";
   if ((n.thumbnail || "") !== requestedArt || !n.thumbnail || (!artwork && !pendingArt)) loadArtwork(n.thumbnail);
-  requestAnimationFrame(marquees);
+  nextFrame(marquees);
 }
 
 /* --- события заказов ----------------------------------------------------------------------------- */
 const notices = [];
 const NEXT_NOTICE_MS = 900;
-let shownNotice = null, noticeTimer = 0, leaveTimer = 0, cursor = 0, events = null, recovering = false;
+let shownNotice = null, noticeTimer = 0, leaveTimer = 0, cursor = 0, events = null, recovery = null;
 let leaving = null;
 
 function clearNotices() {
@@ -623,9 +711,18 @@ function rollNotice() {
   ],{duration:280,delay:65,fill:"backwards",easing:"cubic-bezier(.16,.76,.22,1)"});
 }
 
+let noticeCover;
 function noticeArt(image, group) {
   const card = $("n-card"), cover = $("n-cover");
-  if (image && typeof Artwork !== "undefined") image = Artwork.get(image).url || image;
+  const entry = image && typeof Artwork !== "undefined" ? Artwork.get(image) : null;
+  if (entry && entry !== noticeCover && !entry.url) entry.done.then(() => {
+    if (entry === noticeCover && entry.url && !entry.closed && shownNotice) {
+      noticeContent(shownNotice);
+      renderTheme();
+    }
+  });
+  noticeCover = entry;
+  image = entry ? entry.url || "" : localArt(image);
   card.classList.toggle("n-stack", group);
   if (!image || cover.getAttribute("src") !== image) {
     card.classList.add("n-nothumb");
@@ -697,10 +794,10 @@ function notice(a) {
   else I.classList.remove("arrival");
   scheduleNotice(notices.length ? NEXT_NOTICE_MS : NOTICE_MS);
   render();
-  requestAnimationFrame(() => {
+  nextFrame(() => {
     marquees();
-    if (a.group) return;
-    requestAnimationFrame(() => {
+    if (desktop || a.group) return;
+    nextFrame(() => {
       if (shownNotice !== a || state !== "notice") return;
       fetch("/api/widget-shown", {
         method: "POST", headers: {"Content-Type":"application/json", "X-Luma":"1"},
@@ -710,11 +807,14 @@ function notice(a) {
   });
 }
 function preloadNotice(a) {
-  if (a.status !== "accepted" || !a.thumbnail || typeof Image === "undefined") return;
+  if (a.status !== "accepted" || !a.thumbnail) return;
   if (typeof Artwork !== "undefined") return Artwork.get(a.thumbnail);
-  const img = new Image();
-  img.decoding = "async";
-  img.src = a.thumbnail;
+  const asset = localArt(a.thumbnail);
+  if (asset && typeof Image !== "undefined") {
+    const img = new Image();
+    img.decoding = "async";
+    img.src = asset;
+  }
 }
 function dismissNotices(ids) {
   const removed = new Set(ids);
@@ -777,16 +877,23 @@ function connectOrders(seq) {
   events?.close(); events = null;
   cursor = seq;
   if (typeof EventSource === "undefined") return;
-  const source = events = new EventSource(`/api/orders?instance=${instance}&after=${cursor}&updates=true&stereo=true`);
+  const source = events = new EventSource(`/api/orders?instance=${instance}&after=${cursor}&updates=true&stereo=true` + (desktop ? "&desktop=true" : ""));
   source.onmessage = e => {
     if (source === events && e.lastEventId.startsWith(instance + ":")) receive(JSON.parse(e.data));
   };
   source.addEventListener("state", event => {
     if (source !== events) return;
-    const s = JSON.parse(event.data);
     lastPush = performance.now();
     poll?.abort(); poll = null;
-    applyState(s, true);
+    missed = 0;
+    if (event.data === lastState) {
+      // The decoder can stall with the same elapsed value. Keep the clock
+      // anchored to that value without parsing or repainting this snapshot.
+      if (moving) at = lastPush;
+      return;
+    }
+    applyState(JSON.parse(event.data), true);
+    if (source === events) lastState = event.data;
   });
   source.addEventListener("levels", event => {
     if (source !== events) return;
@@ -796,21 +903,23 @@ function connectOrders(seq) {
 }
 // Восстанавливаем пропуски во время переподключения EventSource или в старом браузере.
 async function recoverOrders() {
-  if (recovering) return;
-  recovering = true;
-  const controller = new AbortController();
+  if (recovery || !running) return;
+  const controller = recovery = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1500);
   try {
     const r = await fetch(`/api/orders?instance=${instance}&after=${cursor}&poll=true`, {signal: controller.signal});
     const batch = await r.json();
-    if (batch.instance === instance) batch.events.forEach(receive);
-  } catch {} finally { clearTimeout(timer); recovering = false; }
+    if (!controller.signal.aborted && batch.instance === instance) batch.events.forEach(receive);
+  } catch {} finally {
+    clearTimeout(timer);
+    if (recovery === controller) recovery = null;
+  }
 }
 
 /* --- клип ---------------------------------------------------------------------------------------- */
 const audioNow = () => base + (moving ? (performance.now() - at) / 1000 : 0);
 // Сравниваем миниатюры уже декодированных кадров. Отдельного запроса за видео нет.
-let probe = null, autoStart = 0, confirmedClip = null;
+let probe = null, autoStart = 0, confirmedClip = null, resumeMotion = null;
 function frameChanged(a, b) {
   // Убираем общий сдвиг яркости. Небольшой логотип и шум сжатия не считаем движением.
   let shift = 0;
@@ -879,7 +988,13 @@ function syncClip() {
     if (drift > 0) {
       const spare = Math.max(0,clipBufferAhead(time) - .65);
       rate += Math.min(1, spare, 3.2 * drift);
-    } else rate = Math.max(.65, 1 + 3.2 * drift);
+    } else {
+      // When the audio clock stalls, a non-seekable clip can run far
+      // ahead. Keep the usual correction up to 350 ms of lead, then
+      // ease the muted video down to quarter speed until audio catches up.
+      const excess = Math.max(0, -drift - .35);
+      rate = Math.max(.25, .65 - 2 * excess, 1 + 3.2 * drift);
+    }
   }
   if (V.playbackRate !== rate) V.playbackRate = rate;
 }
@@ -918,9 +1033,12 @@ V.addEventListener("error", failClip);
 V.addEventListener("ended", failClip);
 
 /* --- состояние Плеера ------------------------------------------------------------------------------- */
-let instance, poll = null, missed = 0, lastPush = -Infinity, lastLevels = -Infinity;
+let instance, poll = null, meterPoll = null, missed = 0, lastPush = -Infinity, lastLevels = -Infinity;
+let lastState = null;
 const liveUpdates = () => events?.readyState === 1 && performance.now() - lastPush < 950;
 function resetPlayer() {
+  lastState = null;
+  recovery?.abort(); recovery = null;
   clearTimeout(pauseTimer); pauseTimer = 0;
   cancelArtwork();
   requestedArt = "";
@@ -932,12 +1050,12 @@ function resetPlayer() {
 }
 
 async function tick() {
-  if (poll) return;
+  if (!running || poll) return;
   const controller = poll = new AbortController();
   const timer = setTimeout(() => controller.abort(), 1800);
   let s;
   try {
-    const response = await fetch("/api/widget-state", {cache: "no-store", signal: controller.signal});
+    const response = await fetch(desktop ? "/api/widget-state?desktop=true" : "/api/widget-state", {cache: "no-store", signal: controller.signal});
     if (!response.ok) throw new Error();
     s = await response.json();
   } catch {
@@ -950,18 +1068,42 @@ async function tick() {
   }
   if (!controller.signal.aborted) applyState(s, false);
 }
+function updateSong(n, animate) {
+  const changed = n.eid !== eid;
+  if (changed) {
+    if (themed && eid !== null && animate) themes.capture?.();
+    turnPending = eid !== null;
+    confirmedClip = null;
+    eid = n.eid;
+  }
+  if (changed || ["title","artist","playlist","user","kind"].some(k => trackText[k] !== n[k])) {
+    fill(n);
+  } else if ((n.thumbnail || "") !== requestedArt) loadArtwork(n.thumbnail);
+  return changed;
+}
 function applyState(s, pushed) {
   missed = 0;
-  I.classList.toggle("glass",s.widget_theme==="glass" && s.glass_active===true);
+  if (!pushed) lastState = null;
+  // The glass material and highlights are local CSS. Only OBS can refract its scene.
+  const glass = desktop || s.glass_active === true;
+  if (desktop) $("themes").classList.toggle("jelly-halo",s.widget_theme==="jelly");
+  I.classList.toggle("glass",s.widget_theme==="glass" && glass);
   I.classList.toggle("mist",s.widget_theme==="mist");
-  placement = s.canvas?.[density] || null;
+  placement = desktop ? null : s.canvas?.[density] || null;
   placeWidget();
   if (typeof Artwork !== "undefined") {
-    if (s.widget !== "off") Artwork.warm(s);
-    else if (mode !== "off") Artwork.warm({});
+    if (s.widget !== "off") {
+      if (Artwork.warm(s, true) === true) {
+        cancelArtwork();
+        requestedArt = null;
+        if (shownNotice) noticeContent(shownNotice);
+      }
+    } else if (mode !== "off") Artwork.warm({}, true);
   }
-  if (s.instance !== instance) {
-    resetPlayer(); instance = s.instance; failedClip = null;
+  if (s.instance !== instance || cursor === null) {
+    // Keep a still-video rejection across a scene switch in the same session.
+    if (s.instance !== instance) failedClip = resumeMotion = null;
+    resetPlayer(); instance = s.instance;
     connectOrders(s.orders_seq || 0);
   }
   const lang = s.lang === "en" ? "en" : "ru";
@@ -971,7 +1113,7 @@ function applyState(s, pushed) {
     // Keep the current track, notice deadline and visibility acknowledgement.
     if (eid != null) trackLabels(trackText);
     if (shownNotice) noticeContent(shownNotice);
-    requestAnimationFrame(marquees);
+    nextFrame(marquees);
   }
   I.classList.toggle("cover-motion", s.cover_transition !== false);
   if (s.widget_theme && !["island","glass","mist"].includes(s.widget_theme) && typeof WidgetThemes !== "undefined") {
@@ -980,19 +1122,39 @@ function applyState(s, pushed) {
       themes.tint(document.documentElement.style.getPropertyValue("--tint") || "#b59cff");
     }
   }
-  themed = themes?.select(s.widget_theme, s.glass_active === true) ?? false;
+  themed = themes?.select(s.widget_theme, glass) ?? false;
+  if (desktop) {
+    if (desktopTheme !== s.widget_theme) {
+      desktopTheme = s.widget_theme;
+      desktopWave = null;
+    }
+    const needed = s.widget_meter !== false;
+    if (meterEnabled !== needed) {
+      meterEnabled = needed;
+      clearTimeout(levelTimer);
+      meterPoll?.abort(); meterPoll = null;
+      resetBars();
+      if (needed) levelTimer = setTimeout(levels, 400);
+    }
+  }
   I.hidden = themed;
   I.classList.toggle("music-glow", s.music_glow === true);
   if (s.music_glow !== true) dimLights();
   const modeChanged = s.widget !== mode;
   if (modeChanged) {
     mode = s.widget;
-    confirmedClip = failedClip = null;
+    confirmedClip = failedClip = resumeMotion = null;
     stopClip();
     if (mode === "off") clearNotices();
   }
   if (!pushed && s.orders_seq > cursor) recoverOrders();
   const n = s.now;
+  if (desktop) {
+    desktopReady = Number.isInteger(s.instance) && typeof s.widget === "string";
+    $("desktop-tools").classList.toggle("paused", !!s.paused);
+    $("desktop-idle").hidden = !!n;
+    if (!n) $("desktop-idle").textContent = text("Luma · Нет трека", "Luma · No track");
+  }
   posterCards = n && mode !== "off" ? s.poster_cards || [] : [];
   I.classList.toggle("paused", !!s.paused && !!n && !n.playing);
   if (!n || mode === "off") {
@@ -1013,6 +1175,15 @@ function applyState(s, pushed) {
       return render();
     }
     stopClip();
+    if (desktop) {
+      // The toolbar must operate on the displayed entry, even mid-load.
+      // Hiding on pause is handled by closing the controller in the tray.
+      updateSong(n, s.cover_transition !== false);
+      base = n.elapsed; dur = n.duration;
+      want = mode === "cover" ? "expanded" : "compact";
+      render();
+      return updateClock();
+    }
     if (s.paused) {
       if (!pauseTimer) pauseTimer = setTimeout(() => { want = "hide"; render(); }, PAUSE_HIDE_MS);
       if (want !== "hide") want = "compact";
@@ -1022,28 +1193,23 @@ function applyState(s, pushed) {
     return render();
   }
   clearTimeout(pauseTimer); pauseTimer = 0;
-  const newTrack = n.eid !== eid;
-  if (newTrack) {  // новый трек — вместе с первым звуком: название и раскрытие одновременно
-    if (themed && eid !== null && s.cover_transition !== false) themes.capture?.();
-    turnPending = eid !== null;
-    confirmedClip = null;
-    eid = n.eid; fill(n);
-  } else if (["title","artist","playlist","user","kind"].some(k => trackText[k] !== n[k])) {
-    fill(n);
-  } else if ((n.thumbnail || "") !== requestedArt) loadArtwork(n.thumbnail);
+  const started = desktop && !moving;
+  const newTrack = updateSong(n, s.cover_transition !== false);
   base = n.elapsed; at = performance.now(); dur = n.duration; moving = true;
   I.classList.remove("still");
   const key = n.eid + ":" + n.session;  // перемотка или пауза — клип заново с нового места
   if (key !== meterKey) resetBars(key);
   // При перезагрузке OBS посреди трека учитываем уже прошедшее время.
   if (mode === "auto") {
-    if (newTrack || modeChanged) autoStart = Math.max(at, noticeUntil) - (booted ? 0 : n.elapsed * 1000);
+    if (newTrack || modeChanged || started) autoStart = Math.max(at, noticeUntil) - (booted && !started ? 0 : n.elapsed * 1000);
     expandUntil = autoStart + s.expand * 1000;
   }
-  const wantClip = (mode === "clip" || mode === "auto") && n.clip && failedClip !== key;
+  const wantClip = !desktop && (mode === "clip" || mode === "auto") && n.clip && failedClip !== key;
+  if (resumeMotion === key) confirmedClip = eid;
+  resumeMotion = null;
   if (!wantClip) { confirmedClip = null; if (clipKey) stopClip(); }
   else if (key !== clipKey) {
-    const still = confirmedClip === eid && clipStill();
+    const still = clipKey && confirmedClip === eid && clipStill();
     stopClip();
     if (still) V.setAttribute("poster", still);
     clipKey = key;
@@ -1060,6 +1226,7 @@ function applyState(s, pushed) {
 }
 
 function progress() {  // 4 раза в секунду, а не каждый кадр: полоса едет CSS-переходом
+  if (desktop && !moving) return;
   if (clipKey) syncClip();
   if (moving && mode === "auto") {
     sampleClip(performance.now());
@@ -1069,12 +1236,13 @@ function progress() {  // 4 раза в секунду, а не каждый к�
   updateClock();
 }
 function updateClock() {
-  if (themed && eid !== null) themes.progress(Math.min(dur || Infinity, audioNow()), dur);
+  if (themed && eid !== null) return themes.progress(Math.min(dur || Infinity, audioNow()), dur);
   if (eid === null || (state !== "expanded" && state !== "clip")) return;
   const el = Math.min(dur || Infinity, audioNow());
   $("fill").style.width = dur > 0 ? el / dur * 100 + "%" : "0";
-  $("el").textContent = fmt(el);
-  $("left").textContent = dur > 0 ? "−" + fmt(dur - el) : "";
+  const elapsed = fmt(el), left = dur > 0 ? "−" + fmt(dur - el) : "";
+  if ($("el").textContent !== elapsed) $("el").textContent = elapsed;
+  if ($("left").textContent !== left) $("left").textContent = left;
 }
 
 // Пять частотных диапазонов дают шесть точек волны в обоих размерах островка.
@@ -1100,34 +1268,39 @@ function pulseLights({left,right,low,high}) {
   halo.style.setProperty("--rx",(-30*high).toFixed(1)+"px");
 }
 const bars = [...document.querySelectorAll(".bars")].map(b => [...b.children]);
-const barsVisible = () => moving && state !== "hidden" && state !== "pill" && state !== "notice";
-let meterKey = null;
+const barsVisible = () => meterEnabled && moving && state !== "hidden" && state !== "pill" && state !== "notice";
+let meterKey = null, meterEnabled = true, desktopTheme, desktopWave = null;
 function resetBars(key = null) {
   dimLights();
   if (themed) themes.sound();
   meterKey = key;
+  desktopWave = null;
   meter.reset();
   if (!I.classList.contains("live")) return;
   I.classList.remove("live");
   MusicMeter.paint(bars);
 }
 async function levels() {  // резерв при разрыве EventSource
+  if (!running || !meterEnabled || meterPoll) return;
   if (liveUpdates() && performance.now() - lastLevels < 500 && barsVisible()) {
-    return setTimeout(levels, 400);
+    levelTimer = setTimeout(levels, 400);
+    return;
   }
   let lv = [];
   const seen = barsVisible();
-  const previous = lastLevels, key = meterKey;
+  const previous = lastLevels, key = meterKey, owner = instance;
   if (seen) {
-    const controller = new AbortController();
+    const controller = meterPoll = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 1000);
     try {
       const data = await (await fetch("/api/levels?stereo=true", {cache: "no-store", signal: controller.signal})).json();
       if (Array.isArray(data)) lv = data;
     } catch {} finally { clearTimeout(timeout); }
+    if (meterPoll !== controller) return;
+    meterPoll = null;
   }
-  if (seen && barsVisible() && key === meterKey && previous === lastLevels) drawLevels(lv);
-  setTimeout(levels, seen ? 33 : 400);
+  if (seen && barsVisible() && owner === instance && key === meterKey && previous === lastLevels) drawLevels(lv);
+  levelTimer = setTimeout(levels, seen ? 33 : 400);
 }
 function fade(low, high, value) {
   const t = Math.max(0, Math.min(1, (value - low) / (high - low)));
@@ -1139,9 +1312,74 @@ function drawLevels(lv, now = performance.now()) {
   I.classList.add("live");
   pulseLights(frame);
   const wave = frame.wave;
+  if (desktop && !desktopTheme?.startsWith("pulse") && desktopTheme !== "turntable") {
+    // Compare with the last paint so that slow movement accumulates. The
+    // Pulse trace has its own moving phase and Vinyl uses a rotating needle.
+    const travel = themed ? 37 : 28;
+    if (desktopWave && wave.every((v,i) => Math.abs(v - desktopWave[i]) * travel < .5)) return;
+    desktopWave = wave;
+  }
   if (themed) return themes.sound(wave);
   MusicMeter.paint(bars, wave);
 }
-setInterval(() => { if (!liveUpdates()) tick(); }, 300);
-tick(); setInterval(progress, 250); levels();
+// The OBS preview and program can use the same source. Only retire this
+// page's work, never the player, Bridge, or a separately mounted dock.
+function suspendWidget() {
+  clearTimeout(sleepTimer); sleepTimer = 0;
+  if (!running) return;
+  running = false;
+  clearInterval(tickTimer); clearInterval(progressTimer); clearInterval(marqueeTimer);
+  clearTimeout(levelTimer); clearTimeout(hideTimer); hideTimer = 0;
+  for (const id of frames) cancelAnimationFrame(id);
+  frames.clear();
+  events?.close(); events = null;
+  poll?.abort(); poll = null;
+  meterPoll?.abort(); meterPoll = null;
+  resumeMotion = mode === "auto" && confirmedClip === eid ? clipKey : null;
+  themed = turnPending = false;
+  resetPlayer();
+  cursor = null; missed = 0;
+  lastPush = lastLevels = -Infinity;
+  themes?.select("island");
+  I.classList.remove("arrival", "turn");
+  $("n-cover").removeAttribute("src");
+  $("glow").style.backgroundImage = "none";
+  if (typeof Artwork !== "undefined") Artwork.suspend?.();
+  cancelAnimationFrame(tintFrame);
+  for (const animation of document.getAnimations?.() || []) animation.cancel();
+  document.querySelectorAll(".mq.run").forEach(m => m.classList.remove("run"));
+  state = I.dataset.state = "hidden";
+  document.documentElement.style.display = "none";
+}
+function visibility() {
+  if (pageGone || obsExited) return suspendWidget();
+  const needed = obsVisible || obsActive ||
+    (!document.hidden && !(obsVisible === false && obsActive === false));
+  if (!needed) {
+    if (!running) document.documentElement.style.display = "none";
+    if (running && !sleepTimer) sleepTimer = setTimeout(suspendWidget, 2500);
+    return;
+  }
+  clearTimeout(sleepTimer); sleepTimer = 0;
+  if (running) return;
+  running = true;
+  document.documentElement.style.display = "";
+  tickTimer = setInterval(() => { if (!liveUpdates()) tick(); }, 300);
+  progressTimer = setInterval(progress, 250);
+  marqueeTimer = setInterval(marqueeRun, 500);
+  // A fresh compact snapshot supplies both the current position and the
+  // latest order cursor. Never replay a backlog from an invisible scene.
+  tick(); levels();
+}
+addEventListener("obsSourceVisibleChanged", e => {
+  if (typeof e.detail?.visible === "boolean") { obsVisible = e.detail.visible; visibility(); }
+});
+addEventListener("obsSourceActiveChanged", e => {
+  if (typeof e.detail?.active === "boolean") { obsActive = e.detail.active; visibility(); }
+});
+addEventListener("obsExit", () => { obsExited = true; visibility(); });
+addEventListener("pagehide", () => { pageGone = true; visibility(); });
+addEventListener("pageshow", () => { pageGone = false; visibility(); });
+document.addEventListener("visibilitychange", visibility);
+visibility();
 </script></body></html>

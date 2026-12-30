@@ -1027,6 +1027,25 @@ mod tests {
             .collect()
     }
     #[test]
+    fn tonal_evidence_distinguishes_the_overlap_from_the_surrounding_phrases() {
+        let old = tonal_wave(261.6256, 0);
+        let mut new = tonal_wave(277.1826, 1);
+        let plan = Plan::plain(8 * RATE).unwrap();
+        let split = 8 * RATE * FRAME;
+        new[split..].copy_from_slice(&old[split..]);
+        let inside = plan.tonal_evidence(&old, &new);
+        new.rotate_left(split);
+        let outside = plan.tonal_evidence(&old, &new);
+        assert!(inside.0.unwrap() > outside.0.unwrap() + 0.06);
+        assert!(outside.1.unwrap() > inside.1.unwrap());
+        // Silence in just one window must never count as a compatible key.
+        new[..split].fill(0);
+        assert_eq!(plan.tonal_evidence(&old, &new), (None, outside.1));
+        new[split..].fill(0);
+        assert_eq!(plan.tonal_evidence(&old, &new), (None, None));
+    }
+
+    #[test]
     fn unmetered_conflicting_harmony_can_exchange_without_claiming_sync() {
         let old = tonal_wave(261.6256, 0);
         let new = tonal_wave(277.1826, 1);

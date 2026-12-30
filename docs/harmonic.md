@@ -8,16 +8,18 @@ a playlist or updating track metadata keeps the job. Publication checks
 the URL sequence and applies the permutation to the latest rows so new
 titles and durations survive. Changing the sequence cancels publication.
 
-For lists longer than 50 tracks the panel offers a choice of scope.
-On a shorter list, choose **Limit analysis** to see the same options.
-Select the whole list, a track count or a time limit in hours. Fractional
-hours are allowed. The limit must include at least two tracks. Unknown
-durations use the average of known lengths, or four minutes when none
-are known.
+Smart mix uses saved measurements and available local files by default.
+With fewer than two usable tracks it keeps the original order. Playback
+can supply more measurements. For lists of up to 50 tracks choose
+**Limit analysis** to see the same scope controls as on longer lists.
+Choose all tracks, a track count or fractional hours. Include at least
+two tracks. Unknown lengths use the known average or four minutes.
 
-The preview shows the selected count and estimates the work still
-needed after checking saved measurements. The initial estimate uses
-2 to 12 seconds per new scan. During analysis the estimate follows
+The local estimate runs outside the playback lock. It separates deferred
+rows from new scans. **Include link analysis** shows how many additional
+recordings are eligible. It changes only the estimate until the user
+starts the mix. A new draft or a retry needs a fresh choice.
+The estimate starts at 2 to 12 seconds per new scan and then follows
 the measured rate. A failed estimate can be retried in the playlist.
 
 Only the selected prefix is analyzed and rearranged. Later rows keep
@@ -50,13 +52,21 @@ A restart test covers saved local profiles and restoration after upgrade.
 Each analyzed row can include `mix_bpm` (beats per minute), `mix_key`
 (Camelot code), `mix_intro` and `mix_outro` (seconds). Unknown measurements
 are omitted from storage. The dock distinguishes a measured zero seconds
-of quiet audio from a missing measurement (a dash). Tracks without useful
-measurements keep their relative order at the end. With fewer than two suitable tracks the list stays
-unchanged. The dock displays these fields only while the mix is on.
+of quiet audio from a missing measurement (a dash). Unmeasured tracks
+keep their relative order at the end. If moving or sorting songs adds
+an immediate repeat of a recording, keep the prior order instead. Check
+both the boundary of the selected prefix and the loop back to the start.
+Two links to the same recording still have distinct playback positions.
+With fewer than two suitable tracks the list stays unchanged. A cold
+YouTube list can still enable the monitor and keep its original slots.
+Toggle Smart mix again to rank newly learned profiles. The dock displays
+these fields only while the mix is on.
 
 ## Measurements
 
-- Prefer completed local cache files. Otherwise resolve the allowed page
+- Prefer completed local cache files. For YouTube, use stored profiles,
+  existing annotations or an available local file. Wait for normal
+  playback to teach missing profiles. For other sources resolve the allowed page
   through the configured music route as background work. Read the opening
   and closing 24 seconds as 8 kHz mono. Recordings up to 48 seconds need
   one pass. An unknown duration can leave the ending unavailable.
@@ -137,8 +147,22 @@ unchanged. The dock displays these fields only while the mix is on.
   Existing mixes are ranked from saved measurements once. At version 4, audio
   measurements remained unchanged. Version 5 enriches them on playback.
 
+  On an explicit sort the first join can change if the next few songs fit
+  better together. Compare up to seven movable tracks and their neighbor.
+  Keep the opening competitive and reject a higher peak or a worse wrap.
+  This ranking change leaves the saved version unchanged. Existing version
+  5 mixes stay in their chosen order until the user toggles the switch.
+
   Ordering never changes audio. At playback, [Smart crossfade](crossfade.md#automatic-transitions-on-rhythmic-material)
   can temporarily adjust the outgoing tempo using the decoded audio.
+
+Each sort memoizes directed pair scores for its immutable profile snapshot.
+The [bounded table](album-scaling.md#crossing-the-1024-row-boundary)
+holds up to 4 MiB. Larger lists keep the part that fits and compute
+remaining scores on demand. After ranking, a repeated artist can
+trade places only with a different known artist
+with identical measurements. A short forward search or one step back
+keeps the first row fixed and avoids introducing adjacent repeats.
 
 ## Resources and verification
 
@@ -159,14 +183,23 @@ keeps its slot until it exits even after cancellation. The loudness writer
 takes all permits so gain snapshots stay serialized. Playback does not take
 these permits. Each scan has a 40 second budget.
 
-The job updates profiles by original index as each scan completes.
-Cancellation preserves successful measurements for a restart.
+The job starts near the playing row of the active list. Repeated recordings
+with the same canonical ID and rounded duration share one scan. Playback
+keeps separate row identities. The job updates profiles by original index as
+each scan completes. The selected rows share one set of canonical keys
+for profile lookups, duplicate detection and ordering. Cancellation
+preserves successful results. On resume the worker reconciles them with
+measurements acquired during playback.
 
 Turning a completed mix off and back on used to rescan failed or silent
 rows because both permutations replaced the source array. One session
 marker per completed playlist now covers the original URL sequence,
-rounded durations, allowed sites and proxy. A match skips all media reads.
+rounded durations, measurement version, allowed sites and proxy. A match skips all media reads.
 The job reports all rows processed, orders the latest profiles and saves.
+A full permutation can be reused even when links are pending if source
+inputs, profiles, artist credits and row identities match. Read current
+titles and covers from the live rows. A single worker owns the cost matrix
+until its sort exits, even after cancellation.
 A regression with 14 measured rows and one silent WAV previously resumed
 at 93%. It now makes no second request, even after mixing another list.
 [Reopening an enabled mix](harmonic-tempo.md#reopening-a-saved-mix) restores its marker.
@@ -202,10 +235,11 @@ scanning and on completion or orderly exit. A failed write is retried.
 
 ## Reading remote recordings
 
-The native path uses Symphonia and a Rust Opus decoder. Direct files
-still require an allowed site. YouTube still uses yt-dlp for extraction,
-preferring an indexed HTTPS audio-only M4A rendition. Extraction can
-dominate the first scan, especially on slower connections.
+Only `scan_links: true` includes allowed links. YouTube stays local.
+A link estimate carries `library_rev` so the dock can refresh an older view before enabling Start.
+Start echoes `link_plan` for the ordered URLs and row IDs. Changed rows reset to a local estimate.
+`saved_only: true` takes precedence and skips all decoders. Native analysis uses Symphonia
+and a Rust Opus decoder. See [album measurements](album-mix.md) for lookup budgets.
 
 The job reuses HTTP connections on the configured route. Known long
 recordings can fetch both ends concurrently. Each edge is capped at

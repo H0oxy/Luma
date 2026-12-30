@@ -143,3 +143,24 @@ Each result includes the SHA-256 of both PCM channels together, the marker frame
 The low-frequency check compares the channel average (L+R)/2 with the average stereo power at 25–130 Hz in consecutive 100 ms blocks. It only counts blocks above −42 dBFS. A channel fold can lose bass already present in the original production. A WAV alone cannot distinguish that from an interaction between songs. The separate source-aware diagnostic in the report uses both original recordings.
 
 This command reports Y minus X. Labels are blind. Use the saved key when computing candidate minus baseline. Use the same incoming event for both clips, even if an earlier entrance was restored. The start of overlap can mark two different musical events.
+
+## Reading saved transition summaries on December 29
+
+The evaluation protocol separates lightweight
+summaries from the single queue for rendering, builds, tests and model work.
+The local trial read the bass, lead and sweep ledgers plus the edge checks
+for 30 development pairs. The four JSON files totalled 174,532 bytes.
+Each batch repeated all four summaries 48 times in one prewarmed Python
+thread pool. All 384 passes returned the same sorted values. No audio,
+models or held-out pairs were opened.
+
+| Threads | Median wall time per batch | Median process CPU time | Median maximum sampled private memory |
+| --- | ---: | ---: | ---: |
+| 1 | 34.77 ms | 31.25 ms | 12.22 MiB |
+| 2 | 33.78 ms | 31.25 ms | 12.27 MiB |
+
+The order was 1, 2, 2, 1, 2, 1, 1, 2. Both configurations shared one
+logical CPU and the existing five percent machine limit. Processor time
+was quantized in 15.625 ms steps. The wall time difference was about
+0.021 ms per four-file pass. Keep the current scheduling. This small
+saving does not establish an end-to-end benefit for audio processing.

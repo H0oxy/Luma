@@ -75,6 +75,10 @@ async fn portable_with_bundled_tools() -> Result<()> {
     let root = extract_portable(dir.path()).await?;
     ensure!(root.join("luma.exe").is_file(), "missing luma.exe");
     ensure!(
+        root.join("tools/WebView2Loader.dll").is_file(),
+        "missing WebView2 SDK loader for the personal overlay"
+    );
+    ensure!(
         !dir.path().join("CP_Player").exists() && !root.join("CP_Player.exe").exists(),
         "legacy distribution files in the portable archive"
     );
@@ -148,7 +152,10 @@ async fn portable_with_bundled_tools() -> Result<()> {
         br#"{"access_token":"local-test"}"#,
     )?;
     drop(reserve);
+    let startup = std::time::Instant::now();
     let mut child = Command::new(root.join("luma.exe"))
+        .arg("--test-quiet-tray")
+        .env("LUMA_PORTABLE_TEST", "1")
         .current_dir(&root)
         .env("PATH", r"C:\Windows\System32;C:\Windows")
         .kill_on_drop(true)
@@ -171,6 +178,10 @@ async fn portable_with_bundled_tools() -> Result<()> {
     })
     .await
     .context("portable did not start")?;
+    println!(
+        "Portable first state response in {} ms",
+        startup.elapsed().as_millis()
+    );
     let icon = get("icon.png").send().await?.error_for_status()?;
     ensure!(icon.headers()["content-type"] == "image/png");
     ensure!(icon.bytes().await?.as_ref() == include_bytes!("../web/icon.png"));
@@ -330,6 +341,160 @@ async fn portable_with_bundled_tools() -> Result<()> {
     Ok(())
 }
 
+#[tokio::test]
+#[ignore = "Start a temporary copy without a tools folder. Loopback proxy only."]
+async fn portable_proxy_and_missing_tools() -> Result<()> {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = tempfile::tempdir()?;
+    let exe = if std::env::var_os("LUMA_PORTABLE_ZIP").is_some() {
+        extract_portable(dir.path()).await?.join("luma.exe")
+    } else {
+        PathBuf::from(env!("CARGO_BIN_EXE_luma"))
+    };
+    let root = dir.path().join("no-tools");
+    fs::create_dir(&root)?;
+    fs::copy(exe, root.join("luma.exe"))?;
+    let reserve = TcpListener::bind("127.0.0.1:0").await?;
+    let port = reserve.local_addr()?.port();
+    let base = format!("http://127.0.0.1:{port}");
+    let proxy = TcpListener::bind("127.0.0.1:0").await?;
+    let addr = proxy.local_addr()?;
+    fs::write(
+        root.join("player.json"),
+        json!({
+            "port":port, "language":"en","volume_self":0.0,"volume_stream":0.0,"obs_bridge":false,
+            "music_proxy":format!("http://example:private-test@{addr}")
+        })
+        .to_string(),
+    )?;
+    fs::write(
+        root.join("player_token.json"),
+        br#"{"access_token":"local-test"}"#,
+    )?;
+    fs::write(
+        root.join("playlists.json"),
+        json!({"active":"1","lists":[{"id":"1","name":"Fixture","tracks":[
+            {"url":format!("{base}/synthetic"),"title":"Keep this track"}
+        ]}]})
+        .to_string(),
+    )?;
+    drop(reserve);
+    let start = std::time::Instant::now();
+    let mut child = Command::new(root.join("luma.exe"))
+        .arg("--test-quiet-tray")
+        .env("LUMA_PORTABLE_TEST", "1")
+        .current_dir(&root)
+        .env("PATH", r"C:\Windows\System32;C:\Windows")
+        .kill_on_drop(true)
+        .spawn()?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(8))
+        .build()?;
+    let get = |path: &str| client.get(format!("{base}/api/{path}"));
+    let post = |path: &str, value: Value| {
+        client
+            .post(format!("{base}/api/{path}"))
+            .header("X-Luma", "1")
+            .header("Origin", &base)
+            .json(&value)
+    };
+    let settings = timeout(Duration::from_secs(8), async {
+        loop {
+            if let Ok(response) = get("settings").send().await {
+                break response.error_for_status()?.json::<Value>().await;
+            }
+            sleep(Duration::from_millis(40)).await;
+        }
+    })
+    .await??;
+    println!(
+        "Portable without helpers, first settings response in {} ms",
+        start.elapsed().as_millis()
+    );
+    ensure!(settings["proxy_auth"] == true && settings["music_proxy"] == format!("http://{addr}"));
+    ensure!(!settings.to_string().contains("private-test"));
+    let state = timeout(Duration::from_secs(8), async {
+        loop {
+            let state = get("state").send().await?.json::<Value>().await?;
+            if state["paused"] == true && state["notices"].to_string().contains("yt-dlp") {
+                break Ok::<_, anyhow::Error>(state);
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("Missing yt-dlp should leave the personal queue on hold")??;
+    ensure!(state["now"]["title"] == "Keep this track" && state["youtube_prompt"].is_null());
+    ensure!(!state.to_string().contains("private-test"));
+    ensure!(
+        timeout(Duration::from_millis(80), proxy.accept())
+            .await
+            .is_err()
+    );
+    let check = post(
+        "proxy",
+        json!({"action":"check","instance":settings["instance"],"revision":settings["proxy_revision"]}),
+    );
+    let mock = async {
+        let (mut io, _) = proxy.accept().await?;
+        let mut bytes = [0; 1024];
+        let size = io.read(&mut bytes).await?;
+        ensure!(bytes[..size].starts_with(b"CONNECT www.google.com:443 HTTP/1.1"));
+        io.write_all(
+            b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Private: private-test\r\n\r\n",
+        )
+        .await?;
+        Ok::<_, anyhow::Error>(())
+    };
+    let (result, sent) = timeout(Duration::from_secs(8), async {
+        tokio::join!(check.send(), mock)
+    })
+    .await?;
+    sent?;
+    let result = result?.error_for_status()?.json::<Value>().await?;
+    ensure!(result["status"] == "auth" && !result.to_string().contains("private-test"));
+    // Let the background scan finish. The next explicit retry can give a
+    // precise hint, with the same entry and no automatic proxy check.
+    sleep(Duration::from_millis(1850)).await;
+    let eid = &state["now"]["eid"];
+    post("cmd", json!({"cmd":"pause","eid":eid}))
+        .send()
+        .await?
+        .error_for_status()?;
+    timeout(Duration::from_secs(5), async {
+        loop {
+            let s = get("state").send().await?.json::<Value>().await?;
+            if s["paused"] == true && s["notices"].to_string().contains("yt-dlp is missing") {
+                ensure!(&s["now"]["eid"] == eid && s["youtube_prompt"].is_null());
+                break Ok::<_, anyhow::Error>(());
+            }
+            sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .context("Missing tool result was not used on retry")??;
+    ensure!(
+        timeout(Duration::from_millis(80), proxy.accept())
+            .await
+            .is_err()
+    );
+    close_tray(child.id().context("test process closed")?)?;
+    ensure!(
+        timeout(Duration::from_secs(5), child.wait())
+            .await??
+            .success()
+    );
+    let log = fs::read_to_string(root.join("player.log"))?;
+    ensure!(
+        !log.contains("private-test")
+            && !log.contains(".. Press")
+            && !log.contains("Proxy-Authorization")
+    );
+    Ok(())
+}
+
 fn synthetic_wav(hz: f32, seconds: u32) -> Vec<u8> {
     let count = 8000u32 * seconds;
     let mut wav = b"RIFF".to_vec();
@@ -426,6 +591,8 @@ async fn portable_active_graph_tracks_the_next_song() -> Result<()> {
     )?;
     drop(reserve);
     let mut child = Command::new(root.join("luma.exe"))
+        .arg("--test-quiet-tray")
+        .env("LUMA_PORTABLE_TEST", "1")
         .current_dir(&root)
         .env("PATH", r"C:\Windows\System32;C:\Windows")
         .kill_on_drop(true)

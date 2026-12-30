@@ -139,7 +139,11 @@ fn claim<'a>(slot: &'a Slot, page: &'a str) -> Result<Claim<'a>> {
 
 fn failure(err: anyhow::Error) -> Value {
     let msg = err.to_string();
-    let rate = msg.contains("429") || msg.to_lowercase().contains("too many requests");
+    let rate = matches!(
+        err.downcast_ref::<music::Issue>(),
+        Some(music::Issue::RateLimit)
+    ) || msg.contains("429")
+        || msg.to_lowercase().contains("too many requests");
     let restricted = rate || msg.contains("401") || msg.contains("403");
     let retryable = !restricted && music::connection_lost(&err);
     json!({"error":msg,"retryable":retryable,"rateLimited":rate,"restricted":restricted,"restart":err.is::<transfer::Restart>()})
@@ -234,45 +238,48 @@ async fn export(
         .into_temp_path();
     let mut cmd = media::ffmpeg();
     cmd.args(["-xerror", "-abort_on", "empty_output_stream"]);
-    let input = |cmd: &mut tokio::process::Command, stream: &music::Stream, index: usize| {
-        cmd.args(["-threads", "1"]);
-        if let Some(paths) = local {
+    let mut leases = Vec::new();
+    let mut input =
+        |cmd: &mut tokio::process::Command, stream: &music::Stream, index: usize| -> Result<()> {
+            cmd.args(["-threads", "1"]);
+            if let Some(paths) = local {
+                cmd.args([
+                    "-protocol_whitelist",
+                    "file",
+                    "-format_whitelist",
+                    "mov,matroska,webm,mp3,ogg,flac,wav,aac,aiff",
+                    "-i",
+                ])
+                .arg(&paths[index]);
+                return Ok(());
+            }
+            // HTTP reconnect resumes at the byte offset for seekable inputs.
+            // Do not restart a non-seekable stream or retry access denials.
             cmd.args([
-                "-protocol_whitelist",
-                "file",
-                "-format_whitelist",
-                "mov,matroska,webm,mp3,ogg,flac,wav,aac,aiff",
-                "-i",
-            ])
-            .arg(&paths[index]);
-            return;
-        }
-        // HTTP reconnect resumes at the byte offset for seekable inputs.
-        // Do not restart a non-seekable stream or retry access denials.
-        cmd.args([
-            "-reconnect",
-            "1",
-            "-reconnect_on_network_error",
-            "1",
-            "-reconnect_on_http_error",
-            "408,500,502,503,504",
-            "-reconnect_max_retries",
-            "2",
-            "-reconnect_delay_max",
-            "4",
-            "-reconnect_delay_total_max",
-            "8",
-        ]);
-        media::remote(cmd, stream, &track.proxy, 0.);
-    };
-    input(&mut cmd, &track.audio, 0);
+                "-reconnect",
+                "1",
+                "-reconnect_on_network_error",
+                "1",
+                "-reconnect_on_http_error",
+                "408,500,502,503,504",
+                "-reconnect_max_retries",
+                "2",
+                "-reconnect_delay_max",
+                "4",
+                "-reconnect_delay_total_max",
+                "8",
+            ]);
+            leases.extend(media::remote(cmd, stream, &track.proxy, 0.)?);
+            Ok(())
+        };
+    input(&mut cmd, &track.audio, 0)?;
     if video {
         let stream = track
             .video
             .as_ref()
             .context(i18n::text("Нет видео для MP4", "No video for MP4"))?;
         if stream.url != track.audio.url {
-            input(&mut cmd, stream, 1);
+            input(&mut cmd, stream, 1)?;
             cmd.args(["-map", "1:V:0"]);
         } else {
             cmd.args(["-map", "0:V:0"]);
@@ -295,10 +302,7 @@ async fn export(
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
-        .context(i18n::text(
-            "Не удалось запустить FFmpeg",
-            "Could not start FFmpeg",
-        ))?;
+        .map_err(|_| music::Issue::Dependency(music::helpers::Tool::Ffmpeg))?;
     let status = loop {
         tokio::select! {
             result=child.wait()=>break result?,
@@ -330,9 +334,14 @@ mod tests {
         assert!(claim(&slot, "different").is_ok());
         drop(first);
         assert!(claim(&slot, "page").is_ok());
-        let result = run(&slot, "test", async { anyhow::bail!("HTTP 429") })
+        assert_eq!(failure(anyhow::anyhow!("HTTP 429"))["rateLimited"], true);
+        let busy = failure(music::Issue::Busy.into());
+        assert_eq!(busy["rateLimited"], false);
+        assert_eq!(busy["retryable"], false);
+        let result = run(&slot, "test", async { Err(music::Issue::RateLimit.into()) })
             .await
             .0;
+        assert_eq!(result["restricted"], true);
         assert_eq!(result["limit"], 1);
         assert_eq!(result["rateLimited"], true);
         assert_eq!(

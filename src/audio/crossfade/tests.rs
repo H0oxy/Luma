@@ -1,6 +1,59 @@
 use super::*;
 
 #[test]
+fn tail_snapshot_keeps_wrapped_bytes_and_gain_while_both_devices_run() {
+    let p = Playback::new();
+    p.normalize_live(LiveGain::default());
+    p.require_stream();
+    let pcm: Vec<_> = (0..CAPACITY).map(|i| (i / 7) as u8).collect();
+    {
+        let mut b = p.buffers.lock();
+        b.mirror = Some(VecDeque::with_capacity(MAX_LAG));
+        b.pcm.extend(&pcm);
+        // The middle copy crosses the split, the last lies wholly in back.
+        b.pcm.drain(..CAPACITY / 2);
+        b.pcm.extend(&pcm[..CAPACITY / 2]);
+        assert!(!b.pcm.as_slices().1.is_empty());
+    }
+    let expected: Vec<_> = p.buffers.lock().pcm.iter().copied().collect();
+    let (tail, length, level) = p
+        .snapshot_tail(|| {
+            p.callback(441, false);
+            p.callback(441, true);
+        })
+        .unwrap();
+    assert_eq!(length, CAPACITY / FRAME);
+    assert_eq!(tail, expected);
+    assert!(p.played() > 0.);
+    assert_eq!(p.played(), p.heard());
+    let consumed = pcm_bytes(p.played());
+    assert!(p.buffers.lock().pcm.iter().eq(expected[consumed..].iter()));
+    assert_eq!(level.unwrap().apply([1000, -1000]), [1000, -1000]);
+}
+
+#[test]
+fn tail_snapshot_rejects_lost_frames_and_changes_to_the_decoded_end() {
+    for change in ["park", "trim", "growth", "overtake"] {
+        let p = Playback::new();
+        p.feed_stereo(CAPACITY / FRAME);
+        let tail = p.snapshot_tail(|| match change {
+            "park" => p.stop_output(),
+            "trim" => p.buffers.lock().pcm.truncate(CAPACITY - FRAME),
+            "growth" => p.feed_stereo(1),
+            _ => {
+                let mut b = p.buffers.lock();
+                b.pcm.clear();
+                b.frames = (CAPACITY / FRAME) as u64;
+            }
+        });
+        assert!(tail.is_none(), "{change}");
+    }
+    let p = Playback::new();
+    p.buffers.lock().pcm.extend([1, 2, 3]);
+    assert!(p.snapshot_tail(|| unreachable!()).is_none());
+}
+
+#[test]
 fn handing_off_during_play_keeps_the_gain_of_the_last_output_frame() {
     for mode in ["manual", "priority", "automatic"] {
         let p = Playback::new();
@@ -608,6 +661,23 @@ fn stream_overlap_requires_verified_permission_and_a_live_route() {
             .transfer_checked(&mut old, &mut new, &mut head.clone(), true)
             .is_none()
     );
+}
+
+#[test]
+fn consecutive_transitions_respect_the_first_join_and_its_recovery() {
+    let p = Playback::new();
+    let (seek, end) = (12., 20.);
+    assert!(p.free_tail(end - seek).is_infinite());
+    p.mock_mix_clock(1., 4., 0.);
+    p.buffers.lock().frames = RATE as u64;
+    let fits = |join| end - join <= p.free_tail(end - seek);
+    assert!(!fits(14.));
+    assert!(fits(16.) && fits(19.));
+    p.buffers.lock().fade.as_mut().unwrap().recovery = RATE;
+    assert!(!fits(16.) && fits(19.));
+    // Pausing resumes on a fresh output clock.
+    p.buffers.lock().frames = 0;
+    assert_eq!(p.free_tail(end - 13.), 3.);
 }
 
 #[test]

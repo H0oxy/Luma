@@ -54,6 +54,14 @@ impl TransitionGraph {
 }
 
 impl Plan {
+    #[cfg(test)]
+    pub(crate) fn tonal_evidence(&self, tail: &[u8], head: &[u8]) -> (Option<f32>, Option<f32>) {
+        (
+            analysis::dj::cue_harmony(self, tail, head),
+            analysis::dj::phrase_context(self, tail, head),
+        )
+    }
+
     pub(crate) fn graph_report(&self) -> Value {
         let mut report = Value::Object(
             self.info
@@ -166,6 +174,50 @@ impl Playback {
             .expect("the engine's live planner is never closed")
     }
 
+    // At decoder EOF the device can still consume the front of the queue.
+    // Keep the gain and first frame from one instant, then address the
+    // remaining bytes relative to the fixed end, even across a ring wrap.
+    fn snapshot_tail(
+        &self,
+        mut yield_device: impl FnMut(),
+    ) -> Option<(Vec<u8>, usize, Option<normalize::Level>)> {
+        let capacity = self.buffers.lock().pcm.len();
+        let mut tail = Vec::with_capacity(capacity);
+        let mut b = self.buffers.lock();
+        let len = b.pcm.len();
+        if len > capacity {
+            return None;
+        }
+        let end = b.frames as usize + len / FRAME;
+        let level = b.live_gain.as_ref().map(|g| g.0.lock().clone());
+        loop {
+            // Abandon an invalidated plan or a device that overtook the copy.
+            if b.parked
+                || !b.pcm.len().is_multiple_of(FRAME)
+                || b.frames as usize + b.pcm.len() / FRAME != end
+            {
+                return None;
+            }
+            let left = len - tail.len();
+            let start = b.pcm.len().checked_sub(left)?;
+            let n = left.min(256 * 1024);
+            let (front, back) = b.pcm.as_slices();
+            let offset = start.saturating_sub(front.len());
+            let front = &front[start.min(front.len())..];
+            let first = n.min(front.len());
+            tail.extend_from_slice(&front[..first]);
+            tail.extend_from_slice(&back[offset..offset + (n - first)]);
+            if n == left {
+                return Some((tail, end, level));
+            }
+            // Releasing and immediately reacquiring can starve the callback
+            // on a shared core. Only the planner yields, never the device.
+            drop(b);
+            yield_device();
+            b = self.buffers.lock();
+        }
+    }
+
     pub(crate) async fn plan_fade(
         &self,
         head: &[u8],
@@ -192,18 +244,7 @@ impl Playback {
         };
         let max_target = (max_target_seconds.max(0.) * RATE as f64) as usize;
         let max = ((seconds.min(f64::from(ceiling)) * RATE as f64) as usize).min(max_target);
-        let (tail, length, outgoing) = {
-            let b = self.buffers.lock();
-            if !b.pcm.len().is_multiple_of(FRAME) {
-                return None;
-            }
-            let mut tail = Vec::with_capacity(b.pcm.len());
-            let (a, c) = b.pcm.as_slices();
-            tail.extend_from_slice(a);
-            tail.extend_from_slice(c);
-            let level = b.live_gain.as_ref().map(|g| g.0.lock().clone());
-            (tail, b.frames as usize + b.pcm.len() / FRAME, level)
-        };
+        let (tail, length, outgoing) = self.snapshot_tail(std::thread::yield_now)?;
         let head = head.to_vec();
         let incoming = incoming.map(|g| g.0.lock().clone());
         let (mut plan, saved) = tokio::task::spawn_blocking(move || {
@@ -403,6 +444,7 @@ impl Plan {
     ) -> Option<Self> {
         let mut plan = Self::prepare_timing(tail, head, max, length, smart, hints, levels.clone())?;
         if smart {
+            plan.confirm_missed_padding(tail, head, hints);
             strategy::foreground_release(&mut plan, tail, head, &levels);
         }
         Some(plan)
@@ -454,18 +496,21 @@ impl Plan {
         strategy::focus_bass(&mut plan, tail, head, &levels);
         strategy::spectral_mix(&mut plan, tail, head, &levels);
         plan.record_envelope();
-        // A local pickup and a relative fade cut both need the natural
-        // ending if the mix expires. Verify both channels off the device
-        // thread before authorizing any removal from A.
+        Some(plan)
+    }
+
+    // The indexed search can replace the initial plan. Check the winning
+    // cut once, off the device thread, before authorizing a shorter drain.
+    fn confirm_missed_padding(&mut self, tail: &[u8], head: &[u8], hints: CueHints) {
         if hints.deep_entry
+            && !hints.preserve_edges
             && hints.reference.is_none()
-            && plan.leading > 0
-            && plan.leading * FRAME > hints.fallback_bytes(head, true)
+            && self.leading > 0
+            && self.leading * FRAME > hints.fallback_bytes(head, true)
         {
             let padding = ending::hidden_ending(tail, 15 * (RATE / 100) * FRAME).unwrap_or(0);
-            plan.missed_padding = Some(padding.min(plan.trailing));
+            self.missed_padding = Some(padding.min(self.trailing));
         }
-        Some(plan)
     }
 
     fn protected_fallback(tail: &[u8], head: &[u8], max: usize, length: usize) -> Option<Self> {
@@ -766,7 +811,15 @@ impl Plan {
             new.bridge = Some(crate::bridge::Sender::open()?);
         }
         if late > 0 {
-            self.info.as_object_mut()?.remove("plan_revision");
+            let report = self.info.as_object_mut()?;
+            report.remove("plan_revision");
+            // A has already played these frames. Its start on the live
+            // graph moves even when B keeps its entire opening.
+            if let Some(join) = report.get_mut("join")
+                && let Some(start) = join.as_f64()
+            {
+                *join = (start + late as f64 / RATE as f64).into();
+            }
         }
         // A substantial delay changes the represented audio window. Keep
         // the actual curves, but do not draw obsolete bars over them.

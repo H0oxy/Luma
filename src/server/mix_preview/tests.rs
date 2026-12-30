@@ -1,4 +1,5 @@
 use super::*;
+mod panel;
 use crate::{App, server::command};
 use axum::extract::State;
 
@@ -21,7 +22,7 @@ fn setup(dir: &std::path::Path, host: &str) -> (Server, Value) {
             "from":rows[0]["url"],"to":rows[1]["url"],"index":0,"auto":true
         });
         e.lib.add(&pid, rows.clone());
-        e.lib.apply_mix(&pid, rows, vec![0, 1, 2], "", false);
+        e.lib.apply_mix(&pid, rows, vec![0, 1, 2], None, false);
         req
     };
     (Server::new(app), req)
@@ -207,42 +208,72 @@ async fn graphs_are_read_only_and_an_explicit_click_consumes_the_warmed_pair() {
     eprintln!("warm click {:?}", now.elapsed());
     assert_eq!(played["ok"], true, "{}", played["error"]);
     assert_eq!(played["preview"], auto["preview"]);
-    let mut e = server.app.inner.lock();
-    assert_eq!(
-        e.current_track(played["eid"].as_u64().unwrap()).unwrap()["url"],
-        req["from"]
-    );
-    assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
-    assert!(server.previews.last.lock().is_none());
-    e.s["orders_first"] = true.into();
-    e.s["widget_theme"] = json!("deck");
-    let thumb = "https://example.test/manual.jpg";
-    let manual = json!({"title":"M","url":text(&req["from"]).replace("0.wav","manual.wav"),"duration":120,"thumbnail":thumb});
-    assert!(e.enqueue_manual(manual)["error"].is_null());
-    let pair = json!([{"request":false,"thumbnail":""},{"request":false,"thumbnail":thumb}]);
-    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
-    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
-    e.command(&json!({"cmd":"pause"}));
-    let prior = e.active_transition(true);
-    assert_eq!(prior["title_in"], "Song 1");
-    let url = text(&req["from"]).replace("0.wav", "request.wav");
-    let request = json!({"title":"R","url":url,"duration":120});
-    e.received("r", "Viewer", &url);
-    e.commit_order("r".into(), url, Ok((request, None)));
-    assert_eq!(e.order_count(), 1);
-    let after = e.active_transition(true);
-    assert_eq!(e.snapshot()["paused"], true);
-    assert_eq!(after["title_in"], "R");
-    assert_ne!(after["key"], prior["key"]);
-    assert!(after.get("preview").is_none());
-    assert_eq!(e.widget_snapshot()["poster_cards"][0]["request"], true);
-    assert_eq!(e.widget_snapshot()["poster_cards"][1]["thumbnail"], thumb);
-    assert!(e.pending_answers().is_empty());
-    e.external_status("r", false);
-    assert_eq!(e.active_transition(true)["title_in"], "Song 1");
-    assert_eq!(e.widget_snapshot()["poster_cards"], pair);
-    assert_eq!(e.snapshot()["personal_queue"][0]["title"], "M");
-    assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
+    {
+        let mut e = server.app.inner.lock();
+        assert_eq!(
+            e.current_track(played["eid"].as_u64().unwrap()).unwrap()["url"],
+            req["from"]
+        );
+        assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
+        assert!(server.previews.last.lock().is_none());
+        e.s["orders_first"] = true.into();
+        e.s["widget_theme"] = json!("deck");
+        let thumb = "https://example.test/manual.jpg";
+        let manual = json!({"title":"M","url":text(&req["from"]).replace("0.wav","manual.wav"),"duration":120,"thumbnail":thumb});
+        assert!(e.enqueue_manual(manual)["error"].is_null());
+        let pair = json!([{"request":false,"thumbnail":""},{"request":false,"thumbnail":thumb}]);
+        assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+        assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+        e.command(&json!({"cmd":"pause"}));
+        let prior = e.active_transition(true);
+        assert_eq!(prior["title_in"], "Song 1");
+        let url = text(&req["from"]).replace("0.wav", "request.wav");
+        let request = json!({"title":"R","url":url,"duration":120});
+        e.received("r", "Viewer", &url);
+        e.commit_order("r".into(), url, Ok((request, None)));
+        assert_eq!(e.order_count(), 1);
+        let after = e.active_transition(true);
+        assert_eq!(e.snapshot()["paused"], true);
+        assert_eq!(after["title_in"], "R");
+        assert_ne!(after["key"], prior["key"]);
+        assert!(after.get("preview").is_none());
+        assert_eq!(e.widget_snapshot()["poster_cards"][0]["request"], true);
+        assert_eq!(e.widget_snapshot()["poster_cards"][1]["thumbnail"], thumb);
+        assert!(e.pending_answers().is_empty());
+        e.external_status("r", false);
+        assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+        assert_eq!(e.widget_snapshot()["poster_cards"], pair);
+        assert_eq!(e.snapshot()["personal_queue"][0]["title"], "M");
+        assert_eq!(e.lib.get(text(&req["pid"])).unwrap().pos, 1);
+    }
+    // This click opens the two local files again. M predates the click,
+    // L is added by the user during it and must follow the selected pair.
+    let hold = server.previews.manual.acquire().await.unwrap();
+    let pending = show(&server, &req);
+    tokio::pin!(pending);
+    assert!(futures_util::poll!(&mut pending).is_pending());
+    let added =
+        json!({"title":"L","url":text(&req["from"]).replace("0.wav","later.wav"),"duration":120});
+    assert!(server.app.inner.lock().enqueue_manual(added)["error"].is_null());
+    drop(hold);
+    let result = pending.await.0;
+    assert_eq!(result["ok"], true, "{result}");
+    {
+        let mut e = server.app.inner.lock();
+        assert_eq!(e.active_transition(true)["title_in"], "Song 1");
+        let queue = &e.snapshot()["personal_queue"];
+        assert_eq!(queue[0]["title"], "L");
+        assert_ne!(queue[0]["deferred"], true);
+        assert_eq!(queue[1]["title"], "M");
+        assert_eq!(queue[1]["deferred"], true);
+        let next = json!({"cmd":"skip","instance":e.instance,"eid":result["eid"]});
+        assert_eq!(e.command(&next), Some(json!({})));
+        assert_eq!(e.snapshot()["now"]["url"], req["to"]);
+        assert_eq!(e.active_transition(true)["title_in"], "L");
+    }
+    let final_click = show(&server, &req).await.0;
+    assert_eq!(final_click["ok"], true, "{final_click}");
+    server.app.inner.lock().check_auto_resume_at_eof();
 }
 
 #[tokio::test]
@@ -269,7 +300,7 @@ async fn auto_on_main_output_hands_off_and_continues_beyond_the_graph() {
         let pid = text(&req["pid"]);
         let mut rows = e.lib.get(pid).unwrap().tracks.to_vec();
         rows[1]["duration"] = json!(46);
-        e.lib.apply_mix(pid, rows, vec![0, 1, 2], "", false);
+        e.lib.apply_mix(pid, rows, vec![0, 1, 2], None, false);
         e.command(&json!({"cmd":"pl_play","id":pid,"index":2}));
     }
     let worker = tokio::spawn(crate::engine::run(inner.clone()));
@@ -339,20 +370,76 @@ async fn auto_on_main_output_hands_off_and_continues_beyond_the_graph() {
 
 #[tokio::test]
 async fn superseded_click_cannot_replace_a_newer_selection() {
+    for cause in ["play", "route", "remove", "background"] {
+        let dir = tempfile::tempdir().unwrap();
+        let (server, mut req) = setup(dir.path(), "127.0.0.1");
+        req["cmd"] = "play_transition".into();
+        let hold = server.previews.manual.acquire().await.unwrap();
+        let inner = server.app.inner.clone();
+        let pending = show(&server, &req);
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        if cause == "background" {
+            let other = inner.lock().lib.create("Other", false, "");
+            let cmd = json!({"cmd":"pl_select","instance":req["instance"],"id":other});
+            let reply = command(State(server.clone()), Json(cmd)).await.unwrap().0;
+            assert_eq!(reply["ok"], true);
+        } else {
+            let mut e = inner.lock();
+            assert_eq!(e.snapshot()["paused"], true);
+            match cause {
+                "play" => {
+                    e.command(&json!({"cmd":"pl_play","index":2}));
+                }
+                "route" => {
+                    e.s["music_proxy"] = json!("http://127.0.0.1:8080");
+                    e.refresh_route();
+                }
+                _ => {
+                    e.lib
+                        .remove_row(text(&req["pid"]), text(&req["to"]), &req["to_row"]);
+                    e.wake();
+                }
+            }
+        }
+        // No synthetic click notification or release of the manual slot.
+        let reply = tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(reply["cancelled"], true, "{cause}: {reply}");
+        drop(hold);
+        if cause == "play" {
+            assert!(text(&inner.lock().snapshot()["now"]["url"]).ends_with("/2.wav"));
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_repeat_has_no_audition_and_does_not_pause_playback() {
     let dir = tempfile::tempdir().unwrap();
     let (server, mut req) = setup(dir.path(), "127.0.0.1");
-    req["cmd"] = "play_transition".into();
-    let hold = server.previews.manual.acquire().await.unwrap();
-    let inner = server.app.inner.clone();
-    let copy = server.clone();
-    let run = tokio::spawn(async move { show(&copy, &req).await.0 });
-    tokio::task::yield_now().await;
-    assert_eq!(inner.lock().snapshot()["paused"], true);
-    inner.lock().command(&json!({"cmd":"pl_play","index":2}));
-    server.previews.clicks.send_replace(());
-    drop(hold);
-    assert_eq!(run.await.unwrap()["ok"], false);
-    assert!(text(&inner.lock().snapshot()["now"]["url"]).ends_with("/2.wav"));
+    let before = {
+        let mut e = server.app.inner.lock();
+        let p = e.lib.import_list(text(&req["pid"])).unwrap();
+        let rows = Arc::make_mut(&mut p.tracks);
+        req["from_row"] = json!("left");
+        req["to_row"] = json!("right");
+        req["to"] = req["from"].clone();
+        rows[0]["row_id"] = req["from_row"].clone();
+        rows[1]["row_id"] = req["to_row"].clone();
+        rows[1]["url"] = req["to"].clone();
+        e.snapshot()["paused"].clone()
+    };
+    for cmd in ["mix_preview", "play_transition"] {
+        req["cmd"] = json!(cmd);
+        let reply = show(&server, &req).await.0;
+        assert!(
+            reply["error"].is_string() && reply["preview"].is_null(),
+            "{reply}"
+        );
+        assert_eq!(server.app.inner.lock().snapshot()["paused"], before);
+    }
 }
 
 #[tokio::test]

@@ -193,8 +193,8 @@ the dock at widths from 300 to 1300 pixels with simulated OBS and Twitch data.
 
 The player used to print the full extractor instructions, retry the same
 lookup and advance through several songs before pausing. Treat an explicit
-YouTube bot check as a session issue. Skip automatic retries, retain the
-existing SoundCloud match rules and keep the result out of the permanent
+YouTube bot check as a session issue. Skip automatic retries, check
+permitted alternatives and keep the result out of the permanent
 track failure cache. A cold YouTube start defers new YouTube preloads.
 If there is no replacement or pending viewer order, pause on the affected
 personal song, preserving the queue and position. Play tries it again.
@@ -206,7 +206,7 @@ its predecessor and retain the selection separately. Bind the retry to the
 player instance, entry and challenge. Recheck all three after the Windows
 picker and the lookup. A late reply cannot replace a newer selection.
 
-The bundled yt-dlp can use an explicitly chosen browser or a YouTube-only
+The bundled yt-dlp can use a [detected browser](bugs-music-sources.md) or a YouTube-only
 Netscape export selected in the native Windows picker. The browser option
 can read cookies for the whole profile. For a limited export, follow the
 [yt-dlp FAQ](https://github.com/yt-dlp/yt-dlp/wiki/FAQ#how-do-i-pass-cookies-to-yt-dlp).
@@ -216,7 +216,7 @@ helper diagnostics and private headers. Only a public or unlisted result
 for the exact canonical video is accepted. See the [account risk warning](https://github.com/yt-dlp/yt-dlp/wiki/Extractors#exporting-youtube-cookies).
 
 Permission is for one lookup by default. The optional session keeps a
-browser name or export path in memory. Disconnect under Music sources,
+browser selection or export path in memory. Disconnect under Music sources,
 change proxy, or exit Luma to clear it. Even with session permission, try
 guest access first. Preloads, analysis, searches and viewer requests never
 receive this permission.

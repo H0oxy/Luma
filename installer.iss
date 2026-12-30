@@ -12,6 +12,8 @@
 AppId={{3F1C9A52-7B4E-4E0D-A8C6-91D2E5B7F604}
 AppName=Luma
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}.0
+VersionInfoTextVersion={#AppVersion}
 AppPublisher=Luma
 DefaultDirName={localappdata}\Programs\Luma
 DefaultGroupName=Luma
@@ -47,6 +49,7 @@ Source: "{#SrcDir}\luma.exe"; DestDir: "{app}"; Flags: ignoreversion
 #include "build\rust-tools\yt-dlp-files.iss"
 Source: "{#SrcDir}\tools\ffmpeg.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
 Source: "{#SrcDir}\tools\deno.exe"; DestDir: "{app}\tools"; Flags: ignoreversion
+Source: "{#SrcDir}\tools\WebView2Loader.dll"; DestDir: "{app}\tools"; Flags: ignoreversion
 
 [Icons]
 Name: "{group}\Luma"; Filename: "{app}\luma.exe"

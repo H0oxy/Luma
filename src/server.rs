@@ -32,6 +32,7 @@ use crate::{App, audio, engine::Engine, music, store};
 mod download;
 mod jam;
 mod mix_preview;
+mod proxy;
 mod spotify;
 
 // A watch receiver can skip notifications. Keep the actual events together
@@ -39,6 +40,7 @@ mod spotify;
 pub struct OrderEvents {
     orders: watch::Sender<VecDeque<Value>>,
     state: watch::Sender<()>,
+    pub(crate) desktop_closed: watch::Sender<()>,
 }
 
 impl Default for OrderEvents {
@@ -46,6 +48,7 @@ impl Default for OrderEvents {
         Self {
             orders: watch::channel(VecDeque::new()).0,
             state: watch::channel(()).0,
+            desktop_closed: watch::channel(()).0,
         }
     }
 }
@@ -120,6 +123,7 @@ struct Search {
 #[derive(Clone)]
 struct Server {
     app: App,
+    meter: Arc<Mutex<MeterFrame>>,
     save_scheduled: Arc<AtomicBool>,
     searches: Arc<Mutex<VecDeque<Search>>>,
     download: download::Slot,
@@ -135,6 +139,7 @@ impl Server {
             spotify: spotify::State::restore(&app),
             previews: Default::default(),
             app,
+            meter: Arc::default(),
             save_scheduled: Arc::default(),
             searches: Arc::default(),
             download: Default::default(),
@@ -149,7 +154,13 @@ impl Server {
     }
 
     fn route(e: &Engine) -> Value {
-        json!({"music_proxy":e.s["music_proxy"], "music_sites":e.s["music_sites"]})
+        json!({"music_proxy":e.s["music_proxy"], "music_sites":e.s["music_sites"], "proxy_revision":e.proxy_revision})
+    }
+
+    fn current_route(e: &Engine, settings: &Value) -> bool {
+        settings["proxy_revision"] == e.proxy_revision
+            && settings["music_proxy"] == e.s["music_proxy"]
+            && settings["music_sites"] == e.s["music_sites"]
     }
 
     // Keep only the display records returned by this player's recent searches.
@@ -381,7 +392,11 @@ pub fn router(app: App) -> Router {
         .route("/api/state", get(state))
         .route(
             "/api/widget-state",
-            get(async |State(server): State<Server>| Json(snapshot(&server, true))),
+            get(
+                async |State(server): State<Server>, Query(view): Query<Cursor>| {
+                    Json(view.viewer().snapshot(&server))
+                },
+            ),
         )
         .route("/api/updates", get(updates))
         .route("/api/orders", get(orders))
@@ -401,6 +416,11 @@ pub fn router(app: App) -> Router {
             post(wrapped_png).layer(axum::extract::DefaultBodyLimit::max(6 * 1024 * 1024)),
         )
         .route("/api/settings", get(get_settings).post(post_settings))
+        .route("/api/proxy", post(proxy::action))
+        .route(
+            "/api/artwork",
+            post(artwork).layer(axum::extract::DefaultBodyLimit::max(16 * 1024)),
+        )
         .route("/api/cmd", post(command))
         .route("/api/youtube", post(youtube))
         .route("/clip", get(clip))
@@ -436,13 +456,24 @@ async fn guard(State(port): State<u64>, req: Request, next: Next) -> Result<Resp
             .any(|key| h.get(*key).is_some_and(|v| v == "1"));
         if !valid_origin
             || (write && !marked)
-            || (req.uri().path() == "/api/youtube" && !h.contains_key(header::ORIGIN))
+            || (matches!(
+                req.uri().path(),
+                "/api/youtube" | "/api/proxy" | "/api/artwork"
+            ) && !h.contains_key(header::ORIGIN))
         {
             return Err(StatusCode::FORBIDDEN);
         }
     }
     let panel = req.uri().path() == "/panel";
+    let viewer = panel || req.uri().path() == "/widget";
     let mut res = next.run(req).await;
+    if viewer {
+        // A missing script or failed image must never send a browser to the remote CDN.
+        res.headers_mut().insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static("img-src 'self' blob: data:"),
+        );
+    }
     if panel {
         res.headers_mut().insert(
             header::X_FRAME_OPTIONS,
@@ -454,6 +485,37 @@ async fn guard(State(port): State<u64>, req: Request, next: Next) -> Result<Resp
         header::HeaderValue::from_static("no-store"),
     );
     Ok(res)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ArtworkRequest {
+    url: String,
+}
+
+async fn artwork(
+    State(server): State<Server>,
+    Json(request): Json<ArtworkRequest>,
+) -> Result<Response, StatusCode> {
+    let cache = server.app.inner.lock().artwork.clone();
+    let Some((mime, bytes)) = cache.get(&request.url).await else {
+        if let Some(wait) = cache.retry_seconds(&request.url) {
+            return Ok((
+                StatusCode::TOO_MANY_REQUESTS,
+                [(header::RETRY_AFTER, wait.to_string())],
+            )
+                .into_response());
+        }
+        return Err(StatusCode::NOT_FOUND);
+    };
+    Ok((
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+        ],
+        bytes,
+    )
+        .into_response())
 }
 
 async fn state(State(server): State<Server>) -> Json<Value> {
@@ -480,17 +542,40 @@ fn snapshot(server: &Server, widget: bool) -> Value {
 }
 
 async fn updates(State(server): State<Server>, Query(query): Query<Cursor>) -> Response {
-    Sse::new(state_events(server, false, query.stereo)).into_response()
+    Sse::new(state_events(server, Audience::Dock, query.stereo)).into_response()
+}
+
+#[derive(Clone, Copy)]
+enum Audience {
+    Dock,
+    Obs,
+    Desktop,
+}
+
+impl Audience {
+    fn snapshot(self, server: &Server) -> Value {
+        match self {
+            Self::Dock => snapshot(server, false),
+            Self::Obs => snapshot(server, true),
+            Self::Desktop => {
+                let e = server.app.inner.lock();
+                let mut state = e.personal_snapshot();
+                state["orders_seq"] = json!(e.events.cursor());
+                state
+            }
+        }
+    }
 }
 
 // Keep one connection per page. Periodic snapshots correct the playback clock,
 // refresh metadata and detect a stalled device even without a control command.
 fn state_events(
     server: Server,
-    widget: bool,
+    audience: Audience,
     stereo: bool,
 ) -> impl futures_util::Stream<Item = Result<Event, Infallible>> {
     use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until};
+    let widget = !matches!(audience, Audience::Dock);
     let rx = server.app.inner.lock().events.state.subscribe();
     let sync = Duration::from_millis(if widget { 600 } else { 1000 });
     // Match a 60 Hz widget without queuing stale samples on a slow client.
@@ -509,9 +594,9 @@ fn state_events(
                     return Some((Ok(event), (server,rx,next,meters,timer)));
                 }
             }
-            let data = snapshot(&server, widget);
+            let data = audience.snapshot(&server);
             let show_meter = if widget {
-                data["widget"] != "off"
+                data["widget"] != "off" && data["widget_meter"] != false
             } else {
                 stereo
             };
@@ -533,6 +618,17 @@ struct Cursor {
     poll: bool,
     updates: bool,
     stereo: bool,
+    desktop: bool,
+}
+
+impl Cursor {
+    fn viewer(&self) -> Audience {
+        if self.desktop {
+            Audience::Desktop
+        } else {
+            Audience::Obs
+        }
+    }
 }
 
 async fn orders(
@@ -584,11 +680,19 @@ async fn orders(
     })
     .flatten();
     if query.updates {
-        return Sse::new(stream::select(
-            stream,
-            state_events(server, true, query.stereo),
-        ))
-        .into_response();
+        let closed = query
+            .desktop
+            .then(|| server.app.inner.lock().events.desktop_closed.subscribe());
+        let events = stream::select(stream, state_events(server, query.viewer(), query.stereo));
+        if let Some(mut closed) = closed {
+            // WebView2 can retain a socket while shutting down. Retire this
+            // subscription at controller close, independently of OBS or dock.
+            return Sse::new(events.take_until(async move {
+                let _ = closed.changed().await;
+            }))
+            .into_response();
+        }
+        return Sse::new(events).into_response();
     }
     Sse::new(stream)
         .keep_alive(KeepAlive::default())
@@ -614,14 +718,51 @@ async fn widget_shown(State(server): State<Server>, Json(data): Json<WidgetShown
     StatusCode::NO_CONTENT
 }
 
-fn meter_values(server: &Server, stereo: bool) -> Vec<f32> {
-    // Drop the engine lock before processing the sample window.
-    let meter = server.app.inner.lock().meter();
-    let mut values = meter.levels();
-    if !stereo {
-        values.truncate(5);
+#[derive(Default)]
+struct MeterFrame {
+    epoch: Option<Instant>,
+    key: Option<((u64, u64), u128)>,
+    stereo: Vec<f32>,
+}
+
+impl MeterFrame {
+    fn read(
+        &mut self,
+        now: Instant,
+        session: Option<(u64, u64)>,
+        stereo: bool,
+        sample: impl FnOnce() -> Vec<f32>,
+    ) -> Vec<f32> {
+        let Some(session) = session else {
+            self.key = None;
+            return vec![];
+        };
+        // Fixed slots avoid losing alternate frames to timer jitter. No timer
+        // or FFT runs on behalf of a client that has stopped requesting data.
+        let age = now.duration_since(*self.epoch.get_or_insert(now));
+        let key = (session, age.as_nanos() * 60 / 1_000_000_000);
+        if self.key != Some(key) {
+            self.stereo = sample();
+            self.key = Some(key);
+        }
+        let count = if stereo {
+            self.stereo.len()
+        } else {
+            self.stereo.len().min(5)
+        };
+        self.stereo[..count].to_vec()
     }
-    values
+}
+
+fn meter_values(server: &Server, stereo: bool) -> Vec<f32> {
+    // Serialize only readers. Neither the engine nor the output callback
+    // waits for a transform, even if several SSE streams tick together.
+    let mut frame = server.meter.lock();
+    let (session, meter) = {
+        let engine = server.app.inner.lock();
+        (engine.meter_session(), engine.meter())
+    };
+    frame.read(Instant::now(), session, stereo, || meter.levels())
 }
 
 async fn levels(State(server): State<Server>, Query(query): Query<Cursor>) -> Json<Vec<f32>> {
@@ -693,7 +834,6 @@ async fn get_settings(State(server): State<Server>) -> Json<Value> {
         "music_max_minutes",
         "music_sites",
         "donation_rules",
-        "music_proxy",
         "device_self",
         "device_stream",
         "orders_first",
@@ -707,6 +847,7 @@ async fn get_settings(State(server): State<Server>) -> Json<Value> {
     ] {
         out[k] = e.s[k].clone();
     }
+    proxy::describe(&mut out, &e);
     Json(out)
 }
 
@@ -748,12 +889,23 @@ fn restarted() -> &'static str {
 fn update_settings(e: &mut Engine, apply: impl FnOnce(&mut Value)) -> Json<Value> {
     let old = e.s.clone();
     apply(&mut e.s);
+    let proxy_changed = e.s["music_proxy"] != old["music_proxy"];
+    if proxy_changed {
+        e.s.as_object_mut().unwrap().remove("proxy_check");
+    }
     if let Err(err) = e.try_save_settings() {
         e.s = old;
         return error(format!("{err:#}"));
     }
     if e.s["language"] != old["language"] {
         crate::i18n::activate(&e.s);
+    }
+    if proxy_changed {
+        // Invalidate pending opens before acknowledging the save, even for A → B → A.
+        e.refresh_route();
+    }
+    if e.s["normalize"] != old["normalize"] {
+        e.invalidate_auto();
     }
     if store::MIX_KEYS.iter().any(|k| e.s[*k] != old[*k]) {
         e.ducker().configure(&e.s);
@@ -910,13 +1062,10 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
     }
     if let Some(v) = d.get("music_proxy") {
         let proxy = v.as_str().ok_or(StatusCode::BAD_REQUEST)?.trim();
-        if !proxy.is_empty()
-            && !(proxy.starts_with("http://")
-                && url::Url::parse(proxy).is_ok_and(|url| url.has_host()))
-        {
+        if !proxy.is_empty() && music::proxy::Route::parse(proxy).is_none() {
             return Ok(error(crate::i18n::text(
-                "Прокси — только http://хост:порт",
-                "Use the proxy format http://host:port",
+                "Введите адрес в формате http://хост:порт или https://хост:порт",
+                "Enter http://host:port or https://host:port",
             )));
         }
         changes.insert("music_proxy".into(), json!(proxy));
@@ -978,7 +1127,10 @@ async fn post_settings(State(server): State<Server>, Json(d): Json<Value>) -> Re
     }
     let mut e = server.app.inner.lock();
     let reconnect = changes.contains_key("obs_canvas") || changes.contains_key("obs_port");
-    let result = update_settings(&mut e, |s| s.as_object_mut().unwrap().extend(changes));
+    let mut result = update_settings(&mut e, |s| s.as_object_mut().unwrap().extend(changes));
+    if d.get("music_proxy").is_some() && result.0["ok"] == true {
+        proxy::describe(&mut result.0, &e);
+    }
     if d.get("donation_rules").is_some() && result.0["ok"] == true {
         server
             .app
@@ -1111,17 +1263,33 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
         if d["instance"] != app.inner.lock().instance {
             return Ok(error(restarted()));
         }
+        use crate::engine::MixSources;
+        let sources = if d["saved_only"] == true {
+            MixSources::Saved
+        } else if d["scan_links"] == true {
+            MixSources::Allowed
+        } else {
+            MixSources::Local
+        };
         let result = if cmd == "harmonic_start" {
             let expected = d["expected_total"]
                 .as_u64()
                 .and_then(|n| usize::try_from(n).ok());
-            Engine::harmonic_enable_scope(&app.inner, text(&d["pid"]), text(&d["scope"]), expected)
-                .await
+            Engine::harmonic_enable_scope(
+                &app.inner,
+                text(&d["pid"]),
+                text(&d["scope"]),
+                expected,
+                d.get("link_plan").map(|v| v.as_str().unwrap_or_default()),
+                sources,
+            )
+            .await
+        } else if cmd == "harmonic_plan" {
+            Engine::harmonic_plan(&app.inner, text(&d["pid"]), text(&d["scope"]), sources).await
         } else {
             let mut e = app.inner.lock();
             match cmd {
                 "harmonic_off" => e.harmonic_off(text(&d["pid"])),
-                "harmonic_plan" => e.harmonic_plan(text(&d["pid"]), text(&d["scope"])),
                 _ => e.harmonic_cancel(d["job"].as_u64().unwrap_or_default()),
             }
         };
@@ -1395,8 +1563,8 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
                     "This playlist was already deleted.",
                 )));
             }
-            e.lib.select(&pid);
-            e.wake();
+            server.previews.cancel_pending();
+            e.select_background(&pid);
         }
         "pl_create" => {
             result["pid"] = json!(e.lib.create(name, true, ""));
@@ -1485,6 +1653,13 @@ async fn command(State(server): State<Server>, Json(d): Json<Value>) -> Reply {
 async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
     let settings = server.import_settings();
     let proxy = text(&settings["music_proxy"]);
+    let valid = |e: &Engine| Server::current_route(e, &settings);
+    let changed = || {
+        error(crate::i18n::text(
+            "Источники музыки изменились. Повторите поиск",
+            "Music sources changed. Search again.",
+        ))
+    };
     if d["cmd"] == "pl_search" {
         let q = clean(&d["q"]);
         if q.is_empty() {
@@ -1496,9 +1671,12 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
                 "Enable YouTube in Music sources to search by title.",
             ));
         }
-        return match music::listing(&format!("ytsearch5:{q}"), proxy, false).await {
-            Ok((_, tracks, _, _)) => server.search_results(settings, tracks),
-            Err(err) => error(err),
+        let query = format!("ytsearch5:{q}");
+        let search = music::listing(&query, proxy, false);
+        return match Engine::while_current(&server.app.inner, valid, search).await {
+            Some(Ok((_, tracks, _, _))) => server.search_results(settings, tracks),
+            Some(Err(err)) => error(err),
+            None => changed(),
         };
     }
     let app = &server.app;
@@ -1518,7 +1696,7 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         let mut e = app.inner.lock();
         let Some(meta) = e
             .lib
-            .requested_row(text(id), source, &d["row_id"])
+            .requested_row(text(id), source, d.get("row_id"))
             .and_then(|index| e.lib.get(text(id))?.tracks.get(index))
             .filter(|t| t["url"] == source)
             .cloned()
@@ -1530,9 +1708,10 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
         };
         return response(e.enqueue_manual(meta));
     }
-    if queue
+    let add = queue.then(|| crate::engine::ManualAdd::new(&app.inner));
+    if let Some(add) = &add
         && d.get("search_id").is_none()
-        && let Some(result) = crate::engine::queue_video(&app.inner, source).await
+        && let Some(result) = add.queue_video(&app.inner, source).await
     {
         return response(result);
     }
@@ -1547,24 +1726,36 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
     }
     let track = match server.selected_track(&d["search_id"], source, &settings) {
         Some(track) => Some(track),
-        None if queue && d.get("search_id").is_some() => {
+        None if d.get("search_id").is_some() => {
             return error(crate::i18n::text(
                 "Результат устарел. Повторите поиск",
                 "This result expired. Search again.",
             ));
         }
-        None => music::direct::metadata_for_file(source, &settings).await,
+        None if music::direct::format(source).is_some() => {
+            let probe = music::direct::metadata_for_file(source, &settings);
+            let Some(meta) = Engine::while_current(&app.inner, valid, probe).await else {
+                return changed();
+            };
+            meta
+        }
+        None => None,
     };
     let items = if let Some(meta) = track {
         (String::new(), vec![meta], false, false)
     } else {
-        match music::listing(source, proxy, queue).await {
-            Ok(items) => items,
-            Err(err) => return error(err),
+        let lookup = music::listing(source, proxy, queue);
+        match Engine::while_current(&app.inner, valid, lookup).await {
+            Some(Ok(items)) => items,
+            Some(Err(err)) => return error(err),
+            None => return changed(),
         }
     };
     // Check both the submitted link and resolved tracks after a slow import.
     let current = server.import_settings();
+    if current != settings {
+        return changed();
+    }
     if let Err(err) = music::allow(source, &current) {
         return error(err);
     }
@@ -1573,7 +1764,7 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
             return error(err);
         }
     }
-    if queue {
+    if let Some(add) = add {
         let (_, mut tracks, many, truncated) = items;
         if many || truncated || tracks.len() != 1 {
             return error(crate::i18n::text(
@@ -1582,12 +1773,15 @@ async fn import(server: &Server, d: &Value, pid: &str) -> Json<Value> {
             ));
         }
         let mut e = app.inner.lock();
+        if !valid(&e) {
+            return changed();
+        }
         if source != tracks[0]["url"]
             && let Some(reason) = store::banned(&e.s, &json!({"url":source}))
         {
             return error(reason);
         }
-        return response(e.enqueue_manual(tracks.pop().unwrap()));
+        return response(add.enqueue(&mut e, tracks.pop().unwrap()));
     }
     if items.2 && !items.1.is_empty() {
         return spotify::direct(server, pid, source, current, items);
@@ -1614,10 +1808,7 @@ fn save_listing(
 ) -> Json<Value> {
     let found = tracks.len();
     let mut e = app.inner.lock();
-    if (source.starts_with("https://open.spotify.com/")
-        || source.starts_with("https://music.yandex.ru/"))
-        && Server::route(&e) != settings
-    {
+    if !Server::current_route(&e, &settings) {
         return error(crate::i18n::text(
             "Источники музыки изменились. Повторите импорт",
             "Music sources changed. Import again.",
@@ -1704,16 +1895,25 @@ async fn fill_one(
     // the global yt-dlp pool and recheck the playlist after waiting.
     static SLOTS: Semaphore = Semaphore::const_new(BACKGROUND_LIMIT);
     let _slot = SLOTS.acquire().await.ok()?;
+    let (index, settings) = pending_metadata(app, pid, index, &url)?;
+    let valid = |e: &Engine| {
+        Server::current_route(e, &settings)
+            && e.lib
+                .get(pid)
+                .and_then(|list| list.pending_index(index, &url))
+                .is_some()
+    };
+    // A cancelled direct probe must never fall through to a catalogue
+    // request. The row or the route can disappear during either wait.
     if music::direct::format(&url).is_some() {
-        let (index, settings) = pending_metadata(app, pid, index, &url)?;
-        if let Some(meta) = music::direct::metadata_for_file(&url, &settings).await {
+        let probe = music::direct::metadata_for_file(&url, &settings);
+        if let Some(meta) = Engine::while_current(&app.inner, valid, probe).await? {
             return Some((index, url, meta));
         }
     }
-    // Both the slot wait and an unsuccessful file probe can span a route change.
-    let (index, settings) = pending_metadata(app, pid, index, &url)?;
-    let meta = music::meta(&url, text(&settings["music_proxy"]))
-        .await
+    let lookup = music::meta(&url, text(&settings["music_proxy"]));
+    let meta = Engine::while_current(&app.inner, valid, lookup)
+        .await?
         .ok()?;
     Some((index, url, meta))
 }
@@ -1783,11 +1983,8 @@ async fn clip(State(server): State<Server>, Query(q): Query<Clip>) -> Result<Res
     if !q.t.is_finite() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let mut child = server
-        .app
-        .inner
-        .lock()
-        .clip(q.eid, q.t.max(0.))
+    let mut child = Engine::clip(&server.app.inner, q.eid, q.t.max(0.))
+        .await
         .ok_or(StatusCode::NOT_FOUND)?;
     let stdout = child
         .stdout
@@ -1806,10 +2003,46 @@ async fn clip(State(server): State<Server>, Query(q): Query<Clip>) -> Result<Res
 }
 
 #[cfg(test)]
+pub(crate) use tests::{json_response, post_request};
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use axum::body::to_bytes;
     use tower::ServiceExt;
+
+    #[test]
+    fn meter_shares_full_frames_across_clients_and_invalidates_on_pause_and_seek() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let widget = Server::new(app);
+        let dock = widget.clone();
+        let start = Instant::now();
+        let mut calls = 0;
+        let mut read = |client: &Server, ms, session, stereo| {
+            client
+                .meter
+                .lock()
+                .read(start + Duration::from_millis(ms), session, stereo, || {
+                    calls += 1;
+                    vec![calls as f32; 7]
+                })
+        };
+        assert!(read(&widget, 0, None, true).is_empty());
+        assert_eq!(read(&dock, 0, Some((1, 1)), false), [1.; 5]);
+        assert_eq!(read(&widget, 16, Some((1, 1)), true), [1.; 7]);
+        assert_eq!(read(&widget, 17, Some((1, 1)), true), [2.; 7]);
+        assert_eq!(read(&dock, 17, Some((1, 2)), false), [3.; 5]);
+        assert!(read(&widget, 18, None, true).is_empty());
+        assert_eq!(read(&dock, 19, Some((1, 2)), true), [4.; 7]);
+        assert_eq!(read(&dock, 19, Some((2, 2)), true), [5.; 7]);
+        for ms in 1000..2000 {
+            read(&widget, ms, Some((2, 3)), true);
+            read(&dock, ms, Some((2, 3)), false);
+        }
+        assert_eq!(calls, 65);
+        assert!(meter_values(&widget, true).is_empty());
+    }
 
     fn get_request(path: &str) -> Request {
         Request::get(path)
@@ -1818,7 +2051,7 @@ mod tests {
             .unwrap()
     }
 
-    fn post_request(path: &str, data: Value) -> Request {
+    pub(crate) fn post_request(path: &str, data: Value) -> Request {
         Request::post(path)
             .header(header::HOST, "localhost:8735")
             .header(header::ORIGIN, "http://localhost:8735")
@@ -1828,7 +2061,7 @@ mod tests {
             .unwrap()
     }
 
-    async fn json_response(router: &Router, req: Request) -> Value {
+    pub(crate) async fn json_response(router: &Router, req: Request) -> Value {
         let response = router.clone().oneshot(req).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         assert_eq!(response.headers()[header::CACHE_CONTROL], "no-store");
@@ -2020,6 +2253,92 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[tokio::test]
+    async fn the_desktop_has_one_independent_view_even_with_obs_off() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _rx) = App::new(dir.path());
+        {
+            let mut e = app.inner.lock();
+            e.s["widget_mode"] = json!("off");
+            e.s["widget_theme"] = json!("orbit");
+            e.s["personal_overlay"] = json!({"theme":"deck","mode":"auto","locked":true});
+            e.obs.views = json!({"1":{"x":[0,1,1],"y":[0,1,0]}});
+            let pid = e.lib.active.clone();
+            e.lib.add(&pid, vec![json!({"title":"one","url":"https://example.test/1"}),
+                json!({"title":"two","url":"https://example.test/2","thumbnail":"https://i.ytimg.com/2"})]);
+            e.command(&json!({"cmd":"pl_play","id":pid,"index":0}))
+                .unwrap();
+        }
+        let router = router(app.clone());
+        let obs = json_response(&router, get_request("/api/widget-state")).await;
+        assert_eq!(obs["widget"], "off");
+        assert_eq!(obs["widget_theme"], "orbit");
+        assert!(obs["canvas"].is_object());
+        let local = json_response(&router, get_request("/api/widget-state?desktop=true")).await;
+        assert_eq!(local["widget_theme"], "deck");
+        assert_eq!(local["widget"], "auto");
+        assert_eq!(local["now"]["clip"], false);
+        assert_eq!(local["now"]["eid"], obs["now"]["eid"]);
+        assert_eq!(
+            local["poster_cards"][0]["thumbnail"],
+            "https://i.ytimg.com/2"
+        );
+        assert_eq!(local["orders_seq"], obs["orders_seq"]);
+        assert!(local.get("canvas").is_none() && local.get("personal_overlay").is_none());
+        let mut events = router
+            .clone()
+            .oneshot(get_request(
+                "/api/orders?updates=true&desktop=true&stereo=true",
+            ))
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        let next = async |stream: &mut axum::body::BodyDataStream| {
+            let chunk = tokio::time::timeout(Duration::from_millis(400), stream.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let line = std::str::from_utf8(&chunk)
+                .unwrap()
+                .lines()
+                .find_map(|s| s.strip_prefix("data: "))
+                .unwrap();
+            serde_json::from_str::<Value>(line).unwrap()
+        };
+        assert_eq!(next(&mut events).await, local);
+        {
+            let mut e = app.inner.lock();
+            e.s["personal_overlay"]["theme"] = json!("cassette");
+            e.events.state_changed();
+        }
+        let changed = next(&mut events).await;
+        assert_eq!(changed["widget_theme"], "cassette");
+        assert!(changed.get("poster_cards").is_none());
+        app.inner.lock().events.desktop_closed.send_replace(());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(100), events.next())
+                .await
+                .unwrap()
+                .is_none()
+        );
+        let mut fresh = router
+            .clone()
+            .oneshot(get_request(
+                "/api/orders?updates=true&desktop=true&stereo=true",
+            ))
+            .await
+            .unwrap()
+            .into_body()
+            .into_data_stream();
+        assert_eq!(next(&mut fresh).await, changed);
+        assert_eq!(
+            json_response(&router, get_request("/api/widget-state")).await,
+            obs
+        );
     }
 
     #[tokio::test]
@@ -2373,6 +2692,47 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn stale_search_adds_never_turn_into_new_catalogue_requests() {
+        use futures_util::FutureExt;
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let server = Server::new(app.clone());
+        let pid = app.inner.lock().lib.active.clone();
+        let url = "https://www.youtube.com/watch?v=fixture0005";
+        let result = server
+            .search_results(
+                server.import_settings(),
+                vec![json!({"url":url,"title":"First"})],
+            )
+            .0;
+        let send = |cmd, id: &Value| {
+            let mut d = json!({"cmd":cmd,"instance":result["instance"],"search_id":id,"url":url});
+            if cmd == "pl_add" {
+                d["id"] = json!(pid);
+            }
+            command(State(server.clone()), Json(d))
+                .now_or_never()
+                .unwrap()
+                .unwrap()
+                .0
+        };
+        for cmd in ["q_add", "pl_add"] {
+            assert_eq!(send(cmd, &json!("expired"))["ok"], false);
+        }
+        for route in ["http://127.0.0.1:8080", ""] {
+            let mut e = app.inner.lock();
+            e.s["music_proxy"] = json!(route);
+            e.refresh_route();
+        }
+        for cmd in ["q_add", "pl_add"] {
+            assert_eq!(send(cmd, &result["search_id"])["ok"], false);
+        }
+        let e = app.inner.lock();
+        assert!(e.lib.get(&pid).unwrap().tracks.is_empty());
+        assert_eq!(e.snapshot()["personal_queue"], json!([]));
+    }
+
+    #[tokio::test]
     async fn disabled_sources_are_rejected_before_search_or_extraction() {
         use futures_util::FutureExt;
         let dir = tempfile::tempdir().unwrap();
@@ -2581,6 +2941,181 @@ mod tests {
         let mut saved = p.tracks.to_vec();
         saved.sort_by(|a, b| text(&a["row_id"]).cmp(text(&b["row_id"])));
         assert_eq!(saved, rows);
+    }
+
+    #[tokio::test]
+    async fn stale_album_click_cannot_select_an_imported_copy_of_a_removed_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let url = "https://soundcloud.com/test/shared";
+        let pid = "album";
+        let (instance, initial) = {
+            let mut e = app.inner.lock();
+            e.lib.save_broadcast(
+                pid,
+                "Album",
+                vec![
+                    json!({"title":"Original","url":url}),
+                    json!({"title":"Other","url":"https://soundcloud.com/test/other"}),
+                    json!({"title":"Imported","url":url,"row_id":"copy"}),
+                    json!({"title":"Next","url":"https://soundcloud.com/test/next"}),
+                ],
+            );
+            e.enqueue_manual(json!({"title":"Mine","url":"https://soundcloud.com/test/mine"}));
+            (e.instance, e.snapshot())
+        };
+        let request = |cmd, row: Value| {
+            post_request(
+                "/api/cmd",
+                json!({
+                    "cmd":cmd,"instance":instance,"id":pid,"url":url,"row_id":row
+                }),
+            )
+        };
+        // A second dock removes the ordinary occurrence while the menu is open.
+        assert_eq!(
+            json_response(&router, request("pl_remove", Value::Null)).await["ok"],
+            true
+        );
+        let add = json_response(&router, request("q_add", Value::Null)).await;
+        let play = json_response(&router, request("pl_play", Value::Null)).await;
+        assert_eq!((&add["ok"], &play["ok"]), (&json!(false), &json!(false)));
+        let state = json_response(&router, get_request("/api/state")).await;
+        for key in ["active", "personal_queue", "now"] {
+            assert_eq!(state[key], initial[key], "{key}");
+        }
+        // A fresh click on the visible imported row still selects its own context.
+        assert_eq!(
+            json_response(&router, request("pl_play", json!("copy"))).await["ok"],
+            true
+        );
+        let state = json_response(&router, get_request("/api/state")).await;
+        assert_eq!(state["now"]["title"], "Imported");
+        assert_eq!(state["upcoming"][0]["title"], "Next");
+        assert_eq!(state["personal_queue"][0]["deferred"], true);
+    }
+
+    #[tokio::test]
+    async fn album_row_command_publishes_the_real_successor_and_keeps_the_old_queue() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let (pid, instance) = {
+            let mut e = app.inner.lock();
+            let pid = e.lib.create("Album", false, "");
+            e.lib.add(&pid, (0..4).map(|i|json!({
+                "url":format!("https://example.invalid/{i}"),"title":format!("Track {i}"),"duration":120
+            })).collect());
+            e.enqueue_manual(json!({"url":"https://example.invalid/old","title":"Old"}));
+            e.s["crossfade_seconds"] = json!(5);
+            (pid, e.instance)
+        };
+        let request = post_request(
+            "/api/cmd",
+            json!({"cmd":"pl_play","id":pid,"instance":instance,
+            "url":"https://example.invalid/2"}),
+        );
+        assert_eq!(json_response(&router, request).await["ok"], true);
+        let state = json_response(&router, get_request("/api/state")).await;
+        assert_eq!(state["now"]["title"], "Track 2");
+        assert_eq!(state["active_transition"]["title_in"], "Track 3");
+        assert_eq!(state["active_transition"]["playlist_in"], pid);
+        assert_eq!(state["personal_queue"][0]["deferred"], true);
+        let restore = post_request(
+            "/api/cmd",
+            json!({"cmd":"play_now","instance":instance,
+            "eid":state["personal_queue"][0]["eid"]}),
+        );
+        assert_eq!(json_response(&router, restore).await["ok"], true);
+        assert_eq!(
+            json_response(&router, get_request("/api/state")).await["now"]["title"],
+            "Old"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_saved_mix_click_stays_local_if_the_other_scan_finishes_before_the_click() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let cache = app.inner.lock().cache.clone();
+        let mut slots = Vec::new();
+        for _ in 0..*crate::media::ANALYSIS_SLOTS {
+            slots.push(cache.analysis_slot().await);
+        }
+        let rows: Vec<_> = (0..4).map(|i|json!({
+            "url":format!("http://127.0.0.1:0/{i}.wav"),"title":format!("Song {i}"),"duration":120
+        })).collect();
+        let (pid, other, instance) = {
+            let mut e = app.inner.lock();
+            e.s["music_sites"] = json!(["127.0.0.1"]);
+            let pid = e.lib.active.clone();
+            e.lib.add(&pid, rows.clone());
+            let archive = e.lib.create("Archive", false, "");
+            let mut ready = vec![rows[0].clone(), rows[2].clone()];
+            for track in &mut ready {
+                track["mix_bpm"] = json!(120);
+                track["mix_intro"] = json!(0);
+            }
+            e.lib.add(&archive, ready);
+            let other = e.lib.create("Busy", false, "");
+            e.lib.add(
+                &other,
+                vec![
+                    json!({"url":"http://127.0.0.1:0/x.wav"}),
+                    json!({"url":"http://127.0.0.1:0/y.wav"}),
+                ],
+            );
+            (pid, other, e.instance)
+        };
+        let request = |body| post_request("/api/cmd", body);
+        let busy = json_response(
+            &router,
+            request(
+                json!({"cmd":"harmonic_start","pid":other,"instance":instance,"scan_links":true}),
+            ),
+        )
+        .await;
+        assert_eq!(busy["state"], "running");
+        let plan = |n| {
+            request(
+                json!({"cmd":"harmonic_plan","pid":pid,"scope":format!("{n}"),"instance":instance,"scan_links":true}),
+            )
+        };
+        assert_eq!(
+            json_response(&router, plan(2)).await["can_mix_saved"],
+            false
+        );
+        let estimate = json_response(&router, plan(3)).await;
+        assert_eq!(estimate["can_mix_saved"], true);
+        assert_eq!(estimate["saved_only"], true);
+        assert_eq!(estimate["new_scans"], 0);
+        let stop = request(json!({"cmd":"harmonic_cancel","instance":instance,"job":busy["job"]}));
+        assert_eq!(json_response(&router, stop).await["state"], "cancelled");
+        assert_eq!(json_response(&router, plan(3)).await["new_scans"], 1);
+        let start = request(json!({"cmd":"harmonic_start","pid":pid,"instance":instance,
+            "scope":"3","expected_total":3,"saved_only":true,"scan_links":true}));
+        assert_eq!(json_response(&router, start).await["state"], "done");
+        let status = json_response(&router, get_request("/api/harmonic")).await;
+        assert_eq!(status["job"], busy["job"]);
+        assert_eq!(status["state"], "cancelled");
+        let library = json_response(&router, get_request("/api/library")).await;
+        let tracks = &library["lists"][0]["tracks"];
+        assert_eq!(tracks[1]["url"], rows[2]["url"]);
+        assert_eq!(tracks[2]["url"], rows[1]["url"]);
+        assert_eq!(tracks[3], rows[3]);
+        let restore = request(json!({"cmd":"harmonic_off","pid":pid,"instance":instance}));
+        assert_eq!(json_response(&router, restore).await["ok"], true);
+        let saved = store::Library::load(dir.path());
+        let original = &saved.get(&pid).unwrap().tracks;
+        assert!(
+            original
+                .iter()
+                .zip(&rows)
+                .all(|(a, b)| a["url"] == b["url"])
+        );
+        assert_eq!(json_response(&router, plan(3)).await["new_scans"], 1);
     }
 
     #[tokio::test]
@@ -2819,11 +3354,12 @@ mod tests {
         for (index, title) in ["First", "Second"].into_iter().enumerate() {
             let before = app.inner.lock().lib.rev;
             let song = json!({"url":"https://example.test/song","title":title,"duration":60});
+            let settings = Server::route(&app.inner.lock());
             let reply = apply_listing(
                 &app,
                 &pid,
                 source,
-                json!({}),
+                settings,
                 (title.into(), vec![song.clone(), song.clone()], true, false),
             );
             assert_eq!(reply.0["ok"], true);
@@ -2854,11 +3390,12 @@ mod tests {
         std::fs::rename(&path, &backup).unwrap();
         std::fs::create_dir(&path).unwrap();
         let song = json!({"url":"https://example.test/new","duration":60});
+        let settings = Server::route(&app.inner.lock());
         let reply = apply_listing(
             &app,
             &pid,
             "https://example.test/list",
-            json!({}),
+            settings,
             ("Mix".into(), vec![song.clone()], true, false),
         );
         assert_eq!(reply.0["ok"], false);
@@ -2899,11 +3436,12 @@ mod tests {
                 vec![json!({"title":"blocked","url":"https://example.test/2"})],
             ] {
                 let count = tracks.len();
+                let settings = Server::route(&app.inner.lock());
                 let reply = apply_listing(
                     &app,
                     &pid,
                     "https://example.test/list",
-                    json!({}),
+                    settings,
                     ("remote".into(), tracks, true, true),
                 );
                 assert_eq!(reply.0["added"], 0);
@@ -3031,13 +3569,8 @@ mod tests {
         let pid = app.inner.lock().lib.active.clone();
         let url = "https://example.test/music?track=101";
         let tracks = vec![json!({"url":url,"title":"Черновик","duration":180})];
-        let result = apply_listing(
-            &app,
-            &pid,
-            url,
-            json!({}),
-            ("".into(), tracks, false, false),
-        );
+        let settings = Server::route(&app.inner.lock());
+        let result = apply_listing(&app, &pid, url, settings, ("".into(), tracks, false, false));
         assert_eq!(result.0["ok"], false);
         assert!(text(&result.0["error"]).contains("playlists.json"));
 
@@ -3109,15 +3642,22 @@ mod tests {
         let queued = command(
             State(Server::new(app.clone())),
             Json(json!({"cmd":"q_add","instance":instance,"url":url})),
-        )
-        .await
-        .unwrap()
-        .0;
-        assert_eq!(queued, json!({"ok":true}));
-        assert_eq!(
-            app.inner.lock().snapshot()["personal_queue"][0]["title"],
-            "some track.wav"
         );
+        tokio::pin!(queued);
+        assert!(futures_util::poll!(&mut queued).is_pending());
+        {
+            let mut e = app.inner.lock();
+            let album = e.lib.create("Album", false, "");
+            e.lib.add(
+                &album,
+                vec![json!({"url":"https://example.com/A","title":"A"})],
+            );
+            e.command(&json!({"cmd":"pl_play","id":album,"index":0}));
+        }
+        assert_eq!(queued.await.unwrap().0, json!({"ok":true}));
+        let state = app.inner.lock().snapshot();
+        assert_eq!(state["personal_queue"][0]["title"], "some track.wav");
+        assert_eq!(state["personal_queue"][0]["deferred"], true);
         let result = import(
             &Server::new(app.clone()),
             &json!({"cmd":"pl_add","url":url}),
@@ -3136,6 +3676,36 @@ mod tests {
             assert_eq!(entry["duration"], 1.);
             assert_eq!(e.lib.add(&pid, vec![json!({"url":other,"duration":0})]), 1);
         }
+        // A slow file can finish after the user switches away and back.
+        // Neither the queue nor a missing-duration fill may accept that result.
+        let cycle_route = || {
+            let mut e = app.inner.lock();
+            for route in ["http://127.0.0.1:8080", ""] {
+                e.s["music_proxy"] = json!(route);
+                e.refresh_route();
+            }
+        };
+        let stale = command(
+            State(Server::new(app.clone())),
+            Json(json!({"cmd":"q_add","instance":instance,"url":other})),
+        );
+        tokio::pin!(stale);
+        assert!(futures_util::poll!(&mut stale).is_pending());
+        cycle_route();
+        let queued = stale.await.unwrap().0["ok"] == true;
+        let pending = fill_one(&app, &pid, (1, other.clone()));
+        tokio::pin!(pending);
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        cycle_route();
+        let filled = pending.await.is_some();
+        assert_eq!((queued, filled), (false, false));
+        assert_eq!(
+            app.inner.lock().snapshot()["personal_queue"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
         fill(app.clone(), pid.clone(), vec![(1, other.clone())]).await;
         let e = app.inner.lock();
         let entry = &e.lib.get(&pid).unwrap().tracks[1];
@@ -3297,11 +3867,12 @@ mod tests {
             e.lib.add(&id, vec![track.clone()]);
             id
         };
+        let settings = Server::route(&app.inner.lock());
         let result = apply_listing(
             &app,
             &pid,
             url,
-            json!({}),
+            settings,
             ("".into(), vec![track], false, false),
         );
         assert_eq!(result.0["filling"], 0);
@@ -3746,6 +4317,108 @@ mod tests {
         }
         assert_eq!(app.inner.lock().s, saved);
         assert_eq!(store::settings(dir.path()), saved);
+    }
+
+    #[tokio::test]
+    async fn proxy_settings_mask_credentials_and_only_check_the_saved_revision() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = App::new(dir.path());
+        let router = router(app.clone());
+        let instance = app.inner.lock().instance;
+        let mock = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let saved = format!(
+            "http://user:synthetic-secret@{}",
+            mock.local_addr().unwrap()
+        );
+        let post = |action: &str, rev: u32| {
+            post_request(
+                "/api/proxy",
+                json!({"instance":instance,"action":action,"revision":rev}),
+            )
+        };
+        let body = json_response(
+            &router,
+            post_request(
+                "/api/settings",
+                json!({"instance":instance,"music_proxy":saved}),
+            ),
+        )
+        .await;
+        assert_eq!(body["ok"], true);
+        assert_eq!(body["proxy_revision"], 1);
+        assert_eq!(body["proxy_auth"], true);
+        assert_eq!(
+            body["music_proxy"],
+            format!("http://{}", mock.local_addr().unwrap())
+        );
+        assert!(!body.to_string().contains("synthetic-secret"));
+        let settings = json_response(&router, get_request("/api/settings")).await;
+        assert!(!settings.to_string().contains("synthetic-secret"));
+        for action in ["reveal", "check"] {
+            let mut req = post(action, 1);
+            req.headers_mut().remove(header::ORIGIN);
+            assert_eq!(
+                router.clone().oneshot(req).await.unwrap().status(),
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(json_response(&router, post(action, 0)).await["ok"], false);
+        }
+        let injected = post_request(
+            "/api/proxy",
+            json!({"instance":instance,"action":"check","revision":1,"url":"https://example.test/"}),
+        );
+        assert_eq!(
+            router.clone().oneshot(injected).await.unwrap().status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            json_response(&router, post("reveal", 1)).await["value"],
+            saved
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(55), mock.accept())
+                .await
+                .is_err()
+        );
+        let reply = async {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let (mut client, _) = mock.accept().await.unwrap();
+            let mut buf = [0u8; 1024];
+            let n = client.read(&mut buf).await.unwrap();
+            assert!(buf[..n].starts_with(b"CONNECT www.google.com:443 HTTP/1.1"));
+            client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Private: synthetic-secret\r\n\r\n").await.unwrap();
+        };
+        let (r, ()) = tokio::join!(json_response(&router, post("check", 1)), reply);
+        assert_eq!(r["status"], "auth");
+        assert!(!r.to_string().contains("synthetic-secret"));
+        let settings = json_response(&router, get_request("/api/settings")).await;
+        assert_eq!(settings["proxy_check"]["status"], "auth");
+        assert_eq!(settings["proxy_check"]["checked_at"], r["checked_at"]);
+        assert!(!settings.to_string().contains("synthetic-secret"));
+        let (again, _) = App::new(dir.path());
+        let restored = json_response(&super::router(again), get_request("/api/settings")).await;
+        assert_eq!(restored["proxy_check"], settings["proxy_check"]);
+        assert!(restored["proxy_check"].get("route").is_none());
+        assert!(
+            tokio::time::timeout(Duration::from_millis(55), mock.accept())
+                .await
+                .is_err()
+        );
+        app.inner.lock().proxy_audio_error = Some(music::Issue::YoutubeAudioTls);
+        let new = json_response(
+            &router,
+            post_request(
+                "/api/settings",
+                json!({"instance":instance,"music_proxy":"https://user:dummy@127.0.0.1:443"}),
+            ),
+        )
+        .await;
+        assert_eq!(new["proxy_revision"], 2);
+        assert!(new["proxy_check"].is_null());
+        assert_eq!(new["music_proxy"], "https://127.0.0.1:443");
+        assert_eq!(app.inner.lock().snapshot()["proxy_revision"], 2);
+        assert!(app.inner.lock().snapshot()["proxy_audio_error"].is_null());
+        assert_eq!(json_response(&router, post("check", 1)).await["ok"], false);
     }
 
     #[tokio::test]

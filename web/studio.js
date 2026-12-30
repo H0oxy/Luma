@@ -84,13 +84,24 @@ const Studio = (() => {
       hint(L("При одном выходе громкость меняется для всех. Luma измеряет уровень микрофона локально и не сохраняет голос.","A shared output affects everyone. Luma measures the microphone level locally without recording your voice.")));
     duckLabel(S?.ducking_status || prefs.ducking_status);
   }
-  function cueProgress(report){
+  function musicalCue(report){
     if(!Number.isFinite(report?.cue_at)||!Number.isFinite(report.intro)||
       !Number.isFinite(report.seconds)||report.seconds<=0)return null;
     const t=(report.cue_at-report.intro)/report.seconds;
-    return t>=0&&t<=1?t:null;
+    if(t<0||t>1||report.intro<0)return null;
+    const cueKind=report.entry_section==="drop"?L("\u0414\u0440\u043e\u043f / \u0432\u0441\u0442\u0443\u043f\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430","Drop / bass entrance"):
+      report.entry_section==="lead_cue"?L("\u0412\u0435\u0440\u043e\u044f\u0442\u043d\u044b\u0439 \u0432\u0445\u043e\u0434 \u0432\u043e\u043a\u0430\u043b\u0430","Likely vocal entrance"):
+      L("\u041d\u043e\u0432\u0430\u044f \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0444\u0440\u0430\u0437\u0430","Musical phrase");
+    const timestamp=v=>{const t=Math.round(v*10);return Math.floor(t/600)+":"+((t%600)/10).toFixed(1).padStart(4,"0");};
+    return {progress:t,start:timestamp(report.intro),label:cueKind+" · "+timestamp(report.cue_at)};
   }
-  function plot(canvas,report,envelope,bass) {
+  function drawCue(ctx,cue,left,width,height){
+    if(!cue)return;
+    const x=left+cue.progress*width;
+    ctx.fillStyle="#d8ffbc";
+    for(let y=8;y<height-8;y+=16)ctx.fillRect(x-1,y,2,9);
+  }
+  function plot(canvas,report,envelope,bass,cue) {
     const ctx=canvas.getContext?.("2d");
     if(!ctx)return;
     const w=canvas.width, height=canvas.height, W=w*.78, left=w*.11;
@@ -126,11 +137,7 @@ const Studio = (() => {
         ctx.setLineDash([]);
       }
     }
-    const cue=cueProgress(report);
-    if(cue!==null){
-      ctx.fillStyle="#d8ffbc";
-      for(let y=8;y<height-8;y+=16)ctx.fillRect(left+cue*W-1,y,2,9);
-    }
+    drawCue(ctx,cue,left,W,height);
   }
   let fadeKey="", fadeNodes=[];
   const transitionKey=s=>JSON.stringify([s?.instance,s?.transition_rev??s?.now?.eid]);
@@ -227,19 +234,7 @@ const Studio = (() => {
     const balance=Number.isFinite(report.balance_db)&&report.balance_db>0
       ? L("раздельная коррекция до ","individual gain adjustment up to ")+
         report.balance_db.toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" дБ"," dB"):"";
-    return {curve,tail,eq,filter,effect,loop,trim,balance};
-  }
-  function transitionNodes(report, kind="last"){
-    const samples=report?.envelope;
-    const recorded=Array.isArray(samples)&&samples.length>1&&samples.every(row=>
-      Array.isArray(row)&&row.length>=6&&row.every(Number.isFinite)) ? samples : null;
-    if(!recorded){
-      return [hint(kind==="last"?L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."):L("Схема этой пары пока недоступна.","This pair has no graph yet."))];
-    }
-    const canvas=h("canvas",{class:"mix-plot",width:800,height:448,role:"img"});
-    const filter=recorded.some(row=>row[4]>0||row[5]>0);
-    const bands=recorded.every(row=>row.length===10);
-    const style={
+    const style=pick(report.style,{
       plain:L("плавная автосмена","smooth automatic transition"),
       smooth:L("плавное сведение","smooth blend"),
       release:L("ранний вход на затухании","early entrance over a fading outro"),
@@ -251,26 +246,42 @@ const Studio = (() => {
       phrase:L("длинное сведение по ритму","extended beat blend"),
       highpass:L("перекрытие с ВЧ-фильтрами","high-pass overlap"),
       lowpass:L("перекрытие с НЧ-фильтрами","low-pass overlap")
-    }[report?.style];
+    });
+    const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
+      report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
+      report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
+    const outro=!Number.isFinite(report.outro)?"":report.rhythmic_exit?L("выход по ритму до затухания, конец −","beat exit before fade, outro −")+time(report.outro):
+      report.outro>=.05?L("конец −","outro −")+time(report.outro):"";
+    return {curve,tail,eq,filter,effect,loop,trim,balance,style,dj,outro,cue:musicalCue(report)};
+  }
+  function transitionNodes(report, kind="last"){
+    const samples=report?.envelope;
+    const recorded=Array.isArray(samples)&&samples.length>1&&samples.every(row=>
+      Array.isArray(row)&&row.length>=6&&row.every(Number.isFinite)) ? samples : null;
+    if(!recorded){
+      return [hint(kind==="last"?L("После первого сведения здесь появится график перехода.","A graph will appear here after the first mix."):L("Схема этой пары пока недоступна.","This pair has no graph yet."))];
+    }
+    const canvas=h("canvas",{class:"mix-plot",width:800,height:448,role:"img"});
+    const filter=recorded.some(row=>row[4]>0||row[5]>0);
+    const filterName=report.filter_curve==="cutoff"?L("\u0427\u0430\u0441\u0442\u043e\u0442\u0430 \u0441\u0440\u0435\u0437\u0430","Cutoff position"):L("Сила фильтра","Filter strength");
+    const bands=recorded.every(row=>row.length===10);
     const ratio=report?.tempo_ratio;
     const tempo=Number.isFinite(ratio)&&ratio>0&&Math.abs(ratio-1)>=.0005
       ? L("темп на выходе ","outgoing tempo ")+(ratio-1).toLocaleString(PanelI18n.lang,
         {style:"percent",maximumFractionDigits:1,signDisplay:"exceptZero"}) : "";
     const bass=report.bass===true;
-    plot(canvas,report,recorded,bass);
+    const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
+    const plan=processing(report,time),cue=plan.cue;
+    plot(canvas,report,recorded,bass,cue);
     const legend=L("Голубая линия — громкость","Blue shows volume")+
       (bass?L(", жёлтая — бас",", yellow shows bass"):"")+
       (bands?L(", \u043c\u044f\u0442\u043d\u0430\u044f - \u0441\u0435\u0440\u0435\u0434\u0438\u043d\u0430, \u0441\u0438\u0440\u0435\u043d\u0435\u0432\u0430\u044f - \u0432\u0435\u0440\u0445\u0438",", mint shows mids, lilac shows highs"):"")+
-      (filter?L(", пунктир — сила фильтра",", dashes show filter strength"):"")+".";
-    canvas.setAttribute("aria-label",legend+(cueProgress(report)!==null
+      (filter?L(", пунктир — ",", dashes show ")+filterName.toLowerCase():"")+".";
+    canvas.setAttribute("aria-label",legend+(cue
       ? L(" \u0421\u0432\u0435\u0442\u043b\u043e-\u0437\u0435\u043b\u0451\u043d\u044b\u0439 \u043f\u0443\u043d\u043a\u0442\u0438\u0440 \u2014 \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430."," Light green dashes mark the musical cue."):""));
-    const time=v=>Number(v).toLocaleString(PanelI18n.lang,{maximumFractionDigits:1})+L(" с"," s");
     const level=Number.isFinite(report.level_db)&&report.recovery_seconds>0
       ? L("вход ","entrance ")+report.level_db.toLocaleString(PanelI18n.lang,
         {maximumFractionDigits:1,signDisplay:"exceptZero"})+L(" дБ · возврат за "," dB · restored over ")+time(report.recovery_seconds) : "";
-    const dj=report.dj_strategy==="phrase"?L("\u0444\u0440\u0430\u0437\u043e\u0432\u043e\u0435 \u0441\u0432\u0435\u0434\u0435\u043d\u0438\u0435","phrase-aware mix"):
-      report.dj_strategy==="relay"?L("\u043f\u0435\u0440\u0435\u0434\u0430\u0447\u0430 \u0440\u0438\u0442\u043c\u0430","rhythm handoff"):
-      report.dj_strategy==="harmonic"?L("\u0443\u043c\u0435\u043d\u044c\u0448\u0435\u043d\u0438\u0435 \u043a\u043e\u043d\u0444\u043b\u0438\u043a\u0442\u0430 \u043c\u0435\u043b\u043e\u0434\u0438\u0439","reduced melodic clash"):"";
     const heading=kind==="mixing"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u0438\u0434\u0451\u0442","Mixing now"):
       kind==="mixing_paused"?L("\u0421\u0432\u0435\u0434\u0435\u043d\u0438\u0435 \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Mix paused"):
       kind==="paused"?L("\u041f\u043b\u0430\u043d \u043d\u0430 \u043f\u0430\u0443\u0437\u0435","Plan on pause"):
@@ -279,34 +290,28 @@ const Studio = (() => {
     // Keep the legend in sync with the lines actually drawn on the canvas.
     const swatch=(name,color)=>h("span",{class:"mix-legend-item"},
       h("i",{class:"mix-swatch "+color,"aria-hidden":"true"}),h("span",{text:name}));
-    const cue=cueProgress(report);
-    const cueKind=report.entry_section==="drop"?L("\u0414\u0440\u043e\u043f / \u0432\u0441\u0442\u0443\u043f\u043b\u0435\u043d\u0438\u0435 \u0431\u0430\u0441\u0430","Drop / bass entrance"):
-      report.entry_section==="lead_cue"?L("\u0412\u0435\u0440\u043e\u044f\u0442\u043d\u044b\u0439 \u0432\u0445\u043e\u0434 \u0432\u043e\u043a\u0430\u043b\u0430","Likely vocal entrance"):
-      L("\u041d\u043e\u0432\u0430\u044f \u043c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0444\u0440\u0430\u0437\u0430","Musical phrase");
-    const timestamp=v=>{const t=Math.round(v*10);return Math.floor(t/600)+":"+((t%600)/10).toFixed(1).padStart(4,"0");};
     const legendNodes=h("div",{class:"mix-legend"},
       swatch(L("Громкость","Volume"),"volume"),
       bass?swatch(L("Бас","Bass"),"bass"):null,
       bands?swatch(L("Середина","Mids"),"mids"):null,
       bands?swatch(L("Верхи","Highs"),"highs"):null,
-      filter?swatch(report.filter_curve==="cutoff"?L("\u0427\u0430\u0441\u0442\u043e\u0442\u0430 \u0441\u0440\u0435\u0437\u0430","Cutoff position"):L("Сила фильтра","Filter strength"),"filter"):null,
+      filter?swatch(filterName,"filter"):null,
       cue!==null?swatch(L("\u041c\u0443\u0437\u044b\u043a\u0430\u043b\u044c\u043d\u0430\u044f \u0442\u043e\u0447\u043a\u0430","Musical cue"),"cue"):null);
     const row=(name,values,tone="")=>{
       const items=values.filter(Boolean);
       return items.length?h("div",{class:"mix-report-group "+tone},h("span",{class:"mix-report-label",text:name}),
         h("div",{class:"mix-report-items"},...items.map(value=>h("span",{class:"mix-report-item",text:value})))):null;
     };
-    const plan=processing(report,time);
     const reportNodes=h("div",{class:"mix-report"},
       legendNodes,
       h("div",{class:"mix-report-status "+kind},
         h("span",{class:"mix-status-label",text:heading}),
         h("b",{class:"mix-report-duration",text:time(report.seconds)})),
       cue!==null?row(L("\u0412\u0445\u043e\u0434 \u0432 \u0442\u0440\u0435\u043a","Musical entry"),[
-        L("\u0421\u0442\u0430\u0440\u0442 ","Start ")+timestamp(report.intro),
-        cueKind+" · "+timestamp(report.cue_at),
+        L("\u0421\u0442\u0430\u0440\u0442 ","Start ")+cue.start,
+        cue.label,
         report.cue_quiet_entry===true?L("\u0412\u0445\u043e\u0434 \u0432 \u043d\u0430\u0441\u044b\u0449\u0435\u043d\u043d\u0443\u044e \u0447\u0430\u0441\u0442\u044c","Fuller musical section"):""],"highlights"):null,
-      row(L("Сведение","Blend"),[dj,plan.curve||style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
+      row(L("Сведение","Blend"),[plan.dj,plan.curve||plan.style,plan.tail,plan.eq,plan.filter,plan.effect,plan.loop]),
       row(L("Особенности","Highlights"),[
         report.spectral_mix==="bass"?L("глубокое разделение баса","deeper bass isolation"):"",
         report.foreground_release===true?L("Мягкий уход середины","Soft foreground release"):"",
@@ -315,8 +320,7 @@ const Studio = (() => {
         report.matched?L("ритм совпал","beats aligned"):""],"highlights"),
       row(L("Коррекция","Adjustments"),[plan.trim,plan.balance,tempo,level]),
       row(L("Границы","Track edges"),[
-        report.rhythmic_exit?L("выход по ритму до затухания, конец −","beat exit before fade, outro −")+time(report.outro):
-          report.outro>=.05?L("конец −","outro −")+time(report.outro):"",
+        plan.outro,
         cue!==null?"":report.musical_entry?L("вход по ритму с ","rhythmic entry at ")+time(report.intro):
           report.intro>=.05?L("начало −","intro −")+time(report.intro):""]));
     const song=(name,bpm)=>h("div",{class:"mix-caption"},h("span",{class:"cut",text:name,title:name}),bpm?h("b",{text:bpm+" BPM"}):null);
@@ -333,7 +337,19 @@ const Studio = (() => {
 
   // Only the active card asks for a full report. Track changes replace the
   // old graph immediately; a response for an old pair can never repaint it.
-  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null,graphCursor=null;
+  let graphOpen=false,graphKey="",graphRequest=0,graphReportKey="",graphReport=null,graphCursor=null,graphRead=null;
+  // The mixer advances the envelope during its first 250 ms. Both
+  // views follow this clock even when the incoming song starts deep.
+  function overlap(mix,el,moving,previous=0){
+    if(!Number.isFinite(mix?.elapsed)||!Number.isFinite(mix.span)||!Number.isFinite(mix.advance)||
+      mix.span<=mix.advance||mix.advance<0)return null;
+    const delta=moving?Math.min(1,Math.max(0,el-(S.now?.elapsed||0))):0;
+    const t=Math.max(0,Math.min(mix.span-mix.advance,mix.elapsed+delta));
+    const caught=Math.min(1,t/.25)*mix.advance;
+    let progress=Math.min(1,(t+caught)/mix.span);
+    if(moving&&progress<previous&&previous-progress<.08)progress=previous;
+    return {t,progress};
+  }
   // Called by the player's existing display-rate frame loop. Only the
   // compositor moves the overlay; the waveforms and curves stay static.
   function clock(el,moving){
@@ -341,16 +357,12 @@ const Studio = (() => {
     if(!graphOpen||tab!=="now"||!c||!s?.ready||c.revision!==s.plan_revision)return;
     const mix=s.cursor;
     let progress=0,label="",labelKey="";
-    const mixing=Number.isFinite(mix?.elapsed)&&Number.isFinite(mix.span)&&Number.isFinite(mix.advance)&&mix.span>mix.advance&&mix.advance>=0;
+    const sample=overlap(mix,el,moving,c.progress);
+    const mixing=!!sample;
     const seconds=v=>v.toLocaleString(PanelI18n.lang,{minimumFractionDigits:1,maximumFractionDigits:1})+L(" \u0441"," s");
     if(mixing){
-      // The sampled fade index is authoritative. Extrapolate with the
-      // same catch-up ramp as the mixer between ordinary state polls.
-      const delta=moving?Math.min(1,Math.max(0,el-(S.now?.elapsed||0))):0;
-      const t=Math.max(0,Math.min(mix.span-mix.advance,mix.elapsed+delta));
-      const caught=Math.min(1,t/.25)*mix.advance;
-      progress=Math.min(1,Math.max(0,(t+caught)/mix.span));
-      if(moving&&progress<c.progress&&c.progress-progress<.08)progress=c.progress;
+      const {t}=sample;
+      progress=sample.progress;
       const tenth=Math.floor(t*10);labelKey="m:"+tenth+":"+mix.span+":"+mix.advance;
       if(labelKey!==c.lastTime)label=seconds(tenth/10)+" / "+seconds(mix.span-mix.advance);
     }else if(Number.isFinite(s.join)){
@@ -389,7 +401,7 @@ const Studio = (() => {
     return h("label",{class:"check current-mix-enable"},
       h("span",{text:L("Кроссфейд выключен","Crossfade is off")}),input);
   }
-  function graphPlaceholder(state,message,off=false){
+  function graphStatus(state){
     const labels={
       idle:L("Нет трека","Nothing playing"),
       no_next:L("Нет следующего трека","No next track"),
@@ -406,19 +418,67 @@ const Studio = (() => {
       pending:state?.reason==="files"?L("Ожидаем загрузку аудио…","Waiting for audio files"):
         state?.reason==="gain"?L("Измеряем громкость треков…","Measuring track loudness"):
         L("Ожидаем расчёт сведения…","Waiting for the transition plan"),
-      prepared:L("Загружаем схему…","Loading graphâ¦"),
-      live:L("Загружаем схему…","Loading graphâ¦")
+      prepared:L("Загружаем схему…","Loading graph…"),
+      live:L("Загружаем схему…","Loading graph…")
     };
+    return labels[state?.status]||labels.idle;
+  }
+  function graphPlaceholder(state,message,off=false){
     const song=title=>title?h("div",{class:"mix-caption"},h("span",{class:"cut",text:title,title})):null;
     const content=off ? crossfadeSwitch() :
-      [icon("transition"),h("span",{text:message||labels[state?.status]||labels.idle})];
+      [icon("transition"),h("span",{text:message||graphStatus(state)})];
     return [song(state?.title_out),h("div",{class:"current-mix-placeholder",role:off?null:"status"},content),
       song(state?.title_in)].filter(Boolean);
   }
+  // Pause, seek and tab changes can preserve the same measured transition.
+  // Cache only the immutable preview. The cursor and join belong to the live state.
+  function reportId(instance,plan){
+    return plan?.ready && plan.plan_revision ?
+      JSON.stringify([instance,plan.plan_revision,plan.title_out,plan.title_in]):"";
+  }
+  async function readActive(instance,plan,signal){
+    const id=reportId(instance,plan);
+    if(id && id===graphReportKey && graphReport)
+      return {ok:true,transition:{...plan,preview:graphReport}};
+    const key=plan.key;
+    if(graphRead?.instance===instance && graphRead.key===key && !graphRead.controller.signal.aborted)
+      return graphRead.reply;
+    graphRead?.controller.abort();
+    const controller=new AbortController();
+    // Closing a list on the way to Now Playing transfers the same local
+    // read. Losing its actual successor still cancels it immediately.
+    const stop=()=>{
+      if(tab!=="now" || S?.instance!==instance || S?.active_transition?.key!==key)controller.abort();
+    };
+    signal?.addEventListener("abort",stop,{once:true});
+    const reply=post("/api/cmd",{cmd:"active_transition",instance,key},false,controller.signal);
+    const request=graphRead={instance,key,controller,reply};
+    // This local read can outlive either tab. Bound the shared request
+    // even if its first subscriber handed it off and has already closed.
+    const expiry=setTimeout(()=>controller.abort(),5000);
+    const data=await reply;
+    clearTimeout(expiry);
+    signal?.removeEventListener("abort",stop);
+    if(graphRead===request){
+      graphRead=null;
+      const result=data?.transition;
+      if(id && !controller.signal.aborted && data?.ok && result?.key===key && result.preview?.envelope?.length &&
+          S?.instance===instance && S.crossfade_seconds!==0 && reportId(instance,S.active_transition)===id){
+        graphReportKey=id;
+        graphReport=result.preview;
+      }
+    }
+    return data;
+  }
   async function currentGraph(s){
     const host=$("active-transition-panel");
+    if(graphRead && (s?.crossfade_seconds===0 || s?.instance!==graphRead.instance || s?.active_transition?.key!==graphRead.key)){
+      graphRead.controller.abort();
+      graphRead=null;
+    }
+    if(s?.crossfade_seconds===0){graphReportKey="";graphReport=null;}
     if(!graphOpen||tab!=="now"){
-      if(graphKey){graphKey="";graphReportKey="";graphReport=null;graphCursor=null;++graphRequest;host.replaceChildren();}
+      if(graphKey){graphKey="";graphCursor=null;++graphRequest;host.replaceChildren();}
       return;
     }
     const state=s?.active_transition;
@@ -429,23 +489,21 @@ const Studio = (() => {
     const seq=++graphRequest;
     // A confirmed plan becomes preliminary while its exact PCM is
     // reopened after seeking. The underlying report is still identical.
-    const reportKey=!off&&state?.ready&&state.plan_revision?JSON.stringify([s.instance,state.plan_revision,state.title_out,state.title_in]):"";
+    const reportKey=!off && reportId(s?.instance,state);
     if(reportKey&&reportKey===graphReportKey&&graphReport){
       host.replaceChildren(...transitionNodes(graphReport,state.status));
       clock(s.now?.elapsed||0,false);
       return;
     }
-    graphReportKey="";graphReport=null;graphCursor=null;
+    graphCursor=null;
     const focused=document.activeElement?.id==="mix-enable";
     host.replaceChildren(...graphPlaceholder(state,null,off));
     if(focused)$(off?"mix-enable":"mix-graph-toggle").focus({preventScroll:true});
     if(off||!state?.ready)return;
-    let data;
-    try{data=await api("active_transition",{key:state.key});}catch{}
+    const data=await readActive(s.instance,state);
     if(!graphOpen||tab!=="now"||seq!==graphRequest||S?.active_transition?.key!==state.key||S?.instance!==s.instance)return;
     const result=data?.transition;
     if(data?.ok&&result?.key===state.key&&result.preview){
-      graphReportKey=reportKey;graphReport=result.preview;
       host.replaceChildren(...transitionNodes(result.preview,result.status));
       clock(S?.now?.elapsed||0,false);
     }else if(result?.key&&result.key!==state.key){
@@ -685,7 +743,7 @@ const Studio = (() => {
     const slot=$("mix-running");
     slot.classList.toggle("hidden",!s.mix);
     if(!s.mix)return;
-    const msg=s.mix.retry ? L("Попробую найти ещё треки","Retrying recommendations") : tr("Бесконечный джем");
+    const msg=s.mix.suspended ? L("Джем приостановлен","Jam on hold") : s.mix.retry ? L("Попробую найти ещё треки","Retrying recommendations") : tr("Бесконечный джем");
     slot.replaceChildren(icon("jam"),h("div",{class:"it"},h("b",{text:msg}),h("small",{class:"cut",text:s.mix.title})),
       button(L("Стоп","Stop"),()=>cmd("mix_stop",{epoch:s.mix.epoch,instance:s.instance}),"tint"));
   }
@@ -707,16 +765,19 @@ const Studio = (() => {
     const key=keyName(t.mix_key);
     const pitch=key?metric(L("Тональность","Key"),key,
       h("span",{class:"mix-key",text:t.mix_key,title:L("Код Camelot","Camelot code")})):null;
-    const edge=(label,value,title)=>Number.isFinite(value)&&value>=0
+    const measured=value=>Number.isFinite(value)&&value>=0;
+    if(!tempo&&!pitch&&!measured(t.mix_intro)&&!measured(t.mix_outro))return null;
+    const edge=(label,value,title)=>measured(value)
       ? metric(label,String(value).replace(".",L(",","."))+L(" с"," s"),null,title)
       : metric(label,"—",null,L("Нет данных о тихом участке","Quiet section not measured"));
     const intro=edge(L("Начало","Intro"),t.mix_intro,L("Примерная длина тихого вступления. Умное сведение может выбрать удар рядом с этой отметкой или сохранить вступление. Фактический вход показан на графике перехода.","Estimated quiet intro. Smart crossfade can use a beat near this point or keep the intro. The transition graph shows the actual entry."));
     const outro=edge(L("Конец","Outro"),t.mix_outro,L("Оценка тихой концовки. Перед переходом Luma проверяет оба канала.","Estimated quiet outro. Luma checks both channels before the transition."));
     return h("span",{class:"mix-facts",role:"group","aria-label":L("Анализ трека","Track analysis")},tempo,pitch,intro,outro);
   }
-  let jobSeq=0,jobTimer,jobPid="";
+  let jobSeq=0,jobTimer,jobPid="",refreshScope,estimateInFlight;
   function leavePlaylist(){
     jobPid="";
+    refreshScope=null;
     jobSeq++;
     clearTimeout(jobTimer);
   }
@@ -737,7 +798,10 @@ const Studio = (() => {
     if(!on&&p.tracks.length<2){leavePlaylist();return;}
     const pid=p.id,instance=S?.instance;
     const stamp=JSON.stringify([instance,pid,PanelI18n.lang,p.tracks.length,on]);
-    if(stamp===jobPid)return;
+    if(stamp===jobPid){
+      refreshScope?.(p.tracks);
+      return;
+    }
     // Restoring the original order keeps the measurements, even for
     // playlists where some silent or unavailable tracks were skipped.
     const measured=p.tracks.some(t=>Number.isFinite(t.mix_intro)||Number.isFinite(t.mix_outro));
@@ -750,10 +814,51 @@ const Studio = (() => {
     status.setAttribute("role","status");
     root.replaceChildren(controls,status);
     const ready=()=>seq===jobSeq&&S?.instance===instance&&viewPl===pid&&detail;
-    let lastJob=null,request=0;
-    let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer;
+    let lastJob=null,request=0,savedOnly=false,busyJob=null,estimateRequest,planSaved=false,scanLinks=false,linkPlan;
+    let reloadRows=false,reloading;
+    const refreshRows=()=>reloading??=loadLibrary().finally(()=>{reloading=null;});
+    // The scope form and a busy scanner need the same local estimate.
+    // Share it while this version of the list and the draft are current.
+    async function requestEstimate(scope){
+      // After a rejected link choice, show the changed tracks before offering
+      // another estimate. A failed library read leaves the existing Retry action.
+      if(reloadRows){
+        const revision=planSeq;
+        await refreshRows();
+        if(!ready()||revision!==planSeq||reloadRows)return null;
+      }
+      // A quick return to the same snapshot can reuse its pending answer.
+      // Only the latest visible draft can issue a follow-up request.
+      const prior=estimateInFlight;
+      if(prior){
+        if(prior.seq!==seq&&prior.instance===instance&&prior.pid===pid&&prior.rows===rows&&prior.scope===scope&&prior.scanLinks===scanLinks)
+          return prior.promise;
+        const revision=planSeq;
+        await prior.promise;
+        if(!ready()||revision!==planSeq)return null;
+      }
+      const ctrl=new AbortController();
+      const timer=setTimeout(()=>ctrl.abort(),5000);
+      const promise=post("/api/cmd",{cmd:"harmonic_plan",instance,pid,scope,...(scanLinks?{scan_links:true}:{})},false,ctrl.signal);
+      estimateInFlight={instance,pid,seq,rows,scope,scanLinks,promise};
+      try{return await promise;}
+      finally{clearTimeout(timer);estimateInFlight=null;}
+    }
+    function getEstimate(scope){
+      if(estimateRequest?.scope!==scope)estimateRequest={scope,promise:requestEstimate(scope)};
+      return estimateRequest.promise;
+    }
+    function forgetEstimate(includeLinks=false){
+      ++planSeq;
+      estimateRequest=lastPlan=null;
+      planSaved=false;
+      scanLinks=includeLinks;
+      linkPlan=undefined;
+      clearTimeout(planTimer);
+    }
+    let scope=p.tracks.length>50?String(Math.min(100,p.tracks.length)):"all",planSeq=0,scopePending=false,scopeValid=true,scopeTotal=null,planTimer,lastPlan;
     let limited=!on&&p.tracks.length>50;
-    const customizable=!on&&p.tracks.length>2&&!limited;
+    const customizable=!on&&!limited;
     const scopeHelp=hint("");
     const scopeNumber=h("input",{class:"inp mix-number",type:"text",inputmode:"numeric",autocomplete:"off",
       maxlength:15,"aria-label":L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks")});
@@ -768,23 +873,31 @@ const Studio = (() => {
       scopeNumber.setAttribute("inputmode",value==="hours"?"decimal":"numeric");
       scopeNumber.setAttribute("aria-label",value==="hours"?L("\u0427\u0430\u0441\u044b \u043c\u0443\u0437\u044b\u043a\u0438","Listening hours"):L("\u041a\u043e\u043b\u0438\u0447\u0435\u0441\u0442\u0432\u043e \u0442\u0440\u0435\u043a\u043e\u0432","Number of tracks"));
       scopeNumber.classList.toggle("hidden",value==="all");
+      forgetEstimate();
       previewScope();
     });
     scopeNumber.classList.toggle("hidden",scopeSelect.value==="all");
     scopeNumber.oninput=()=>{
       drafts[scopeSelect.value]=scopeNumber.value;
-      ++planSeq;scopePending=true;scopeValid=false;scopeTotal=null;toggle.disabled=true;
-      clearTimeout(planTimer);
+      forgetEstimate();scopePending=true;scopeValid=false;scopeTotal=null;toggle.disabled=true;
       planTimer=setTimeout(previewScope,250);
     };
-    scopeNumber.onchange=()=>{drafts[scopeSelect.value]=scopeNumber.value;clearTimeout(planTimer);previewScope();};
+    scopeNumber.onchange=()=>{
+      if(drafts[scopeSelect.value]!==scopeNumber.value)forgetEstimate();
+      drafts[scopeSelect.value]=scopeNumber.value;
+      clearTimeout(planTimer);previewScope();
+    };
     const scopeField=h("div",{class:"tool-group mix-scope"},
       field(L("\u041e\u0431\u044a\u0451\u043c \u0430\u043d\u0430\u043b\u0438\u0437\u0430","Analysis scope"),h("div",{class:"mix-scope-inputs"},scopeSelect,scopeNumber)),scopeHelp);
     async function previewScope(){
-      if(!limited||!ready())return;
+      if(!limited||!ready()||controls.lastChild!==scopeField)return;
       clearTimeout(planTimer);
-      const seq=++planSeq;
       const mode=scopeSelect.value,raw=scopeNumber.value.trim().replace(",",".");
+      const plan=JSON.stringify([mode,raw]);
+      // The input debounce and a later blur describe the same draft.
+      if(plan===lastPlan)return;
+      const seq=++planSeq;
+      lastPlan=plan;
       const value=Number(raw);
       scope=mode==="all"?"all":mode==="hours"?raw+"h":raw;
       scopeTotal=null;
@@ -797,25 +910,73 @@ const Studio = (() => {
         scopeHelp.textContent=mode==="hours"?L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u0447\u0438\u0441\u043b\u043e \u0447\u0430\u0441\u043e\u0432 \u0431\u043e\u043b\u044c\u0448\u0435 \u043d\u0443\u043b\u044f.","Enter a positive number of hours."):L("\u0423\u043a\u0430\u0436\u0438\u0442\u0435 \u043c\u0438\u043d\u0438\u043c\u0443\u043c 2 \u0442\u0440\u0435\u043a\u0430.","Enter at least 2 tracks.");
         return;
       }
+      // Keep focus in this field while replacing its action. A user who
+      // tabs elsewhere during the request keeps the new focus.
+      if(document.activeElement?.parentElement===scopeHelp){
+        scopeHelp.tabIndex=-1;
+        scopeHelp.focus({preventScroll:true});
+      }
+      function offer(label,action){
+        const control=button(label,action,"tint");
+        scopeHelp.append(" ",control);
+        if(document.activeElement===scopeHelp)control.focus({preventScroll:true});
+      }
       scopePending=true;
       scopeHelp.textContent=L("Оцениваем объём анализа…","Estimating analysis scope…");
-      const res=await api("harmonic_plan",{instance,pid,scope}).catch(()=>null);
+      let res=await getEstimate(scope);
       if(!ready()||seq!==planSeq)return;
+      // The estimate can see an edit before this dock's library update.
+      // A changed row starts a fresh local estimate in refreshScope.
+      if(scanLinks&&res?.library_rev>lib.rev){
+        await refreshRows();
+        if(!ready()||seq!==planSeq)return;
+        if(res.library_rev>lib.rev)res=null;
+      }
       scopePending=false;
       scopeValid=!!res?.ok&&Number.isFinite(res.total);
       toggle.disabled=!scopeValid;
       if(!scopeValid){
+        forgetEstimate();
         scopeHelp.textContent=res?.error||L("Оценка пока недоступна","Estimate unavailable");
-        scopeHelp.append(" ",button(L("Повторить","Retry"),()=>previewScope(),"tint"));
+        offer(L("Повторить","Retry"),()=>previewScope());
         return;
       }
       scopeTotal=res.total;
+      // The forecast and the scanner status can arrive in either order.
+      planSaved=!!res.saved_only;
+      if(savedOnly||planSaved||!res.link_scans)scanLinks=false;
+      linkPlan=scanLinks?res.link_plan:undefined;
+      if((savedOnly||planSaved)&&res.can_mix_saved===false){
+        scopeValid=false;
+        toggle.disabled=true;
+        // A delayed forecast may outlive the scanner's final status.
+        if(planSaved&&busyJob===null)poll();
+        scopeHelp.textContent=L("В выбранной части нужны замеры хотя бы двух треков.","Select at least two measured tracks.");
+        return;
+      }
       const minutes=v=>Math.max(1,Math.ceil(v/60));
-      const eta=res.new_scans===0?L("Без новых замеров","No new scans"):
-        L("примерно ","about ")+minutes(res.eta_low)+"–"+minutes(res.eta_high)+L(" мин"," min");
-      scopeHelp.textContent=res.total+" / "+p.tracks.length+L(" треков · "," tracks · ")+
-        L("до ","up to ")+res.new_scans+L(" новых замеров · "," new scans · ")+eta+
+      const n=res.new_scans;
+      let work=L("Без новых замеров","No new scans");
+      if(n>0){
+        const low=minutes(res.eta_low),high=minutes(res.eta_high);
+        const unit=L(n%10===1&&n%100!==11?" нового замера":" новых замеров",n===1?" new scan":" new scans");
+        work=L("до ","up to ")+n+unit+L(" · примерно "," · about ")+
+          (low===high?low:low+"–"+high)+L(" мин"," min");
+      }else if(res.can_mix_saved===false){
+        work=L("Пока мало замеров, сохраним исходный порядок","Too few measurements yet. Original order retained.");
+      }
+      scopeHelp.textContent=res.total+" / "+p.tracks.length+L(" треков · "," tracks · ")+work+
+        (res.deferred?L(" · при воспроизведении "," · during playback ")+res.deferred:"")+
         (res.estimated_duration&&scope.endsWith("h")?L(" (длительности оценочные)"," (estimated durations)"):"");
+      if(!savedOnly&&!planSaved&&res.link_scans>0){
+        const label=scanLinks?L("Без анализа по ссылкам","Skip link analysis"):
+          L("Добавить анализ по ссылкам","Include link analysis")+" · "+res.link_scans;
+        offer(label,()=>{
+          if(!ready()||seq!==planSeq||toggle.disabled||savedOnly)return;
+          forgetEstimate(!scanLinks);
+          return previewScope();
+        });
+      }else if(document.activeElement===scopeHelp)toggle.focus({preventScroll:true});
     }
     const toggle=h("button",{type:"button",class:"mix-toggle",role:"switch","aria-checked":String(on),
       "aria-describedby":"mix-help",onclick:()=>{
@@ -830,15 +991,17 @@ const Studio = (() => {
       const focused=controls.contains?.(document.activeElement);
       if(controls.firstChild!==toggle||limited&&controls.lastChild!==scopeField){
         controls.replaceChildren(toggle,...(limited?[scopeField]:[]));
-        if(limited)previewScope();
       }
+      if(limited)previewScope();
       toggle.disabled=scopePending||limited&&!scopeValid;
       scopeSelect.disabled=false;
       scopeNumber.disabled=false;
       if(focused)toggle.focus({preventScroll:true});
       status.classList.remove("mix-eta");
       status.textContent=message||(on
-        ?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order.")
+        ?measured?L("Выключите, чтобы вернуть исходный порядок.","Turn off to restore the original order."):
+          L("Пока сохранён исходный порядок. Замеры появятся при воспроизведении. Включите микс повторно, чтобы их применить.",
+            "Original order retained. Playback adds measurements. Turn the mix off and on to use them.")
         :L("Расставит треки по темпу, тональности и звучанию.","Matches tracks by tempo, key and sound."));
       if(customizable&&!limited){
         status.append(" ",button(L("Ограничить анализ","Limit analysis"),()=>{
@@ -870,15 +1033,25 @@ const Studio = (() => {
       return run("harmonic_cancel",lastJob);
     }},icon("x"),tr("Отмена"));
     function poll(delay=1000){
+      clearTimeout(jobTimer);
       jobTimer=setTimeout(()=>{if(ready()&&tab==="lists"&&detail)run("harmonic_status");else jobPid="";},delay);
     }
     async function run(action,job){
       clearTimeout(jobTimer);
       const current=++request;
+      const saved=action==="harmonic_start"&&(savedOnly||planSaved);
+      const links=action==="harmonic_start"&&!saved&&scanLinks;
+      // A retry after cancellation or an error starts local again.
+      const reviewed=linkPlan;
+      if(links)forgetEstimate();
       const res=action==="harmonic_status"?await read("/api/harmonic").catch(()=>null):
-        await api(action,{instance,pid,job,...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
+        await api(action,{instance,pid,job,
+          ...(saved?{saved_only:true}:links?{scan_links:true,link_plan:reviewed}:{}),
+          ...(limited&&action==="harmonic_start"?{scope,...(scopeTotal===null?{}:{expected_total:scopeTotal})}:{})});
       if(!ready()||current!==request)return;
       if(action==="harmonic_start"&&limited&&res?.plan_changed){
+        reloadRows=links;
+        forgetEstimate();
         showSwitch(res.error);
         await previewScope();
         return;
@@ -896,13 +1069,29 @@ const Studio = (() => {
       }
       if(res.state==="running") {
         const other=res.pid && res.pid!==pid;
-        if(other&&(on||measured)){
-          if(!on)showSwitch(L("Используем сохранённые замеры. Треки без замеров останутся в конце.",
-            "Uses saved measurements. Unmeasured tracks stay at the end."));
-          else if(lastJob!==null)showSwitch();
+        if(other&&on){
+          if(lastJob!==null)showSwitch();
           lastJob=null;
           return;
         }
+        if(other&&!estimateRequest&&!scopeValid&&controls.firstChild===toggle){
+          poll();return;
+        }
+        if(other&&(busyJob!==res.job||!estimateRequest)){
+          const revision=planSeq;
+          const plan=await getEstimate(scope);
+          if(!ready()||current!==request)return;
+          if(revision!==planSeq){poll();return;}
+          busyJob=res.job;
+          savedOnly=!!(plan?.ok&&plan.can_mix_saved);
+          if(!savedOnly&&controls.firstChild===toggle)lastJob=null;
+          if(savedOnly){
+            showSwitch(L("Используем сохранённые замеры. Треки без замеров останутся в конце.",
+              "Uses saved measurements. Unmeasured tracks stay at the end."));
+            lastJob=res.job;
+          }
+        }
+        if(other&&savedOnly){poll();return;}
         if(lastJob!==res.job){
           lastJob=res.job;
           const action=other?button(L("Открыть","Open"),()=>openPlaylist(res.pid),"gbtn mix-open"):cancel;
@@ -924,6 +1113,12 @@ const Studio = (() => {
         poll(action==="harmonic_start"?100:1000);
         return;
       }
+      if(busyJob!==null||planSaved&&!scopeValid){
+        savedOnly=false;
+        busyJob=null;
+        forgetEstimate();
+        if(lastJob===null)previewScope();
+      }
       // Only the library owns the switch. An old completed job can still
       // be reported after the user has restored the original order.
       if(!on&&res.state==="done"&&res.result_pid===pid&&(lastJob===res.job||action==="harmonic_start")){
@@ -932,10 +1127,30 @@ const Studio = (() => {
       }
       if(lastJob!==null||action!=="harmonic_status"||res.state==="error"&&res.pid===pid){
         const cancelled=res.state==="cancelled"&&res.pid===pid;
-        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):res.error);
+        const error=action==="harmonic_status"&&res.pid!==pid?undefined:res.error;
+        showSwitch(cancelled?L("Анализ отменён","Analysis canceled"):error);
       }
       lastJob=null;
     }
+    // A replacement or reorder can change the work at the same row count.
+    // Keep the draft and ignore title, artwork and unrelated library edits.
+    let rows=p.tracks;
+    refreshScope=next=>{
+      if(rows===next)return;
+      reloadRows=false;
+      const before=rows;
+      rows=next;
+      if((!limited&&!estimateRequest)||!rows.some((a,i)=>{
+        const b=before[i];
+        return a.url!==b.url||a.row_id!==b.row_id||a.duration!==b.duration||
+          a.mix_intro!==b.mix_intro||a.mix_outro!==b.mix_outro||a.mix_bpm!==b.mix_bpm||
+          a.mix_key!==b.mix_key||a.mix_duration!==b.mix_duration||!!a.spotify_mix!==!!b.spotify_mix;
+      }))return;
+      // The form may be hidden by another scan. Forget the old estimate
+      // now and request a replacement only when the fields are visible.
+      forgetEstimate();
+      if(!scopeSelect.disabled)previewScope();
+    };
     showSwitch();
     if(restoreFocus)toggle.focus({preventScroll:true});
     run("harmonic_status");
@@ -1096,5 +1311,5 @@ const Studio = (() => {
     $("users-tab").onclick=$("ban-viewers").onclick=()=>openSheet("viewers");
     for(const name of ["social","fade","duck"])$("open-"+name).onclick=()=>openSheet(name);
   }
-  return {init,settings,state,currentGraph,clock,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing};
+  return {init,settings,state,currentGraph,readActive,clock,overlap,history,label,open,playlist,leavePlaylist,mixFacts,keyName,jam,waits,restrict,viewer,block,processing,drawCue,graphStatus};
 })();

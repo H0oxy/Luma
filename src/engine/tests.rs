@@ -14,6 +14,35 @@ fn enqueue(e: &mut Engine, n: u8) -> u64 {
 }
 
 #[test]
+fn desktop_spectrum_follows_the_face_and_music_lighting() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    for theme in [
+        "snapshot", "garden", "jelly", "shards", "cassette", "cat", "deck", "pulse", "orbit",
+    ] {
+        e.s["widget_theme"] = json!(theme);
+        for mode in ["cover", "mini", "auto"] {
+            e.s["personal_overlay"] = json!({"theme":theme,"mode":mode});
+            for lights in [false, true] {
+                e.s["music_glow"] = json!(lights);
+                let uses_bars = match theme {
+                    "deck" | "pulse" | "orbit" => true,
+                    "cassette" | "cat" => mode != "cover",
+                    _ => false,
+                };
+                assert_eq!(
+                    e.personal_snapshot()["widget_meter"] != false,
+                    uses_bars || lights,
+                    "{theme} {mode} {lights}"
+                );
+                assert!(e.widget_snapshot().get("widget_meter").is_none());
+            }
+        }
+    }
+}
+
+#[test]
 fn deck_preserves_slots_priority_and_privacy_without_advancing() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());
@@ -135,6 +164,7 @@ async fn priority_request_promotes_its_lookup_and_cancels_the_rest() {
         let head_id = enqueue(&mut e, 2);
         e.orders[0].meta["thumbnail"] = json!("https://example.com/cover.jpg");
         enqueue(&mut e, 3);
+        e.orders[1].meta["thumbnail"] = json!("https://example.com/other.jpg");
         let mut job = |i: usize| {
             let (promoted, rx) = tokio::sync::watch::channel(false);
             let item = e.orders[i].clone();
@@ -148,6 +178,20 @@ async fn priority_request_promotes_its_lookup_and_cancels_the_rest() {
         };
         let head = job(0);
         let other = job(1);
+        assert_eq!(e.snapshot()["cover_preload"].as_array().unwrap().len(), 2);
+        assert_eq!(
+            e.widget_snapshot()["cover_preload"]
+                .as_array()
+                .unwrap()
+                .len(),
+            1
+        );
+        e.paused = true;
+        assert_eq!(e.widget_snapshot()["cover_preload"], json!([]));
+        e.paused = false;
+        e.s["widget_mode"] = json!("off");
+        assert_eq!(e.widget_snapshot()["cover_preload"], json!([]));
+        e.s["widget_mode"] = json!("cover");
         e.prefetch_next();
         assert_eq!(e.upcoming.len(), 1);
         assert_eq!(e.upcoming[0].item.id, head_id);
@@ -162,6 +206,173 @@ async fn priority_request_promotes_its_lookup_and_cancels_the_rest() {
     head.changed().await.unwrap();
     assert!(*head.borrow());
     assert!(other.changed().await.is_err());
+}
+
+#[test]
+fn a_timed_preload_has_one_lookup_even_for_a_request() {
+    let transient = anyhow::Error::new(music::Issue::Network);
+    for request in [false, true] {
+        assert!(Lookup::Preload.quick_retry(request, &transient));
+        assert!(!Lookup::RetryPreload.quick_retry(request, &transient));
+        assert_eq!(Lookup::Start.quick_retry(request, &transient), request);
+        assert!(!Lookup::Recover.quick_retry(request, &transient));
+        for failure in [
+            anyhow::Error::new(music::Issue::RateLimit),
+            anyhow::Error::new(music::Issue::Busy),
+            anyhow::Error::new(music::YoutubeVerification),
+            anyhow::Error::new(music::Unavailable("blocked".into())),
+        ] {
+            assert!(!Lookup::Preload.quick_retry(request, &failure));
+            assert!(!Lookup::Start.quick_retry(request, &failure));
+        }
+    }
+}
+
+#[tokio::test]
+async fn pausing_or_changing_routes_revokes_the_previous_retry_before_the_worker_polls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let (id, head) = {
+        let mut e = app.inner.lock();
+        e.enqueue_manual(track(1));
+        let item = &e.orders[0];
+        let id = item.id;
+        assert!(
+            item.ready
+                .set(Err(music::Unavailable("local".into())))
+                .is_ok()
+        );
+        e.prefetch_next();
+        let head = e.retry_head.subscribe();
+        assert_eq!(*head.borrow(), Some(id));
+        e.command(&json!({"cmd":"pause"}));
+        (id, head)
+    };
+    let mut retry = std::pin::pin!(Preload::retry_turn(id, head.clone()));
+    assert!(futures_util::poll!(&mut retry).is_pending());
+    {
+        let mut e = app.inner.lock();
+        e.command(&json!({"cmd":"pause"}));
+        e.prefetch_next();
+    }
+    assert!(matches!(
+        futures_util::poll!(&mut retry),
+        std::task::Poll::Ready(true)
+    ));
+    let task = {
+        let mut e = app.inner.lock();
+        let old = e.upcoming[0].task.abort_handle();
+        e.s["music_proxy"] = json!("http://127.0.0.1:9");
+        e.refresh_route();
+        assert!(e.upcoming.is_empty());
+        assert_eq!(*head.borrow(), None);
+        old
+    };
+    timeout(Duration::from_secs(1), async {
+        while !task.is_finished() {
+            sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("stale route kept the old task");
+}
+
+#[tokio::test]
+#[ignore = "Isolated mock of provider cooldown and queue edits"]
+async fn a_provider_retry_follows_the_live_queue_after_a_manual_reorder() {
+    use crate::music::youtube_budget::{ResponseLog, blocked_until, reset_for_fixture};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    reset_for_fixture();
+    ResponseLog::default().inspect("HTTP Error 429");
+    let end = blocked_until().unwrap();
+    let (a, b) = {
+        let mut e = app.inner.lock();
+        e.s["music_proxy"] = json!("http://127.0.0.1:9");
+        e.s["music_sites"] = json!(["youtube.com"]);
+        for id in ["fixture0081", "fixture0082"] {
+            let url = format!("https://www.youtube.com/watch?v={id}");
+            assert!(music::fallback::youtube(&url));
+            assert_eq!(
+                e.enqueue_manual(json!({"url":url,"title":id,"duration":180})),
+                json!({})
+            );
+        }
+        e.prefetch_next();
+        assert_eq!(e.upcoming.len(), 2);
+        (e.orders[0].id, e.orders[1].id)
+    };
+    // Let both tasks reach the closed gate, including the staggered second
+    // slot. Install local failures before the gate opens. No helper is needed.
+    sleep(Duration::from_millis(650)).await;
+    let viewer_id = {
+        let mut e = app.inner.lock();
+        assert!(end > Instant::now() + Duration::from_secs(2));
+        for item in &e.orders {
+            assert!(
+                item.ready
+                    .set(Err(music::Unavailable("fixture".into())))
+                    .is_ok()
+            );
+        }
+        e.command(&json!({"cmd":"q_move","eid":b,"target":a,"after":false}));
+        e.prefetch_next();
+        assert_eq!(e.upcoming[0].item.id, b);
+        assert_eq!(e.upcoming[1].item.id, a);
+        assert!(
+            !e.upcoming[0].task.is_finished(),
+            "new first row already lost its retry"
+        );
+        assert!(!e.upcoming[1].task.is_finished());
+
+        // An explicit choice temporarily owns the same media key as B.
+        // The personal entry must wait even as the provider clock opens.
+        let same = e.orders[0].meta.clone();
+        let viewer = e.entry(Origin::Order("local".into()), same, "viewer".into());
+        let id = viewer.id;
+        e.orders.push_front(viewer.clone());
+        e.arm(Mode::Queue, viewer);
+        e.prefetch_next();
+        assert_eq!(e.navigation_target(), Some(id));
+        id
+    };
+    tokio::time::sleep_until((end + Duration::from_millis(60)).into()).await;
+    let done = |id| {
+        let e = app.inner.lock();
+        e.upcoming
+            .iter()
+            .find(|job| job.item.id == id)
+            .unwrap()
+            .task
+            .is_finished()
+    };
+    let wait = |id| {
+        timeout(Duration::from_secs(1), async move {
+            while !done(id) {
+                sleep(Duration::from_millis(10)).await;
+            }
+        })
+    };
+    assert!(
+        !done(a) && !done(b),
+        "a different occurrence owned playback"
+    );
+    {
+        let mut e = app.inner.lock();
+        e.command(&json!({"cmd":"remove","eid":viewer_id}));
+        e.prefetch_next();
+        assert_eq!(e.upcoming[0].item.id, b);
+    }
+    wait(b).await.expect("the new first row did not retry");
+    assert!(!done(a), "the old first row retried out of turn");
+    {
+        let mut e = app.inner.lock();
+        e.command(&json!({"cmd":"remove","eid":b}));
+        e.prefetch_next();
+        assert_eq!(e.upcoming[0].item.id, a);
+    }
+    wait(a).await.expect("the remaining row did not resume");
+    reset_for_fixture();
 }
 
 #[tokio::test]
@@ -266,6 +477,30 @@ fn failed_reconnect_keeps_order_position_and_next_item() {
     e.take_next();
     assert_eq!(e.snapshot()["now"]["eid"], next);
     assert_eq!(e.elapsed(), 0.);
+}
+
+#[cfg(windows)]
+#[test]
+fn primary_loss_corrects_only_personal_retry_and_never_request_credit() {
+    for (origin, request) in [(Origin::Manual, false), (Origin::Order("1".into()), true)] {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, mut replies) = App::new(dir.path());
+        let mut e = app.inner.lock();
+        let song = e.entry(origin, track(1), "viewer".into());
+        e.select_entry(song, 3.);
+        let next = enqueue(&mut e, 2);
+        let error = e.playback.test_device_loss(true);
+        let proposed = e.playback.local_retry_position(&error);
+        let submitted = e.playback.played();
+        assert!(proposed < submitted);
+        assert_eq!(e.playback.heard(), submitted);
+        assert!(e.retry(0, &error));
+        assert_eq!(e.position, 3. + if request { submitted } else { proposed });
+        assert_eq!(e.current.as_ref().unwrap().heard, submitted);
+        assert_eq!(e.playback.played(), 0.);
+        assert_eq!(e.orders[0].id, next);
+        assert!(replies.try_recv().is_err());
+    }
 }
 
 #[test]
@@ -579,6 +814,104 @@ async fn previous_restarts_after_listening_inside_a_previously_trimmed_intro() {
 }
 
 #[test]
+fn local_setup_error_holds_personal_track_without_a_youtube_prompt() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    e.lib.add(
+        &pid,
+        vec![
+            json!({"title":"First","url":"https://youtu.be/abcdef12345"}),
+            track(2),
+        ],
+    );
+    e.take_next();
+    let id = e.current.as_ref().unwrap().id;
+    for msg in [
+        "HTTP Error 407: Proxy Authentication Required",
+        "ffmpeg not found",
+        "Failed to load Python DLL",
+    ] {
+        let err = music::extraction_error(&format!("ERROR: {msg} private-test"));
+        assert!(!e.retry(0, &err));
+        assert!(e.paused && !e.reconnecting);
+        assert!(e.snapshot()["youtube_prompt"].is_null());
+        assert!(!e.snapshot()["notices"].to_string().contains("private-test"));
+        e.command(&json!({"cmd":"pause","eid":id}));
+        assert!(!e.paused);
+        assert_eq!(e.current.as_ref().unwrap().id, id);
+    }
+}
+
+#[test]
+fn youtube_audio_timeout_holds_the_track_after_one_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, mut replies) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    e.s["music_proxy"] = json!("http://example:dummy@127.0.0.1:8080");
+    e.refresh_route();
+    e.enqueue_manual(json!({"title":"Current","url":"https://youtu.be/abcdef12345"}));
+    e.enqueue_manual(track(2));
+    e.take_next();
+    let id = e.current.as_ref().unwrap().id;
+    let next = e.orders.front().unwrap().id;
+    let error = music::Issue::YoutubeAudioTimeout.into();
+    assert!(e.retry(0, &error));
+    assert!(e.reconnecting && !e.paused);
+    assert!(e.proxy_audio_error.is_none());
+    assert!(!e.retry(1, &error));
+    assert!(e.paused && !e.reconnecting);
+    assert_eq!(e.current.as_ref().unwrap().id, id);
+    assert_eq!(e.orders.front().unwrap().id, next);
+    assert_eq!(e.elapsed(), 0.);
+    assert!(replies.try_recv().is_err() && e.log.is_empty());
+    let state = e.snapshot();
+    assert!(state["youtube_prompt"].is_null());
+    assert!(
+        state["proxy_audio_error"]
+            .as_str()
+            .unwrap()
+            .contains("googlevideo.com")
+    );
+    assert!(!state.to_string().contains("dummy"));
+    assert!(e.widget_snapshot().get("proxy_audio_error").is_none());
+    e.command(&json!({"cmd":"pause","eid":id}));
+    assert!(!e.paused && e.current.as_ref().unwrap().id == id);
+    e.command(&json!({"cmd":"skip","eid":id}));
+    e.take_next();
+    assert_eq!(e.current.as_ref().unwrap().id, next);
+}
+
+#[test]
+fn youtube_audio_retry_limit_uses_the_cause_even_when_context_says_timeout() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut e = app.inner.lock();
+    for issue in [
+        music::Issue::YoutubeAudioTls,
+        music::Issue::YoutubeAudioTimeout,
+        music::Issue::YoutubeAudioWaiting,
+    ] {
+        let error = anyhow::Error::from(issue).context("network timeout");
+        assert!(e.retry_stream(0, &error));
+        for n in [1, 2, u8::MAX] {
+            assert!(!e.retry_stream(n, &error));
+            assert_eq!(e.proxy_audio_error, Some(issue));
+        }
+    }
+    for issue in [
+        music::Issue::ProxyAuth,
+        music::Issue::Certificate,
+        music::Issue::YoutubeAudioRejected,
+    ] {
+        assert!(!e.retry_stream(0, &issue.into()));
+    }
+    assert!(!music::Issue::YoutubeAudioRejected.message().contains("407"));
+    assert!(e.retry_stream(u8::MAX, &music::Issue::Network.into()));
+}
+
+#[test]
 fn youtube_verification_keeps_the_current_song_for_retry_or_skip() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = App::new(dir.path());
@@ -622,14 +955,184 @@ async fn youtube_signin_keeps_the_resume_position_and_personal_queue() {
     e.take_next();
     e.position = 23.5;
     let id = e.current.as_ref().unwrap().id;
-    assert!(!e.retry(0, &music::YoutubeVerification.into()));
+    let reason = music::fallback::Miss::Offline;
+    let private = youtube::with_alternate(
+        music::YoutubeVerification.into(),
+        anyhow::anyhow!("private-marker"),
+    );
+    assert!(!private.to_string().contains("private-marker"));
+    assert!(!private.is::<music::fallback::Miss>());
+    let error = youtube::with_alternate(music::YoutubeVerification.into(), reason.into());
+    assert!(error.is::<music::YoutubeVerification>() && !music::connection_lost(&error));
+    assert!(!e.retry(0, &error));
     assert!(e.paused);
     assert_eq!(e.snapshot()["youtube_prompt"]["eid"], id);
+    assert_eq!(
+        e.snapshot()["youtube_prompt"]["alternate"],
+        reason.to_string()
+    );
     assert_eq!(e.position, 23.5);
     assert_eq!(e.orders.front().unwrap().meta["title"], "Song 2");
     e.command(&json!({"cmd":"pause","eid":id}));
     assert_eq!(e.position, 23.5);
     assert!(e.snapshot()["youtube_prompt"].is_null());
+}
+
+#[tokio::test]
+async fn youtube_signin_cancel_is_bound_to_one_check_and_never_resumes_the_queue() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let target = {
+        let mut e = app.inner.lock();
+        e.enqueue_manual(json!({"title":"Current","url":"https://youtu.be/abcdef12345"}));
+        e.enqueue_manual(track(2));
+        e.take_next();
+        e.position = 19.;
+        assert!(!e.retry(0, &music::YoutubeVerification.into()));
+        let prompt = e.youtube_prompt_view();
+        json!({"instance":e.instance,"eid":prompt["eid"],"prompt":prompt["id"],"action":"guest"})
+    };
+    let mut previous = 0;
+    for _ in 0..2 {
+        let mut pending = Box::pin(Engine::youtube_with(
+            &app.inner,
+            &target,
+            async |_, _, _| std::future::pending().await,
+        ));
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        let id = app.inner.lock().youtube_prompt_view()["check"]
+            .as_u64()
+            .unwrap();
+        assert_ne!(id, previous);
+        let mut cancel = target.clone();
+        cancel["action"] = json!("cancel");
+        cancel["check"] = json!(previous);
+        assert!(Engine::youtube(&app.inner, &cancel).await.is_err());
+        assert!(futures_util::poll!(&mut pending).is_pending());
+        cancel["check"] = json!(id);
+        assert_eq!(
+            Engine::youtube(&app.inner, &cancel).await.unwrap()["cancelled"],
+            true
+        );
+        assert_eq!(pending.await.unwrap()["cancelled"], true);
+        let e = app.inner.lock();
+        assert!(e.paused && e.youtube_source.is_none());
+        assert_eq!(e.position, 19.);
+        assert_eq!(e.orders.front().unwrap().meta["title"], "Song 2");
+        assert_eq!(e.youtube_prompt_view()["id"], target["prompt"]);
+        assert!(e.youtube_prompt_view()["check"].is_null());
+        previous = id;
+    }
+
+    // Never invoke a real shell in this test. Accept no client-supplied URL,
+    // profile, permission or stale player identity for the website action.
+    let mut website = target;
+    website["action"] = json!("open");
+    for extra in ["url", "source", "remember", "profile", "check"] {
+        let mut invalid = website.clone();
+        invalid[extra] = json!("test");
+        assert!(Engine::youtube(&app.inner, &invalid).await.is_err());
+    }
+    website["prompt"] = json!(0);
+    assert!(Engine::youtube(&app.inner, &website).await.is_err());
+}
+
+#[tokio::test]
+async fn youtube_guest_retries_once_without_consent_and_holds_a_repeat_challenge() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let mut request = {
+        let mut e = app.inner.lock();
+        e.enqueue_manual(json!({"title":"Current","url":"https://youtu.be/abcdef12345"}));
+        e.enqueue_manual(track(2));
+        e.take_next();
+        e.position = 23.5;
+        e.youtube_source = Some(Arc::new(music::youtube::Source::Browser("test".into())));
+        assert!(!e.retry(0, &music::YoutubeVerification.into()));
+        assert!(e.youtube_source.is_none());
+        let prompt = e.youtube_prompt_view();
+        json!({"instance":e.instance,"eid":prompt["eid"],"prompt":prompt["id"],"action":"guest"})
+    };
+    for (field, value) in [("source", json!("chrome")), ("remember", json!(true))] {
+        let mut mixed = request.clone();
+        mixed[field] = value;
+        assert!(
+            Engine::youtube_with(&app.inner, &mixed, async |_, _, _| panic!("mixed input"))
+                .await
+                .is_err()
+        );
+    }
+    let mut calls = 0;
+    let result = Engine::youtube_with(&app.inner, &request, async |source, page, proxy| {
+        calls += 1;
+        assert!(matches!(source, music::youtube::Source::Guest));
+        assert_eq!(
+            music::youtube::watch_url(page).unwrap(),
+            "https://www.youtube.com/watch?v=abcdef12345"
+        );
+        assert!(proxy.is_empty());
+        Err("Sign-in required")
+    })
+    .await;
+    assert_eq!(result.unwrap_err(), "Sign-in required");
+    assert_eq!(calls, 1);
+    {
+        let e = app.inner.lock();
+        assert!(e.paused && e.youtube_source.is_none());
+        assert_eq!(e.position, 23.5);
+        assert_eq!(e.youtube_prompt_view()["id"], request["prompt"]);
+        assert_eq!(e.orders.front().unwrap().meta["title"], "Song 2");
+    }
+    request["action"] = json!("skip");
+    Engine::youtube(&app.inner, &request).await.unwrap();
+    assert!(Engine::youtube(&app.inner, &request).await.is_err());
+    let mut e = app.inner.lock();
+    e.take_next();
+    assert_eq!(e.snapshot()["now"]["title"], "Song 2");
+}
+
+#[tokio::test]
+async fn youtube_guest_reuses_one_verified_result_and_preserves_position() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = App::new(dir.path());
+    let request = {
+        let mut e = app.inner.lock();
+        e.enqueue_manual(json!({"title":"Current","url":"https://youtu.be/abcdef12345"}));
+        e.take_next();
+        e.position = 7.5;
+        assert!(!e.retry(0, &music::YoutubeVerification.into()));
+        let prompt = e.youtube_prompt_view();
+        json!({"instance":e.instance,"eid":prompt["eid"],"prompt":prompt["id"],"action":"guest"})
+    };
+    Engine::youtube_with(&app.inner, &request, async |source, page, _| {
+        assert!(matches!(source, music::youtube::Source::Guest));
+        Ok(Track {
+            initial: None,
+            secondary: None,
+            checked: Instant::now(),
+            meta: json!({"title":"Current","url":page}),
+            audio: music::Stream {
+                url: "https://example.test/fixture".into(),
+                headers: String::new(),
+            },
+            site: "youtube.com".into(),
+            video: None,
+            proxy: String::new(),
+        })
+    })
+    .await
+    .unwrap();
+    assert!(
+        Engine::youtube_with(&app.inner, &request, async |_, _, _| panic!("duplicate"))
+            .await
+            .is_err()
+    );
+    let e = app.inner.lock();
+    assert!(!e.paused && e.youtube_source.is_none() && e.youtube_prompt.is_none());
+    assert_eq!(e.position, 7.5);
+    let current = e.current.as_ref().unwrap();
+    assert_eq!(request["eid"], current.id);
+    assert!(current.ready.get().unwrap().is_ok());
 }
 
 #[tokio::test]
@@ -650,24 +1153,58 @@ async fn youtube_signin_preserves_live_selection_and_rejects_stale_requests() {
         e.take_next();
         let selected = e.predict_song(&pid, 1).unwrap();
         let eid = selected.id;
-        e.arm(Mode::Playlist, selected);
-        assert!(e.challenge_selection());
+        let selected_at = e.next_id;
+        e.arm(Mode::Playlist { selected_at }, selected);
+        let reason = music::fallback::Miss::Mismatch;
+        let error = youtube::with_alternate(music::YoutubeVerification.into(), reason.into());
+        assert!(e.challenge_selection(&error));
         let view = e.snapshot();
         assert_eq!(view["now"]["title"], "Song 1");
         assert_eq!(view["youtube_prompt"]["eid"], eid);
         assert_eq!(view["youtube_prompt"]["title"], "Chosen");
+        assert_eq!(view["youtube_prompt"]["alternate"], reason.to_string());
         assert!(e.selection.is_none() && !e.paused);
         json!({"instance": e.instance, "eid":eid,"prompt":view["youtube_prompt"]["id"],"source":"bad:profile"})
     };
     assert!(Engine::youtube(&app.inner, &request).await.is_err());
+    for key in ["profile", "path", "args", "proxy"] {
+        let mut extra = request.clone();
+        extra[key] = json!("synthetic");
+        assert_eq!(
+            Engine::youtube(&app.inner, &extra).await.unwrap_err(),
+            crate::i18n::text("Неизвестный параметр входа", "Unknown sign-in parameter")
+        );
+    }
+    let mut unknown = request.clone();
+    unknown.as_object_mut().unwrap().remove("source");
+    unknown["action"] = json!("other");
+    assert_eq!(
+        Engine::youtube(&app.inner, &unknown).await.unwrap_err(),
+        crate::i18n::text("Неизвестное действие", "Unknown action")
+    );
+    let mut choice = unknown;
+    choice["action"] = json!("guest");
+    let refusal = Engine::youtube_with(&app.inner, &choice, async |source, page, _| {
+        assert!(matches!(source, music::youtube::Source::Guest));
+        assert!(page.contains("abcdef12345"));
+        Err("Sign-in required")
+    })
+    .await;
+    assert_eq!(refusal.unwrap_err(), "Sign-in required");
+    assert_eq!(app.inner.lock().snapshot()["now"]["title"], "Song 1");
+    choice["action"] = json!("skip");
+    Engine::youtube(&app.inner, &choice).await.unwrap();
     {
-        let mut e = app.inner.lock();
-        assert!(e.skip_live());
+        let e = app.inner.lock();
+        assert_eq!(e.snapshot()["now"]["title"], "Song 1");
         assert_eq!(e.selection.as_ref().unwrap().item.meta["title"], "Song 3");
         assert!(e.snapshot()["youtube_prompt"].is_null());
     }
     let mut stale = request;
     stale["source"] = json!("chrome");
+    assert!(Engine::youtube(&app.inner, &stale).await.is_err());
+    stale.as_object_mut().unwrap().remove("source");
+    stale["action"] = json!("sources");
     assert!(Engine::youtube(&app.inner, &stale).await.is_err());
 }
 
@@ -1124,6 +1661,8 @@ mod latency;
 mod navigation;
 #[path = "regression.rs"]
 mod regression;
+#[path = "start_tests.rs"]
+mod starts;
 #[path = "switching.rs"]
 mod switching;
 #[path = "transport_tests.rs"]

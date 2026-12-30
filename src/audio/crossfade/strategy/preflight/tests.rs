@@ -1,5 +1,30 @@
 use super::*;
 
+// Compare a 400 ms band at the actual midpoint to the mean power of
+// the two adjacent seconds. The latter can include gain recovery.
+fn midpoint_db(mix: &Render) -> Option<f32> {
+    let end = mix.start + mix.count;
+    if mix.start < 20 || mix.count < 8 || mix.blocks.len() < end + 20 {
+        return None;
+    }
+    let at = mix.start + mix.count / 2;
+    let mean = |part: &[Window]| part.iter().map(|w| w.weighted).sum::<f32>() / part.len() as f32;
+    let before = mean(&mix.blocks[mix.start - 20..mix.start]);
+    let after = mean(&mix.blocks[end..end + 20]);
+    let middle = mean(&mix.blocks[at - 4..at + 4]);
+    (before.min(after).min(middle) > 0.).then(|| 10. * (2. * middle / (before + after)).log10())
+}
+
+impl Plan {
+    pub(crate) fn rehearsal_levels(&self, tail: &[u8], head: &[u8]) -> serde_json::Value {
+        let mix = Render::new(self, tail, head, &(None, None));
+        serde_json::json!({
+            "midpoint_db": midpoint_db(&mix), "end_dip": mix.dips(),
+            "steps_db": mix.changes().1, "shoulders_db": mix.continuity()
+        })
+    }
+}
+
 fn broad_dip() -> Render {
     let blocks = (0..160)
         .map(|i| {
@@ -16,6 +41,15 @@ fn broad_dip() -> Render {
         start: 20,
         count: 120,
     }
+}
+
+#[test]
+fn a_midpoint_dip_and_an_end_dip_are_separate_observations() {
+    let mut mix = broad_dip();
+    assert!((midpoint_db(&mix).unwrap() + 9.031).abs() < 0.001);
+    assert!(!mix.dips());
+    mix.blocks.truncate(mix.start + mix.count);
+    assert!(midpoint_db(&mix).is_none());
 }
 
 #[test]

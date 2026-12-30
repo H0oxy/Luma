@@ -11,6 +11,7 @@ fn trial(matched: bool, retimed: bool, early: bool) -> Plan {
     let mut p = Plan::plain(2 * RATE).unwrap();
     p.leading = 6 * HOP;
     p.trailing = 2 * HOP;
+    p.info["join"] = 30.0.into();
     p.info["matched"] = matched.into();
     p.info["plan_revision"] = 9.into();
     if retimed {
@@ -70,6 +71,10 @@ fn keep_the_same_attack_clock_as_the_reference_on_late_transfers() {
                 assert_eq!(fade.advance, if stalled { 0 } else { late });
                 assert_eq!(fade.sweep.is_none(), stalled);
                 assert_eq!(duration, frames as f64 / RATE as f64);
+                assert_eq!(
+                    p.info["join"].as_f64(),
+                    Some(30. + late as f64 / RATE as f64)
+                );
                 if late > 0 {
                     assert!(p.info.get("plan_revision").is_none());
                 }
@@ -108,6 +113,7 @@ fn a_missed_musical_entry_leaves_both_sources_untouched() {
             result.map_or(0, |(left, _)| (initial.1.len() - left) / FRAME)
         );
         assert!((old.pcm, head) == initial);
+        assert_eq!(p.info["join"], 30.0);
         assert!(p.retimed.is_some() && next.fade.is_none() && next.pcm.is_empty());
     }
 }

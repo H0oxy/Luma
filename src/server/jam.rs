@@ -19,7 +19,9 @@ fn track_page(e: &Engine, d: &Value) -> Option<(url::Url, String, String)> {
         &history
     } else if d["cmd"] == "pl_jam" {
         let pid = d["id"].as_str()?;
-        let index = e.lib.requested_row(pid, d["url"].as_str()?, &d["row_id"])?;
+        let index = e
+            .lib
+            .requested_row(pid, d["url"].as_str()?, d.get("row_id"))?;
         &e.lib.get(pid)?.tracks[index]
     } else {
         e.current_track(d["eid"].as_u64()?)?
@@ -85,9 +87,15 @@ pub(super) async fn from_track(server: &Server, d: &Value) -> Json<Value> {
         }
     }
     let lookup = music::jam::related(&page, text(&settings["music_proxy"]));
+    let lookup = Engine::while_current(
+        &server.app.inner,
+        |e| Server::current_route(e, &settings),
+        lookup,
+    );
     let mut tracks = match tokio::time::timeout(Duration::from_secs(32), lookup).await {
-        Ok(Ok(tracks)) => tracks,
-        Ok(Err(err)) => return error(err),
+        Ok(Some(Ok(tracks))) => tracks,
+        Ok(Some(Err(err))) => return error(err),
+        Ok(None) => return expired(),
         Err(_) => {
             return error(i18n::text(
                 "Поиск похожих треков занял слишком много времени",
@@ -456,7 +464,7 @@ mod tests {
             }),
         );
         let send = async |data: Value| command(State(server.clone()), Json(data)).await.unwrap().0;
-        let action = json!({"cmd":"pl_jam","id":pid,"url":page,"instance":instance,"index":0,"title":"Forged"});
+        let action = json!({"cmd":"pl_jam","id":pid,"url":page,"row_id":null,"instance":instance,"index":0,"title":"Forged"});
         for (key, value) in [
             ("instance", Value::Null),
             ("url", json!("https://example.test/a")),
@@ -485,6 +493,11 @@ mod tests {
                 false
             );
             e.lib.remove(&pid, page);
+            e.lib.add(
+                &pid,
+                vec![json!({"url":page,"row_id":"copy","title":"Imported"})],
+            );
+            assert!(track_page(&e, &action).is_none());
             assert_eq!(
                 start_playlist_jam(&mut e, &action, epoch, page.into(), vec![song("late")]).0["ok"],
                 false

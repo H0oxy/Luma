@@ -58,6 +58,11 @@ pub(in crate::engine) struct FrozenMix {
 
 impl Engine {
     pub(super) fn claim_mix(&mut self, item: &Entry) -> Option<oneshot::Receiver<Start>> {
+        if let Some(start) = self.claim_auto_start(item) {
+            let (send, receive) = oneshot::channel();
+            send.send(start).ok()?;
+            return Some(receive);
+        }
         let pending = self.pending_mix.take_if(|mix| {
             same(&mix.item, item)
                 && mix.proxy == self.proxy
@@ -162,13 +167,13 @@ impl Engine {
             && let Some(i) = p.pos.checked_sub(1)
             && let Some(row) = p.tracks.get(i).filter(|r| item.matches_row(r))
         {
-            return cue(item, &row["mix_outro"]).max(self.cached_edge(item, false));
+            return cue(item, row, "mix_outro").max(self.cached_edge(item, false));
         }
         self.mix_outro(item)
     }
 
     pub(super) fn mix_outro(&self, item: &Entry) -> f64 {
-        cue(item, &item.meta["mix_outro"]).max(self.cached_edge(item, false))
+        cue(item, &item.meta, "mix_outro").max(self.cached_edge(item, false))
     }
 
     // Current successor in actual priority order, without allocating an Entry
@@ -181,7 +186,7 @@ impl Engine {
                 .map(|s| &s.item)
                 .or_else(|| self.priority_request())
                 .or_else(|| self.auto_successor())
-                .or_else(|| self.orders.front())
+                .or_else(|| self.next_order())
             {
                 (&next.meta, Some(next), next.resume_at)
             } else {
@@ -276,10 +281,13 @@ impl Engine {
         } else {
             seconds(old, &self.s)
         };
+        let free = self.playback.free_tail(segment);
         let fallback = || {
             // A non-overlapping release may be used for a short request or
             // a repeat of the same recording. Do not promise a blend.
-            let seconds = (self.switch_fade_ms() as f64 / 2000.).min(segment / 3.);
+            let seconds = (self.switch_fade_ms() as f64 / 2000.)
+                .min(segment / 3.)
+                .min(free);
             (seconds > 0.).then_some(((duration - seconds, duration, 0.), "estimate"))
         };
         if limit <= 0. || (!smart && (next.is_some_and(Entry::is_request) || resume > 0.)) {
@@ -289,7 +297,7 @@ impl Engine {
         if next.map_or_else(|| url_key(string(row, "url")), Entry::audio_key) == old.audio_key() {
             return fallback();
         }
-        let paid_budget = paid_overlap_budget(old, segment);
+        let paid_budget = paid_overlap_budget(old, segment).min(free);
         let known_span = self
             .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
@@ -465,6 +473,7 @@ impl Engine {
             .display_duration(row, next)
             .map(|s| (s - resume).max(0.));
         let span = known_span.unwrap_or_default();
+        let free = self.playback.free_tail(segment);
         let paid_budget = paid_overlap_budget(old, segment);
         let mut status = if self.target().is_some() {
             "switching"
@@ -511,9 +520,14 @@ impl Engine {
                     if include_report {
                         report = Some(plan.graph_report());
                     }
-                } else if let Some((prepared, range)) =
-                    self.prepared_for_display(next, duration, segment, span, resume, paid_budget)
-                {
+                } else if let Some((prepared, range)) = self.prepared_for_display(
+                    next,
+                    duration,
+                    segment,
+                    span,
+                    resume,
+                    paid_budget.min(free),
+                ) {
                     status = "prepared";
                     join = Some(range.0);
                     revision = format!("pair:{}", prepared.revision);
@@ -546,7 +560,8 @@ impl Engine {
                     && (old.is_request() || next.is_some_and(Entry::is_request) || resume > 0.))
             {
                 "protected"
-            } else if (duration > 0. && segment / 3. < minimum)
+            } else if free < minimum
+                || (duration > 0. && segment / 3. < minimum)
                 || known_span.is_some_and(|span| span / 3. < minimum)
             {
                 "short"
@@ -596,6 +611,7 @@ impl Engine {
             self.track_epoch,
             old.id,
             next.map(|n| n.id),
+            store::row_key(row),
             string(row, "url"),
             title_out,
             title_in,
@@ -607,6 +623,17 @@ impl Engine {
         let key = format!("{:016x}", token.finish());
         let mut view = json!({"key":key,"status":status,"reason":reason,"title_out":title_out,"title_in":title_in,
             "ready":matches!(status,"prepared"|"live"|"paused")});
+        // The library cursor alone does not include manual and viewer
+        // priorities. Identify the exact occurrence selected by display_next.
+        view["audition"] = json!(self.auto_successor().is_some() && self.target().is_none());
+        let playlist = next.map_or(Some(self.lib.active.as_str()), Entry::playlist_id);
+        if let Some(pid) = playlist {
+            view["playlist_in"] = json!(pid);
+            view["url_in"] = row["url"].clone();
+            if let Some(id) = row.get("row_id") {
+                view["row_in"] = id.clone();
+            }
+        }
         if !revision.is_empty() {
             view["plan_revision"] = json!(revision);
         }
@@ -646,7 +673,7 @@ impl Engine {
         {
             return false;
         }
-        if let Some(next) = self.orders.front() {
+        if let Some(next) = self.next_order() {
             return same(item, next)
                 && item.audio_key() == next.audio_key()
                 && intro(item) == intro(next)
@@ -682,7 +709,7 @@ impl Engine {
         });
         item.resume_at == resume
             && item.heard == heard
-            && intro(item) == cue(item, &row["mix_intro"])
+            && intro(item) == cue(item, row, "mix_intro")
             && reference == current_reference
     }
 
@@ -793,7 +820,7 @@ impl Engine {
     }
 
     pub(super) fn soften_automatic_end(&self) {
-        if self.target().is_none() && (!self.orders.is_empty() || self.lib.peek().is_some()) {
+        if self.target().is_none() && (self.next_order().is_some() || self.lib.peek().is_some()) {
             self.playback.soften_end(self.switch_fade_ms());
         } else {
             // The queue may have emptied after a fallback was armed. Keep
@@ -821,12 +848,19 @@ fn cue_seconds(item: &Entry, seconds: f64) -> f64 {
     }
 }
 
-fn cue(item: &Entry, value: &Value) -> f64 {
-    cue_seconds(item, value.as_f64().unwrap_or_default())
+fn cue(item: &Entry, row: &Value, field: &str) -> f64 {
+    let measured = row["mix_duration"]
+        .as_f64()
+        .or_else(|| row["duration"].as_f64())
+        .unwrap_or_default();
+    if !crate::store::same_mix_duration(measured, item.duration()) {
+        return 0.;
+    }
+    cue_seconds(item, row[field].as_f64().unwrap_or_default())
 }
 
 fn intro(item: &Entry) -> f64 {
-    cue(item, &item.meta["mix_intro"])
+    cue(item, &item.meta, "mix_intro")
 }
 
 // How much of the end may be consumed (overlap AND trimmed outro) while
@@ -943,7 +977,7 @@ fn head(e: &mut Engine, generation: u64, settings: &Value) -> Option<Entry> {
 fn transition_next(e: &mut Engine) -> Option<Entry> {
     let item = if let Some(next) = e.auto_successor() {
         next.clone()
-    } else if let Some(item) = e.orders.front() {
+    } else if let Some(item) = e.next_order() {
         item.clone()
     } else {
         let (p, i) = e.lib.peek()?;
@@ -1183,7 +1217,7 @@ pub(super) async fn drain(
                         let (start, plan) = e.take_auto(item)?;
                         return Some((item, start, requested, Some(plan)));
                     }
-                    let start = prepare(inner, item, item.resume_at, false).await.ok()?;
+                    let start = prepare(inner, item, item.resume_at, false, item.trace(), None).await.ok()?;
                     Some((item, start, requested, None))
                 }.await;
                 if attempt.is_none() { soften(); }
@@ -1219,7 +1253,8 @@ pub(super) async fn drain(
                     let (source_duration, paid_budget) = {
                         let e = inner.lock();
                         let audible = playback.heard() + (actual_segment - playback.played()).max(0.);
-                        (e.position + actual_segment, paid_overlap_budget(e.current.as_ref()?, audible))
+                        let available = playback.free_tail(actual_segment);
+                        (e.position + actual_segment, paid_overlap_budget(e.current.as_ref()?, audible).min(available))
                     };
                     // Leave an unblended middle on short interludes.
                     let smart = smart(settings);
@@ -1435,6 +1470,79 @@ pub(super) async fn drain(
 }
 
 #[test]
+fn a_resolved_shorter_cut_ignores_borrowed_cues_before_and_after_mix_off() {
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let rows = vec![
+        json!({"url":"https://example.test/a","mix_duration":180,"mix_intro":2.4,"mix_outro":8.6}),
+        json!({"url":"https://example.test/b","duration":180.}),
+    ];
+    e.lib.add(&pid, rows.clone());
+    e.lib.apply_mix(&pid, rows, vec![0, 1], None, false);
+    e.take_next();
+    assert_eq!(e.current_outro(), 8.6);
+    e.current.as_mut().unwrap().meta["duration"] = json!(120);
+    assert_eq!(e.current_outro(), 0.);
+    assert_eq!(e.mix_intro(e.current.as_ref().unwrap()), 0.);
+    e.harmonic_off(&pid);
+    assert_eq!(e.current_outro(), 0.);
+}
+
+#[tokio::test]
+async fn late_album_duration_uses_the_prepared_graph_without_reopening_the_successor() {
+    use crate::audio::crossfade::{PreparedPair, render_preview};
+    let dir = tempfile::tempdir().unwrap();
+    let (app, _) = crate::App::new(dir.path());
+    let mut e = app.inner.lock();
+    let pid = e.lib.active.clone();
+    let url = "https://example.test/b";
+    let a = json!({"url":"https://example.test/a","duration":180.});
+    e.s["crossfade_seconds"] = json!(5);
+    e.s["crossfade_gapless"] = json!(true);
+    e.s["normalize"] = json!(false);
+    e.seed_test_profile(&json!({"url":url,"duration":180,"mix_bpm":95,"mix_intro":2.}));
+    e.lib.add(&pid, vec![a.clone(), json!({"url":url})]);
+    e.play_at(&pid, 0);
+    // Inspect the single-threaded queue before any network future can run.
+    e.prefetch_next();
+    let next = e.upcoming[0].item.clone();
+    let task = e.upcoming[0].task.id();
+    assert_eq!(e.mix_intro(&next), 2.);
+    e.lib.update_tracks(
+        &pid,
+        vec![(1, url.into(), json!({"title":"Short cut","duration":120.}))],
+    );
+    e.prefetch_next();
+    for job in &e.upcoming {
+        job.task.abort();
+    }
+    let b = transition_next(&mut e).unwrap();
+    assert_eq!(b.id, next.id);
+    assert_eq!(e.upcoming[0].task.id(), task);
+    assert!(Arc::ptr_eq(&b.ready, &next.ready));
+    assert_eq!(e.mix_intro(&b), 0.);
+    let tail = [8000i16.to_le_bytes(), [0; 2]].concat().repeat(14 * 44100);
+    let head = [[0; 2], 8000i16.to_le_bytes()].concat().repeat(14 * 44100);
+    let hints = CueHints {
+        deep_entry: true,
+        incoming_seconds: 120.,
+        ..Default::default()
+    };
+    let plan = render_preview(&tail, &head, 180., hints, [None, None]).unwrap();
+    let pair = Arc::new(PreparedPair::new(plan, &tail, &head).unwrap());
+    e.remember_pair(&a, &b.meta, hints, pair.clone());
+    let graph = e.active_transition(false);
+    assert_eq!(
+        graph["plan_revision"],
+        format!("pair:{}", pair.revision),
+        "{graph}"
+    );
+    assert_eq!(graph["title_in"], "Short cut");
+}
+
+#[test]
 fn newly_measured_playing_row_and_next_intro_supply_both_marks() {
     let dir = tempfile::tempdir().unwrap();
     let (app, _) = crate::App::new(dir.path());
@@ -1449,7 +1557,13 @@ fn newly_measured_playing_row_and_next_intro_supply_both_marks() {
     let mut rows = vec![first, second];
     rows[0]["mix_outro"] = json!(8.6);
     rows[1]["mix_intro"] = json!(5.5);
-    e.lib.apply_mix(&pid, rows, vec![0, 1], &url, false);
+    e.lib.apply_mix(
+        &pid,
+        rows,
+        vec![0, 1],
+        Some(crate::store::MixFocus::Playing(url)),
+        false,
+    );
     e.s["crossfade_seconds"] = json!(12);
     assert_eq!(e.current_outro(), 8.6);
     assert!(marked_successor(&mut e));

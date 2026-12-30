@@ -1,5 +1,36 @@
 # Playback recovery and transition controls
 
+## A failed local output left part of the track in its queue
+
+The retry cursor included all submitted frames even if the primary device
+disappeared before consuming them. Use a [bounded WASAPI estimate](device-position.md)
+only for confirmed personal output loss. The measurements cover
+controlled stops, silence, cold starts, incomplete blocks, invalidation
+events and retry from a verified file.
+
+## An output failure discarded a verified track
+
+- **Symptom** A local track stopped when the output device failed. Recovery
+  went back to the source even though the entire recording was cached.
+- **Cause** Formatting a CPAL error as text lost its type. After the first
+  frames of a track started at zero, playback treated the error as evidence
+  of a bad recording and removed its cache entry.
+- **Fix** Keep the CPAL error through the output check with its localized
+  context. Preserve the verified copy on a device error. The existing
+  checks for truncated downloads, invalid durations and decoder failures
+  still reject suspect recordings.
+- **Verification** The device failure regression checks both the type and
+  user-facing text. In a separate Windows test, feed a cached three-second
+  silent WAV through the player, simulate a primary endpoint loss or
+  invalidated stream and wait for the next real callback. Three runs per
+  event per build used the same loopback server and zero gain. All six
+  earlier attempts lost the file and issued four more HTTP requests each.
+  All six fixed attempts retained the same file and issued zero requests.
+  Median time from the event to resumed PCM fell from 1,084 to 43 ms.
+  Two additional runs stopped the server before the simulated failure.
+  The same cached file resumed in 44 and 46 ms. The device itself stayed
+  connected and was immediately available.
+
 ## Play and Pause could cut a waveform abruptly
 
 - **Symptom** Pausing an audible track could produce a click. Resuming
@@ -151,6 +182,11 @@ The mixer tests isolate successive recordings on opposite channels and
 check continuity after a buffer underrun. See [manual transition
 settings](crossfade.md#smooth-switching) for the controls.
 
+The source mixer sees silence in padded frames. The local device may
+still be finishing a short ramp. Reuse its last delivered sample on a
+new fade. The [route regression and WASAPI checks](audio-underruns.md#a-change-of-playback-during-recovery)
+cover interrupted ramps and an empty block immediately before Play.
+
 ## Gaps and delayed titles between tracks
 
 The engine previously opened a decoder and a new pair of output streams
@@ -249,3 +285,15 @@ The [before and after checks](crossfade-late-entrances.md) recover
 5.50, 10.00 and 7.75 seconds on three late starts. A control retains
 its 1.81 s technical skip. A second control keeps its start and loses
 only the obsolete graph fields.
+
+## An expired indexed blend left a gap after the music
+
+On B10 a missed indexed transition restored B from frame zero but left
+2.01 seconds of confirmed near silence on A. The indexed search built
+a new plan after the original plan's stereo check. Verify the final
+choice once on each preparation path. Keep the existing release,
+per-channel check, planned exit cap and exact seek requirements.
+[Two delayed router replays](crossfade-late-entrances.md#indexed-playback-check)
+omitted exactly 88,641 frames, preserved the full entrance and advanced
+the queue once. The punctual blend stayed byte-identical. A regression
+also protects a right-only return below the combined RMS threshold.

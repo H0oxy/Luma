@@ -582,6 +582,39 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn local_underrun_does_not_send_or_credit_a_synthetic_bridge_tail() {
+        let l = test_link();
+        let p = crate::audio::Playback::new();
+        p.volume(1., 1.);
+        p.require_stream();
+        p.test_bridge(Sender {
+            link: l,
+            start: 0,
+            port: 0,
+            written: 0,
+            pending: false,
+        });
+        l.active.store(link::now(), SeqCst);
+        l.obs.store(link::now(), SeqCst);
+        p.feed_stereo(441);
+        let out = p.callback(882, false);
+        assert!(out[882] > 0);
+        assert_eq!(l.written.load(SeqCst), 441);
+        assert_eq!(p.heard(), 0.);
+        l.read.store(441, SeqCst);
+        p.feed_stereo(441);
+        let next = p.callback(441, false);
+        assert!(next[0] < 100);
+        assert_eq!(l.written.load(SeqCst), 882);
+        assert_eq!(l.samples[441].load(SeqCst) as i16, 12000);
+        assert_eq!(p.underruns(), (1, 441));
+        assert_eq!(p.played(), 0.02);
+        assert_eq!(p.heard(), 0.01);
+        assert_eq!(p.resume_position(), 0.01);
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn pause_sends_the_same_stereo_ramp_to_obs_and_waits_for_read_confirmation() {
         let l = test_link();
         let p = crate::audio::Playback::new();

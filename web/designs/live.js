@@ -98,16 +98,16 @@ function mountDesign(host,frame,video,name) {
     const count = theme==="deck" ? 2 : theme==="jelly" ? 1 : 0;
     for(let i=0; i<count; i++) {
       const url = cards?.[i]?.thumbnail || "";
-      if(slots[i]===url) continue;
-      slots[i] = url;
+      const entry = url && Artwork.get(url);
+      if(slots[i]===entry) continue;
+      slots[i] = entry;
       const image = widget.querySelector('[data-next="'+i+'"]');
       image.hidden = true;
       if (!url) { image.removeAttribute("src"); continue; }
-      const entry = Artwork.get(url);
       const ready = () => {
-        if (slots[i]!==url || !widget.contains(image)) return;
+        if (slots[i]!==entry || entry.closed || !widget.contains(image)) return;
         if (!entry.url) return;
-        image.onerror = () => { if (slots[i]===url) image.hidden = true; };
+        image.onerror = () => { if (slots[i]===entry) image.hidden = true; };
         image.src = entry.url;
         image.hidden = false;
       };

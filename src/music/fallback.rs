@@ -32,18 +32,22 @@ pub(super) fn clean(text: &str) -> String {
         .join(" ")
 }
 
-fn terms(meta: &Value) -> String {
-    let title = string(meta, "title");
-    let artist = clean(string(meta, "artist"));
-    let name = clean(title);
-    if artist.is_empty()
-        || [" – ", " — ", " - "].iter().any(|s| title.contains(s))
-        || name.starts_with(&format!("{artist} "))
-    {
-        name
-    } else {
-        format!("{artist} {name}")
-    }
+// These suffixes describe the upload. Never discard an edition name.
+fn song_title(text: &str) -> String {
+    static LABEL: LazyLock<Regex> = LazyLock::new(|| {
+        Regex::new(r"(?i)\s*[(\[]\s*(?:официальное\s+аудио|официальный\s+клип|official\s+visualiser)\s*[)\]]\s*$").unwrap()
+    });
+    clean(&LABEL.replace(text, ""))
+}
+
+fn byline(title: &str) -> Option<String> {
+    let title = title.split_whitespace().collect::<Vec<_>>().join(" ");
+    [" – ", " — ", " - "]
+        .iter()
+        .filter_map(|s| title.split_once(s))
+        .min_by_key(|(name, _)| name.len())
+        .map(|(name, _)| clean(name))
+        .filter(|s| !s.is_empty())
 }
 
 const MAX_QUERY_BYTES: usize = 300;
@@ -55,10 +59,30 @@ struct Recording {
 }
 
 impl Recording {
+    fn from_entry(meta: &Value) -> Self {
+        let title = string(meta, "title");
+        let name = song_title(title);
+        let artist = clean(string(meta, "artist"));
+        let (query, artist) = if let Some(credit) = byline(title) {
+            (name, Some(credit))
+        } else if artist.is_empty() {
+            (name, None)
+        } else if name.starts_with(&format!("{artist} ")) {
+            (name, Some(artist))
+        } else {
+            (format!("{artist} {name}"), Some(artist))
+        };
+        Self {
+            query,
+            artist,
+            seconds: meta["duration"].as_f64().unwrap_or_default(),
+        }
+    }
+
     fn catalog(artist: &str, title: &str, seconds: f64) -> Option<Self> {
         // Unlike a video title, a catalog title can contain a dash before the edition.
         let artist = clean(artist);
-        let title = clean(title);
+        let title = song_title(title);
         if artist.is_empty() || title.is_empty() {
             return None;
         }
@@ -71,32 +95,53 @@ impl Recording {
     }
 }
 
-fn matches_song(recording: &Recording, info: &Value) -> bool {
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
+enum Evidence {
+    Byline,
+    Credit,
+}
+
+fn evidence(recording: &Recording, info: &Value) -> Option<Evidence> {
     let seconds = recording.seconds;
-    let wanted = recording.query.as_str();
-    let duration = info["duration"].as_f64().unwrap_or_default();
+    let duration = info["duration"].as_f64()?;
     if duration <= 0.
+        || live(info)
         || (seconds > 0. && (duration - seconds).abs() > (seconds * 0.05).clamp(3., 12.))
     {
-        return false;
+        return None;
     }
-    let candidate = metadata(info);
-    let artist = clean(string(&candidate, "artist"));
-    let title = clean(string(&candidate, "title"));
-    let full_title = clean(string(info, "title"));
-    if artist.is_empty()
-        || recording.artist.as_ref().is_some_and(|a| a != &artist)
-        || title.is_empty()
-        || live(info)
+    if (!info["artists"].is_null() && !info["artists"].is_array())
+        || (!info["artist"].is_null() && !info["artist"].is_string())
     {
-        return false;
+        return None;
     }
-    // Never strip edition markers. SoundCloud can put "remix" in title
-    // while publishing the original song name in track.
-    let same = |name: &str| name == wanted || format!("{artist} {name}") == wanted;
-    same(&title)
-        && (full_title.is_empty() || same(&full_title))
-        && wanted.starts_with(&format!("{artist} "))
+    let credit = clean(string(info, "artist"));
+    let (artist, rank) = if info["artists"].as_array().is_some_and(|a| !a.is_empty()) {
+        let listed = clean(&super::artists(info)?);
+        if !credit.is_empty() && credit != listed {
+            return None;
+        }
+        (listed, Evidence::Credit)
+    } else if !credit.is_empty() {
+        (credit, Evidence::Credit)
+    } else {
+        // A label's account alone cannot establish who performed this track.
+        let name = byline(string(info, "title"))?;
+        if seconds <= 0. || name != clean(super::first(info, &["channel", "uploader"])) {
+            return None;
+        }
+        (name, Evidence::Byline)
+    };
+    if artist.is_empty() || recording.artist.as_ref().is_some_and(|a| a != &artist) {
+        return None;
+    }
+    let wanted = recording.query.strip_prefix(&format!("{artist} "))?;
+    let track = song_title(string(info, "track"));
+    let title = song_title(string(info, "title"));
+    let same = |name: &str| name.is_empty() || name == wanted || name == recording.query;
+    // The full title may identify a remix even when track names the original.
+    (!wanted.is_empty() && (!track.is_empty() || !title.is_empty()) && same(&track) && same(&title))
+        .then_some(rank)
 }
 
 fn validate(meta: &Value, settings: &Value, order: bool) -> Result<()> {
@@ -121,74 +166,198 @@ pub fn recheck(track: &Track, settings: &Value, order: bool) -> Result<()> {
     validate(&track.meta, settings, order)
 }
 
-fn playable(info: &Value, recording: &Recording, settings: &Value, order: bool) -> Option<Track> {
-    if !matches_song(recording, info)
-        || ["format_id", "format_note"]
-            .iter()
-            .any(|k| string(info, k).to_lowercase().contains("preview"))
-        || info["is_drm"] == true
-        || info["has_drm"] == true
-    {
-        return None;
-    }
-    let track = parse_track(info, string(settings, "music_proxy")).ok()?;
-    recheck(&track, settings, order).ok()?;
-    Some(track)
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Miss {
+    Disabled,
+    Insufficient,
+    Empty,
+    Mismatch,
+    Ambiguous,
+    Restricted,
+    Policy,
+    Offline,
+    Timeout,
+    Failed,
 }
 
-async fn search(recording: &Recording, settings: &Value, order: bool) -> Result<Option<Track>> {
-    let proxy = string(settings, "music_proxy");
-    let wanted = &recording.query;
-    let results = extract(&format!("scsearch5:{wanted}"), proxy, &["--flat-playlist"]).await?;
-    let candidates = results["entries"].as_array().context(crate::i18n::text(
-        "SoundCloud не вернул результаты",
-        "SoundCloud returned no results",
-    ))?;
-    for candidate in candidates
-        .iter()
-        .filter(|v| matches_song(recording, v))
-        .take(2)
-    {
-        let page = string(candidate, "webpage_url");
-        if !http(page)
-            || host(page) != "soundcloud.com"
-            || store::banned(settings, &metadata(candidate)).is_some()
-        {
-            continue;
-        }
-        let Ok(info) = one(page, proxy, false).await else {
-            continue;
-        };
-        if let Some(track) = playable(&info, recording, settings, order) {
-            return Ok(Some(track));
+impl Miss {
+    fn message(self) -> &'static str {
+        use crate::i18n::text;
+        match self {
+            Self::Disabled => text("SoundCloud отключён", "SoundCloud is disabled"),
+            Self::Insufficient => text(
+                "Не хватает данных для поиска на SoundCloud",
+                "Not enough information to search SoundCloud",
+            ),
+            Self::Empty => text(
+                "Поиск SoundCloud не вернул результатов",
+                "SoundCloud search returned no results",
+            ),
+            Self::Mismatch => text(
+                "SoundCloud не подтвердил совпадение исполнителя, названия, версии и длительности",
+                "SoundCloud metadata did not confirm the artist, title, version and duration",
+            ),
+            Self::Ambiguous => text(
+                "На SoundCloud несколько равнозначных записей. Автозамена отменена",
+                "Several SoundCloud recordings match equally. No automatic replacement",
+            ),
+            Self::Restricted => text(
+                "Полная запись на SoundCloud недоступна или доступен только фрагмент",
+                "The full SoundCloud recording is unavailable or limited to a preview",
+            ),
+            Self::Policy => text(
+                "Запись SoundCloud отклонена по правилам плеера",
+                "Player rules rejected the SoundCloud recording",
+            ),
+            Self::Offline => text(
+                "Нет соединения с SoundCloud. Проверьте сеть и прокси",
+                "Cannot reach SoundCloud. Check the network and proxy",
+            ),
+            Self::Timeout => text("SoundCloud не ответил вовремя", "SoundCloud timed out"),
+            Self::Failed => text(
+                "Не удалось проверить результаты SoundCloud",
+                "Could not verify the SoundCloud results",
+            ),
         }
     }
-    Ok(None)
+
+    fn from_lookup(err: anyhow::Error) -> Self {
+        if super::connection_lost(&err) {
+            return Self::Offline;
+        }
+        let issue = err
+            .downcast_ref::<super::Issue>()
+            .copied()
+            .unwrap_or_else(|| super::Issue::classify(&err.to_string().to_ascii_lowercase()));
+        if matches!(
+            issue,
+            super::Issue::Format
+                | super::Issue::Restricted
+                | super::Issue::Missing
+                | super::Issue::Login
+        ) {
+            Self::Restricted
+        } else {
+            Self::Failed
+        }
+    }
+}
+
+impl std::fmt::Display for Miss {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.message())
+    }
+}
+
+impl std::error::Error for Miss {}
+
+fn permitted_page(info: &Value, settings: &Value) -> Result<String, Miss> {
+    let limited = |f: &Value| {
+        f["is_drm"] == true
+            || f["has_drm"] == true
+            || ["format_id", "format_note"]
+                .iter()
+                .any(|k| string(f, k).to_ascii_lowercase().contains("preview"))
+    };
+    if limited(info)
+        || info["requested_formats"]
+            .as_array()
+            .is_some_and(|fs| fs.iter().any(limited))
+        || (!info["availability"].is_null() && info["availability"] != "public")
+    {
+        return Err(Miss::Restricted);
+    }
+    let raw = string(info, "webpage_url");
+    if !http(raw) || host(raw) != "soundcloud.com" {
+        return Err(Miss::Failed);
+    }
+    let page = public_page(raw).ok_or(Miss::Restricted)?;
+    if settings["blacklist"].as_array().is_none_or(Vec::is_empty) {
+        return Ok(page);
+    }
+    let mut meta = metadata(info);
+    meta["url"] = json!(page);
+    if store::banned(settings, &meta).is_some() {
+        return Err(Miss::Policy);
+    }
+    // A publisher credit must not hide a previously blocked channel.
+    if string(info, "artist").is_empty() && info["artists"].is_array() {
+        meta["artist"] = json!(super::first(info, &["channel", "uploader"]));
+        if store::banned(settings, &meta).is_some() {
+            return Err(Miss::Policy);
+        }
+    }
+    Ok(page)
+}
+
+fn playable(
+    info: &Value,
+    recording: &Recording,
+    settings: &Value,
+    order: bool,
+) -> Result<(Track, Evidence), Miss> {
+    let page = permitted_page(info, settings)?;
+    let rank = evidence(recording, info).ok_or(Miss::Mismatch)?;
+    let mut track =
+        parse_track(info, string(settings, "music_proxy")).map_err(|_| Miss::Restricted)?;
+    track.meta["url"] = json!(page);
+    recheck(&track, settings, order).map_err(|_| Miss::Policy)?;
+    Ok((track, rank))
+}
+
+async fn select<F: Future<Output = Result<Value>> + Send>(
+    results: &Value,
+    recording: &Recording,
+    settings: &Value,
+    order: bool,
+    mut resolve: impl FnMut(String) -> F,
+) -> Result<Track, Miss> {
+    let entries = results["entries"].as_array().ok_or(Miss::Failed)?;
+    if entries.is_empty() {
+        return Err(Miss::Empty);
+    }
+    let mut candidates: Vec<(Evidence, String)> = Vec::new();
+    let mut miss = Miss::Mismatch;
+    for row in entries.iter().take(5) {
+        let Some(rank) = evidence(recording, row) else {
+            continue;
+        };
+        match permitted_page(row, settings) {
+            Ok(page) => candidates.push((rank, page)),
+            Err(why) => miss = why,
+        }
+    }
+    // A credit beats an uploader-confirmed byline. Never break ties by search order.
+    candidates.sort_by_key(|(rank, _)| std::cmp::Reverse(*rank));
+    let mut seen = std::collections::HashSet::new();
+    candidates.retain(|(_, page)| seen.insert(page.clone()));
+    for (i, (rank, page)) in candidates.iter().take(2).enumerate() {
+        if candidates.get(i + 1).is_some_and(|(next, _)| next == rank) {
+            return Err(Miss::Ambiguous);
+        }
+        let info = resolve(page.clone()).await.map_err(Miss::from_lookup)?;
+        if public_page(string(&info, "webpage_url")).as_ref() != Some(page) {
+            return Err(Miss::Failed);
+        }
+        match playable(&info, recording, settings, order) {
+            Ok((track, actual)) if actual >= *rank => return Ok(track),
+            Ok(_) => return Err(Miss::Mismatch),
+            Err(why) => miss = why,
+        }
+    }
+    Err(miss)
 }
 
 pub async fn find(original: &Value, settings: &Value, order: bool) -> Result<Track> {
-    if let Some(reason) = store::banned(settings, original) {
-        bail!(reason);
+    if store::banned(settings, original).is_some() {
+        return Err(Miss::Policy.into());
     }
-    let query = terms(original);
+    let recording = Recording::from_entry(original);
     ensure!(
-        query.split_whitespace().count() >= 2 && query.len() <= MAX_QUERY_BYTES,
-        crate::i18n::text(
-            "не хватает данных для поиска на SoundCloud",
-            "not enough information to search SoundCloud"
-        )
+        recording.query.split_whitespace().count() >= 2 && recording.query.len() <= MAX_QUERY_BYTES,
+        Miss::Insufficient
     );
-    let recording = Recording {
-        query,
-        artist: None,
-        seconds: original["duration"].as_f64().unwrap_or_default(),
-    };
-    lookup(recording, settings, order)
-        .await?
-        .context(crate::i18n::text(
-            "На SoundCloud нет подходящей записи",
-            "No matching recording is available on SoundCloud",
-        ))
+    lookup(recording, settings, order).await.map_err(Into::into)
 }
 
 pub async fn lookup_catalog(
@@ -200,20 +369,41 @@ pub async fn lookup_catalog(
     let Some(recording) = Recording::catalog(artist, title, seconds) else {
         return Ok(None);
     };
-    lookup(recording, settings, false).await
+    match lookup(recording, settings, false).await {
+        Ok(track) => Ok(Some(track)),
+        Err(Miss::Empty | Miss::Mismatch | Miss::Ambiguous | Miss::Restricted | Miss::Policy) => {
+            Ok(None)
+        }
+        Err(why) => Err(why.into()),
+    }
 }
 
-async fn lookup(recording: Recording, settings: &Value, order: bool) -> Result<Option<Track>> {
-    ensure!(
-        enabled(settings),
-        crate::i18n::text("SoundCloud отключён", "SoundCloud is disabled")
-    );
-    timeout(Duration::from_secs(18), search(&recording, settings, order))
+async fn lookup(recording: Recording, settings: &Value, order: bool) -> Result<Track, Miss> {
+    if !enabled(settings) {
+        return Err(Miss::Disabled);
+    }
+    let proxy = string(settings, "music_proxy");
+    timeout(Duration::from_secs(18), async {
+        let results = extract(
+            &format!("scsearch5:{}", recording.query),
+            proxy,
+            &["--flat-playlist"],
+        )
         .await
-        .context(crate::i18n::text(
-            "SoundCloud не ответил вовремя",
-            "SoundCloud timed out",
-        ))?
+        .map_err(|err| {
+            if super::connection_lost(&err) {
+                Miss::Offline
+            } else {
+                Miss::Failed
+            }
+        })?;
+        select(&results, &recording, settings, order, |page| async move {
+            one(&page, proxy, false).await
+        })
+        .await
+    })
+    .await
+    .map_err(|_| Miss::Timeout)?
 }
 
 fn video_page(query: &str) -> Option<String> {
@@ -223,6 +413,11 @@ fn video_page(query: &str) -> Option<String> {
 }
 
 async fn oembed(page: &str, proxy: &str, limit: Duration) -> Result<Value> {
+    let fetch = std::pin::pin!(read_embed(page, proxy, limit));
+    timeout(limit, super::youtube_budget::oembed(page, proxy, fetch)).await?
+}
+
+async fn read_embed(page: &str, proxy: &str, limit: Duration) -> Result<Value> {
     let mut client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(limit);
@@ -234,15 +429,17 @@ async fn oembed(page: &str, proxy: &str, limit: Duration) -> Result<Value> {
     } else {
         "https://www.youtube.com/oembed"
     };
-    Ok(client
+    let (permit, ()) = super::youtube_budget::admit(youtube(page), async { Ok(()) }).await?;
+    let reply = client
         .build()?
         .get(endpoint)
         .query(&[("url", page), ("format", "json")])
         .send()
-        .await?
-        .error_for_status()?
-        .json()
-        .await?)
+        .await?;
+    if permit.is_some() {
+        super::youtube_budget::response(reply.status(), reply.headers())?;
+    }
+    Ok(reply.error_for_status()?.json().await?)
 }
 
 // Only send the public identifier to its provider. In particular, SoundCloud
@@ -333,6 +530,9 @@ pub async fn order_meta(query: &str, proxy: &str) -> Result<Value> {
 }
 
 #[cfg(test)]
+mod fixtures;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -390,20 +590,19 @@ mod tests {
 
     #[test]
     fn matches_the_recording_and_rejects_other_versions() {
-        let wanted =
-            terms(&json!({"title":"Kehlani - Folded (Lyrics)", "artist":"Lyrics Channel"}));
-        assert_eq!(wanted, "kehlani folded");
+        let recording = Recording::from_entry(
+            &json!({"title":"Kehlani - Folded (Lyrics)", "artist":"Lyrics Channel", "duration":239.}),
+        );
+        assert_eq!(recording.query, "kehlani folded");
         assert_eq!(
-            wanted,
-            terms(&json!({"title":"Folded [Official Audio]","artist":"Kehlani - Topic"}))
+            recording.query,
+            Recording::from_entry(
+                &json!({"title":"Folded [Official Audio]","artist":"Kehlani - Topic"})
+            )
+            .query
         );
         let s = json!({"music_sites":["soundcloud.com"]});
-        let recording = Recording {
-            query: wanted,
-            artist: None,
-            seconds: 239.,
-        };
-        assert!(playable(&result(), &recording, &s, true).is_some());
+        assert!(playable(&result(), &recording, &s, true).is_ok());
         for (k, v) in [
             ("title", json!("Folded (Acapella)")),
             ("title", json!("Folded - Remix")),
@@ -416,7 +615,7 @@ mod tests {
         ] {
             let mut other = result();
             other[k] = v;
-            assert!(playable(&other, &recording, &s, true).is_none(), "{other}");
+            assert!(playable(&other, &recording, &s, true).is_err(), "{other}");
         }
     }
 
@@ -430,14 +629,14 @@ mod tests {
             let title = format!("Night {dash} Radio Edit");
             let song = Recording::catalog("Blue Sky", &title, 238.).unwrap();
             assert_eq!(song.query, "blue sky night radio edit");
-            assert!(matches_song(&song, &info));
+            assert!(evidence(&song, &info).is_some());
             let mut other = info.clone();
             other["title"] = json!("Blue Sky - Night");
-            assert!(!matches_song(&song, &other));
+            assert!(evidence(&song, &other).is_none());
             other["artist"] = json!("Blue");
             other["track"] = json!("Sky Night (Radio Edit)");
             other["title"] = info["title"].clone();
-            assert!(!matches_song(&song, &other));
+            assert!(evidence(&song, &other).is_none());
         }
     }
 
@@ -466,7 +665,7 @@ mod tests {
             let mut changed = s.clone();
             changed[k] = v;
             assert!(
-                playable(&result(), &recording, &changed, true).is_none(),
+                playable(&result(), &recording, &changed, true).is_err(),
                 "{changed}"
             );
         }

@@ -2,6 +2,10 @@
 
 [Memory, audio cache and disk activity](resource-usage.md)
 
+[Hidden OBS sources and shared spectrum samples](widget-lifecycle.md)
+
+[Personal overlay shutdown, busy settings and portrait sizing](personal-overlay.md#desktop-checks)
+
 [Luma reliability checks and import measurements](audit-fixes-luma.md)
 
 [Integrated player, queue, storage and panel checks](audit-integrated-playback.md)
@@ -9,6 +13,10 @@
 [Paid requests, reconnects and duplicates](donations.md)
 
 [Playback recovery and transition state](bugs-playback-recovery.md)
+
+[Slow starts, stale proxy replies and stalled audio](playback-starts.md)
+
+[Local output steps when decoded audio runs out or returns](audio-underruns.md)
 
 [Navigation and stale panel settings](bugs-navigation.md)
 
@@ -19,6 +27,8 @@
 [Dock settings and music providers](bugs-settings.md)
 
 [Auto used a second player and stopped after the overlap](crossfade-preview.md#auto-and-playback)
+
+[Stale playlist start time after a late handoff](crossfade-preview.md#start-time-after-a-late-handoff)
 
 [OBS Bridge and audio](bugs-bridge.md)
 
@@ -49,6 +59,20 @@
 [0.8.4 dock fixes](bugs-0.8.4.md)
 
 [0.8.3 order and playlist fixes](bugs-0.8.3.md)
+
+## Mix scope feedback and focus
+
+A zero-scan estimate repeated itself and never explained why the order stayed unchanged.
+Replacing the link or retry button also dropped keyboard focus. Explain the retained order
+once and restore focus only inside the hint. Tests cover retry, delayed answers and Tab.
+Both languages passed at 320, 390, 460, 740 and 1440 px. Cancellation resets to local mode.
+
+Moving a fourth link into the first three in another dock kept the estimated count
+but opened an unseen URL. Check the selected rows on Start. Loopback reads fell from
+one to zero. A new playhead and a longer tail still allow the reviewed link.
+The estimate could also arrive before the list. A newer estimate or a rejected
+selection waits for the dock to catch up. Tests delay the first update and retry
+a failed library read, including a 390 px dock.
 
 ## Music lights and the melody bar lag behind attacks
 
@@ -135,7 +159,7 @@ Setup and ZIP builds still used the old filename. Cargo, Setup and Portable now 
 ## Music orders: YouTube streams time out without a VPN
 - **Symptom:** a YouTube order resolves (title, views, likes come back), then ffmpeg never gets a byte; yt-dlp's own download shows `Read timed out` on `*.googlevideo.com`.
 - **Cause:** the video CDN may be throttled/blocked while `youtube.com` pages still load.
-- **Fix** FFmpeg uses a 15-second I/O timeout. Empty output is an error. The HTTP proxy setting applies to both yt-dlp and FFmpeg.
+- **Fix** FFmpeg uses a 15-second I/O timeout. Empty output is an error. The same proxy setting applies to yt-dlp and FFmpeg. See [audio server diagnostics and retry limits](bugs-music-proxy.md#youtube-returned-metadata-but-no-audio).
 
 ## YouTube: page and video server routed differently (split-tunnel VPN)
 - **Symptom** YouTube returns no audio. FFmpeg hangs or receives a 403 from `*.googlevideo.com`.
@@ -266,7 +290,7 @@ Numbers below refer to the December 20 audit of commit `6675d74`. See [Local lat
 
 - **Symptom** A second launch could open another program's page. Builds could silently use different tools.
 - **Cause** The player trusted any process on its port and packaging accepted whatever FFmpeg and Deno appeared first.
-- **Fix** Verify the local identity endpoint without following redirects. Report a port conflict when identity cannot be verified. The packager now also checks the SHA-256 digests of Gyan FFmpeg 9.0.2 essentials and Deno 2.9.8 x64. Use the exact executables under `build/rust-tools` or on PATH.
+- **Fix** Verify the local identity endpoint without following redirects. Report a port conflict when identity cannot be verified. The packager checks the exact x64 helper digests. See [current Windows pins](development.md#windows-helper-pins-december-29) for the versioned caches and archive hashes.
 - **Verification** A loopback test distinguishes the player from another HTTP service. The Windows build produced both distributions and the extracted ZIP passed the portable playback test.
 
 ## 0.7.4 track transitions

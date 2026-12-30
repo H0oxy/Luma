@@ -1,3 +1,4 @@
+mod album;
 use super::*;
 mod fast;
 mod refresh;
@@ -17,6 +18,22 @@ pub(super) fn synthetic(hz: [f64; 3], bpm: usize, lead: usize, tail: usize) -> V
 }
 
 #[test]
+fn an_abandoned_catalogue_walk_does_not_read_through_to_the_last_match() {
+    let tracks = [json!({"url":"https://example.test/last","mix_intro":0.})];
+    let mut list = vec![Value::Null; 256];
+    list.push(tracks[0].clone());
+    let lists = vec![Arc::new(list)];
+    let keys = store::track_keys(&tracks);
+    let visited = std::cell::Cell::new(false);
+    assert!(
+        reuse(lists.clone(), &tracks, &keys, &[0], &|| visited
+            .replace(true))
+        .is_empty()
+    );
+    assert_eq!(reuse(lists, &tracks, &keys, &[0], &|| false).len(), 1);
+}
+
+#[test]
 fn saved_profiles_follow_canonical_recordings_and_reject_bad_annotations() {
     let rows = vec![
         json!({"url":"https://youtu.be/abcd1234567","duration":180,"mix_key":"8A","mix_bpm":125,"mix_intro":0.1,"mix_outro":1.2}),
@@ -28,7 +45,13 @@ fn saved_profiles_follow_canonical_recordings_and_reject_bad_annotations() {
         json!({"url":"https://www.youtube.com/watch?v=abcd1234567","duration":180}),
         json!({"url":"https://example.test/bad"}),
     ];
-    let found = reuse(vec![Arc::new(rows)], &tracks, &[0, 1, 2]);
+    let found = reuse(
+        vec![Arc::new(rows)],
+        &tracks,
+        &store::track_keys(&tracks),
+        &[0, 1, 2],
+        &|| false,
+    );
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].0, 1);
     assert_eq!(found[0].1.bpm, Some(125));
@@ -194,6 +217,17 @@ async fn completed_mix_skips_unmeasurable_rows_on_reenable_but_not_after_edits()
         e.harmonic_off(&pid);
         e.lib
             .update_tracks(&pid, vec![(1, url.clone(), json!({"title":"Fresh"}))]);
+    }
+    let estimate = Engine::harmonic_plan(inner, &pid, "all", MixSources::Allowed).await;
+    assert_eq!(estimate["cached"], 14);
+    assert_eq!(estimate["new_scans"], 0, "{estimate}");
+    assert_eq!(estimate["eta_high"], 0);
+    assert_eq!(
+        Engine::harmonic_plan(inner, &pid, "2", MixSources::Allowed).await["new_scans"],
+        1
+    );
+    {
+        let mut e = inner.lock();
         let repeat = e.harmonic_start(inner.clone(), &pid);
         assert_eq!(repeat["processed"], 15);
         assert!(repeat["eta_seconds"].is_null());
@@ -208,8 +242,12 @@ async fn completed_mix_skips_unmeasurable_rows_on_reenable_but_not_after_edits()
         let mut e = inner.lock();
         e.harmonic_off(&pid);
         assert_eq!(e.lib.get(&pid).unwrap().tracks[1]["title"], "Fresh");
-        e.harmonic_start(inner.clone(), &pid);
     }
+    assert_eq!(
+        Engine::harmonic_plan(inner, &pid, "all", MixSources::Allowed).await["new_scans"],
+        1
+    );
+    inner.lock().harmonic_start(inner.clone(), &pid);
     assert_eq!(finished(inner).await["state"], "done");
     assert_eq!(hits.load(Relaxed), 2);
     {
@@ -259,13 +297,21 @@ async fn saved_mix_can_toggle_while_another_playlist_owns_the_scanner() {
         let mut e = inner.lock();
         let pid = e.lib.active.clone();
         let other = e.lib.create("Scanning", false, "");
+        let old = e.lib.create("Archive", false, "");
         e.s["music_sites"] = json!(["127.0.0.1"]);
+        e.lib.add(
+            &old,
+            vec![
+                json!({"url":"https://example.test/a","mix_bpm":120,"mix_intro":0}),
+                json!({"url":"https://example.test/b","mix_bpm":121,"mix_outro":0}),
+            ],
+        );
         e.lib.add(
             &pid,
             vec![
-                json!({"url":"https://example.test/a","mix_bpm":120,"mix_intro":0}),
+                json!({"url":"https://example.test/a"}),
                 json!({"url":"http://127.0.0.1:0/silent.wav"}),
-                json!({"url":"https://example.test/b","mix_bpm":121,"mix_outro":0}),
+                json!({"url":"https://example.test/b"}),
             ],
         );
         e.lib.add(
@@ -279,6 +325,9 @@ async fn saved_mix_can_toggle_while_another_playlist_owns_the_scanner() {
         (pid, other, e.harmonic.id)
     };
     for _ in 0..2 {
+        let estimate = Engine::harmonic_plan(inner, &pid, "all", MixSources::Allowed).await;
+        assert_eq!(estimate["cached"], 2);
+        assert_eq!(estimate["new_scans"], 0, "{estimate}");
         let result = timeout(Duration::from_secs(3), Engine::harmonic_enable(inner, &pid))
             .await
             .unwrap();
@@ -302,9 +351,9 @@ async fn saved_mix_can_toggle_while_another_playlist_owns_the_scanner() {
     // this exercises the stale-result check on every scheduler.
     let (source, db) = {
         let e = inner.lock();
-        (e.lib.get(&pid).unwrap().tracks.clone(), e.profiles.clone())
+        (e.lib.get(&pid).unwrap().tracks.clone(), e.measurements())
     };
-    let mix = saved_mix(db, &source, None).await.unwrap();
+    let mix = saved_mix(db, &source, source.len(), None).await.unwrap();
     let mut e = inner.lock();
     e.lib.move_track(&pid, 0, 1, "");
     let stale = e.publish_saved_mix(&pid, &source, mix).unwrap_err();
@@ -770,6 +819,7 @@ async fn offline_cache_analyzes_separate_head_and_tail_windows() {
     let profile = scan(
         &cache,
         &ranges::Pool::default(),
+        &key,
         &json!({"url":page}),
         &json!({}),
     )
@@ -798,17 +848,19 @@ async fn limited_job_keeps_tail_and_allows_larger_scope_using_saved_profiles() {
             e.profiles
                 .insert(&url_key(string(row, "url")), 240., profile);
         }
-        let preview = e.harmonic_plan(&pid, "50");
-        assert_eq!(preview["total"], 50);
-        assert_eq!(preview["new_scans"], 0);
         pid
     };
+    let preview = Engine::harmonic_plan(inner, &pid, "50", MixSources::Allowed).await;
+    assert_eq!(preview["total"], 50);
+    assert_eq!(preview["new_scans"], 0);
     // A changed estimate is rejected before creating a job.
-    let stale = Engine::harmonic_enable_scope(inner, &pid, "50", Some(49)).await;
+    let stale =
+        Engine::harmonic_enable_scope(inner, &pid, "50", Some(49), None, MixSources::Allowed).await;
     assert_eq!(stale["plan_changed"], true);
     assert_eq!(inner.lock().harmonic_status()["state"], "idle");
     assert_eq!(
-        Engine::harmonic_enable_scope(inner, &pid, "50", Some(50)).await["total"],
+        Engine::harmonic_enable_scope(inner, &pid, "50", Some(50), None, MixSources::Allowed).await
+            ["total"],
         50
     );
     assert_eq!(finished(inner).await["state"], "done");
@@ -829,7 +881,8 @@ async fn limited_job_keeps_tail_and_allows_larger_scope_using_saved_profiles() {
         );
     }
     assert_eq!(
-        Engine::harmonic_enable_scope(inner, &pid, "all", Some(60)).await["total"],
+        Engine::harmonic_enable_scope(inner, &pid, "all", Some(60), None, MixSources::Allowed)
+            .await["total"],
         60
     );
     assert_eq!(finished(inner).await["analyzed"], 60);

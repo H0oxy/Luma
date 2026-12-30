@@ -124,7 +124,15 @@ fn mix_survives_restart_and_restores_edits_and_cursor_in_place() -> Result<()> {
     lib.add(&pid, original.clone());
     let order = vec![0, 3, 1, 4, 2];
     let mixed = order.iter().copied().map(row).collect();
-    lib.apply_mix(&pid, mixed, order, "https://example.test/1", false);
+    lib.apply_mix(
+        &pid,
+        mixed,
+        order,
+        Some(crate::store::MixFocus::Playing(
+            "https://example.test/1".into(),
+        )),
+        false,
+    );
     lib.flush_on_exit().unwrap();
     let mut lib = Library::load(temp.path());
     let playlist = lib.get(&pid).unwrap();
@@ -139,7 +147,12 @@ fn mix_survives_restart_and_restores_edits_and_cursor_in_place() -> Result<()> {
         &pid,
         vec![(2, "https://example.test/4".into(), json!({"duration":123}))],
     );
-    lib.restore_order(&pid, "https://example.test/1");
+    lib.restore_order(
+        &pid,
+        Some(crate::store::MixFocus::Playing(
+            "https://example.test/1".into(),
+        )),
+    );
     lib.flush_on_exit().unwrap();
     let lib = Library::load(temp.path());
     assert_eq!(lib.lists.len(), 1);
@@ -277,7 +290,7 @@ fn locked_index_keeps_previous_mix_and_cursor_until_retry() -> Result<()> {
         .read(true)
         .share_mode(1)
         .open(&path)?;
-    lib.apply_mix(&pid, mixed.clone(), vec![0, 2, 1], "", false);
+    lib.apply_mix(&pid, mixed.clone(), vec![0, 2, 1], None, false);
     assert!(lib.flush_on_exit().is_err());
     for _ in 0..2 {
         assert!(lib.can_retry());

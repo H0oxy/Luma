@@ -3,8 +3,10 @@
 ## Artwork and hidden panels
 
 Browsing playlists could evict all prepared covers and keep twelve full
-decoded images per browser source. Reserve the playing track and up to
-five upcoming covers. Drop references to cold decoded blob images on a
+decoded images per browser source. The dock reserves the playing track
+and up to five upcoming covers. The separate [OBS viewer](widget-lifecycle.md)
+warms only the current cover and one more during playback.
+Drop references to cold decoded blob images on a
 state update. Keep up to twelve reusable URLs, revoke evicted blobs and
 skip stale downloads before decoding. Switching the widget off releases
 its warm set.
@@ -45,6 +47,11 @@ The cache retained six decoded image references instead of twelve and zero
 after an empty state. These counts do not measure browser process memory.
 
 ## Playback and file writes
+
+The [decoder comparison](decoder-standby.md) measures the cost of
+keeping one, two or five FFmpeg starts available. The smaller reserve
+saved memory but added switching work and occasional output gaps.
+Keep the existing start policy across the configured lookahead.
 
 FFmpeg created a filter worker pool for each prepared audio process.
 Use one filter thread for stereo processing and gain measurement. In a

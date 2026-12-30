@@ -325,6 +325,11 @@ impl Engine {
             .zip(next.iter().take(music::MAX_PREFETCH))
             .enumerate()
         {
+            if index == 0 && self.auto_successor().is_some_and(|item| item.id == b.id) {
+                // The selected pair carries its own verified plan.
+                self.endings.1.retained = None;
+                continue;
+            }
             let position = if index == 0 {
                 self.position
             } else {

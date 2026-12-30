@@ -267,11 +267,15 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
             .unwrap();
     }
     serving.abort();
+    let started = Instant::now();
     {
         let mut e = app.inner.lock();
         let pid = e.lib.active.clone();
         e.lib.add(&pid, rows.to_vec());
-        e.take_next();
+        let response = e
+            .command(&json!({"cmd":"pl_play","id":pid,"url":rows[0]["url"]}))
+            .unwrap();
+        assert!(response["error"].is_null());
         e.paused = false;
         e.s["crossfade_seconds"] = json!(5);
         e.s["normalize"] = json!(false);
@@ -307,6 +311,7 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     })
     .await
     .unwrap();
+    eprintln!("offline album pair ready in {:?}", started.elapsed());
     assert!(ready.plan.info["seconds"].as_f64().unwrap() > 0.);
     assert_eq!(
         ready.plan.info["waveform"][0].as_array().unwrap().len(),
@@ -314,11 +319,27 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
     );
     {
         let mut e = app.inner.lock();
+        // Register the actual standby entry through the playback loop.
+        // This must reuse the already completed job for the same album pair.
+        let job = e.endings.1.jobs[0].task.id();
+        e.prefetch_next();
+        assert_eq!(e.upcoming[0].item.meta["url"], rows[1]["url"]);
+        // Both views read the same plan without an audition or a seek.
+        let eid = e.current.as_ref().unwrap().id;
+        let descriptor = &e.snapshot()["active_transition"];
+        assert_eq!(descriptor["status"], "prepared");
+        assert_eq!(descriptor["audition"], false);
+        assert_eq!(descriptor["url_in"], rows[1]["url"]);
+        let album = e.active_transition(true);
+        assert_eq!(album["key"], descriptor["key"]);
+        assert!(album["preview"]["envelope"].is_array());
+        assert_eq!(e.current.as_ref().unwrap().id, eid);
+        assert_eq!(e.endings.1.jobs[0].task.id(), job);
+        assert_eq!(e.position, 0.);
         // The same recording can follow as a queued item. A panel lookup
         // must reuse the prepared pair, even while the HTTP server is down.
         let next = e.entry(Origin::Manual, rows[1].clone(), String::new());
         e.orders.push_back(next.clone());
-        let job = e.endings.1.jobs[0].task.id();
         let forecast = e.forecast_exit().unwrap();
         assert_eq!(forecast.1, "prepared");
         assert_eq!(forecast.0.0, ready.plan.info["join"].as_f64().unwrap());
@@ -328,6 +349,8 @@ async fn cached_pair_is_ready_offline_and_expires_with_a_file() {
         assert!(descriptor.get("preview").is_none());
         let graph = e.active_transition(true);
         assert_eq!(graph["key"], descriptor["key"]);
+        assert_ne!(graph["key"], album["key"]);
+        assert_eq!(graph["preview"]["envelope"], album["preview"]["envelope"]);
         assert_eq!(graph["preview"]["title_out"], "a");
         assert_eq!(graph["preview"]["title_in"], "b");
         assert!(graph["preview"]["envelope"].is_array());

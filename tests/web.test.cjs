@@ -47,7 +47,7 @@ function element() {
   };
 }
 
-async function page(name, data, globals = {}) {
+async function page(name, data, globals = {}, hidden = false) {
   const ids = {}, timers = new Map(), posts = [];
   const get = id => ids[id] ??= Object.assign(element(), {id});
   const html = readFileSync(join(__dirname, "../web", name + ".html"), "utf8");
@@ -58,10 +58,11 @@ async function page(name, data, globals = {}) {
   }
   const context = vm.createContext({
     document: {
-      body: element(), getElementById: get, createElement: element, createElementNS: element,
-      addEventListener() {}, querySelectorAll: selector => selector === ".bars" ? waves : [], documentElement: element()
+      hidden, body: element(), getElementById: get, createElement: element, createElementNS: element,
+      addEventListener(type, cb) { this["on" + type] = cb; },
+      querySelectorAll: selector => selector === ".bars" ? waves : [], documentElement: element()
     },
-    AbortController, performance, location: {hash: ""}, localStorage: {getItem() {}}, innerHeight: 600, innerWidth: 390, cancelAnimationFrame() {},
+    AbortController, URL, performance, location: {hash: ""}, localStorage: {getItem() {}}, innerHeight: 600, innerWidth: 390, cancelAnimationFrame() {},
     addEventListener() {}, requestAnimationFrame(fn) { if (name === "widget") fn(); },
     setTimeout(fn, ms) { timers.set(ms, fn); return ms; },
     clearTimeout(id) { timers.delete(id); }, setInterval() {}, clearInterval() {},
@@ -85,6 +86,148 @@ async function page(name, data, globals = {}) {
   return {get, timers, posts, tick: context.tick, run: expr => vm.runInContext(expr, context)};
 }
 
+if (process.env.LUMA_PANEL_PORT) {
+  test("local album panel", () => require("./album-panel.cjs")(page));
+}
+
+test("the offline guide links every section in reading order for language switches", () => {
+  const guide = readFileSync(join(__dirname, "..", "guide", "Гайд.html"), "utf8");
+  const nav = guide.match(/<nav\b[^>]*>([\s\S]*?)<\/nav>/)[1];
+  const sections = Array.from(guide.matchAll(/<section\b[^>]*\bid="([^"]+)"/g), m => m[1]);
+  const destinations = Array.from(nav.matchAll(/\bhref="#([^"]+)"/g), m => m[1]);
+  assert.ok(sections.includes("mix"));
+  assert.deepEqual(destinations, sections);
+});
+
+test("the desktop runs the real viewer without OBS placement, airtime receipts or video", async () => {
+  const calls=[], ids=[], streams=[], handlers={};
+  class EventSource {
+    constructor(url) { this.url=url; streams.push(this); }
+    addEventListener(type, cb) { this[type]=cb; }
+    close() { this.closed=true; }
+  }
+  const s={instance:5,widget:"auto",widget_theme:"glass",paused:false,expand:8,orders_seq:7,
+    canvas:{1:{x:[.4,.6,1],y:[.3,.7,1]}},
+    now:{eid:19,session:2,clip:true,playing:true,title:"Dance",elapsed:1,duration:50}};
+  const host={postMessage:s=>ids.push(s),addEventListener:(type,fn)=>handlers[type]=fn};
+  const {run,get,timers}=await page("widget",{},{
+    EventSource, location:{search:"?desktop=1"},URLSearchParams,window:{chrome:{webview:host}},
+    async fetch(path) {calls.push(path);return {ok:true,json:async()=>s};}
+  });
+  assert.equal(streams.length,1);
+  assert.match(streams[0].url,/after=7.*stereo=true&desktop=true/);
+  assert.ok(get("island").classList.contains("glass"));
+  assert.equal(run("placement"),null);
+  assert.equal(get("video").src,undefined);
+  assert.equal(run("state"),"expanded");
+  assert.deepEqual(ids,["19"]);
+  const label=get("el");
+  let value=label.textContent, writes=0;
+  Object.defineProperty(label,"textContent",{
+    get(){return value;},set(v){value=v;writes++;}
+  });
+  run("updateClock(); updateClock()");
+  assert.equal(writes,0);
+  s.widget_theme="jelly";
+  streams[0].state({data:JSON.stringify(s)});
+  assert.ok(get("themes").classList.contains("jelly-halo"));
+  s.widget_theme="glass";
+  streams[0].state({data:JSON.stringify(s)});
+  assert.ok(!get("themes").classList.contains("jelly-halo"));
+  get("desktop-tools").querySelectorAll=()=>[];
+  handlers.message({data:{locked:false,opacity:70,hover:"close"}});
+  assert.equal(run("document.body.style.opacity"),"0.7");
+  assert.equal(run("document.body.classList.contains('edit')"),true);
+  handlers.message({data:{locked:true,opacity:100,hover:""}});
+  assert.equal(run("document.body.classList.contains('edit')"),false);
+  s.paused=true; s.now.playing=false; s.now.eid=21; s.now.elapsed=10;
+  streams[0].state({data:JSON.stringify(s)});
+  assert.equal(run("state"),"compact");
+  assert.deepEqual(ids,["19","21"]);
+  assert.ok(!timers.has(15000));
+  s.paused=false; s.now.eid=22; s.now.elapsed=0; s.now.title="Loading";
+  streams[0].state({data:JSON.stringify(s)});
+  assert.deepEqual(ids,["19","21","22"]);
+  assert.equal(run("trackText.title"),"Loading");
+  s.now.playing=true;
+  streams[0].state({data:JSON.stringify(s)});
+  assert.equal(run("state"),"expanded");
+  streams[0].onmessage({lastEventId:"5:8",data:JSON.stringify({seq:8,id:8,status:"accepted",title:"A"})});
+  assert.equal(run("state"),"notice");
+  assert.deepEqual(calls,["/api/widget-state?desktop=true"]);
+});
+
+test("the desktop skips subpixel bar repaints without losing slow motion or the first frame after reset", async () => {
+  const {run}=await page("widget",{},{
+    location:{search:"?desktop=1"},URLSearchParams,window:{},
+    async fetch() {return {ok:true,json:async()=>({instance:1,widget:"cover",now:null})};}
+  });
+  const draw=run("drawLevels"), bars=run("bars");
+  run("meter.sample = v => ({wave: [v,0,0,0,0,0]})");
+  draw(.5);
+  const first=bars[0][0].style.height;
+  assert.ok(first);
+  for (const v of [.505,.510,.515]) {
+    draw(v);
+    assert.equal(bars[0][0].style.height,first);
+  }
+  draw(.52);
+  const moved=bars[0][0].style.height;
+  assert.ok(parseFloat(moved)>parseFloat(first));
+  assert.equal(bars[1][0].style.height,moved);
+  run("resetBars()");
+  assert.equal(bars[0][0].style.height,"");
+  draw(.52);
+  assert.equal(bars[0][0].style.height,moved);
+  draw(.95);
+  assert.ok(parseFloat(bars[0][0].style.height)>90);
+});
+
+test("a desktop without a visible meter cancels pending samples and resumes on a lighting change",async()=>{
+  const s={instance:1,widget:"cover",widget_theme:"island",now:{eid:3,session:1,playing:true,title:"Test"}};
+  let pending,resolve,requests=0;
+  const {run,tick}=await page("widget",{},{
+    location:{search:"?desktop=1"},URLSearchParams,window:{},
+    async fetch(path,{signal}) {
+      if(path.includes("levels")) {
+        requests++; pending=signal;
+        if(requests===1) return new Promise(r=>resolve=r);
+        return {ok:true,json:async()=>[-10,-10,-10,-10,-10]};
+      }
+      return {ok:true,json:async()=>s};
+    }
+  });
+  const old=run("levels()");
+  assert.ok(pending);
+  s.widget_theme="shards"; s.widget_meter=false;
+  await tick();
+  assert.ok(pending.aborted);
+  await run("levels()");
+  assert.equal(requests,1);
+  delete s.widget_meter; s.music_glow=true;
+  await tick();
+  await run("levels()");
+  assert.equal(requests,2);
+  assert.ok(run("I.classList.contains('live')"));
+  resolve({ok:true,json:async()=>[]});
+  await old;
+  assert.ok(run("I.classList.contains('live')"));
+});
+
+test("the desktop waits for a successful initial state, including an empty queue", async()=>{
+  const ids=[];
+  let online=false;
+  const {tick}=await page("widget",{},{
+    location:{search:"?desktop=1"},URLSearchParams,
+    window:{chrome:{webview:{postMessage:id=>ids.push(id),addEventListener(){}}}},
+    async fetch() {return {ok:online,json:async()=>({instance:1,widget:"cover",now:null})};}
+  });
+  await tick(); await tick();
+  assert.deepEqual(ids,[]);
+  online=true; await tick();
+  assert.deepEqual(ids,["0"]);
+});
+
 test("widget starts and polls with the compact state and resumes at its order cursor", async () => {
   const calls=[];
   const {run,tick}=await page("widget",{},{
@@ -99,22 +242,152 @@ test("widget starts and polls with the compact state and resumes at its order cu
   assert.equal(run("shownNotice"),null);
 });
 
+test("OBS source stays live in preview, retires after grace and resumes at a fresh clock and cursor", async () => {
+  const handlers={}, streams=[], intervals=new Set();
+  class EventSource {
+    constructor(url) { this.url=url; streams.push(this); }
+    addEventListener(type,cb) { this[type]=cb; }
+    close() { this.closed=true; }
+  }
+  const s={instance:1,widget:"clip",orders_seq:3,now:{eid:7,session:2,clip:true,playing:true,title:"Song",elapsed:1}};
+  const {run,get,timers,posts,tick}=await page("widget",{"/api/state":s},{
+    EventSource, addEventListener:(type,cb)=>handlers[type]=cb,
+    setInterval(fn){intervals.add(fn);return fn;},clearInterval(fn){intervals.delete(fn);}
+  });
+  const visible=visible=>handlers.obsSourceVisibleChanged({detail:{visible}});
+  const active=active=>handlers.obsSourceActiveChanged({detail:{active}});
+  const [old]=streams;
+  assert.equal(intervals.size,3);
+  assert.match(get("video").src,/eid=7&t=1.000/);
+  active(false); visible(true);
+  run("document.hidden=true; document.onvisibilitychange()");
+  assert.ok(!timers.has(2500));
+  visible(false);
+  assert.ok(timers.has(2500));
+  active(true); assert.ok(!timers.has(2500));
+  visible("false"); assert.ok(!timers.has(2500));
+  active(false);
+  old.onmessage({lastEventId:"1:4",data:JSON.stringify({seq:4,id:4,status:"accepted",title:"Old"})});
+  assert.equal(posts.length,1);
+  timers.get(2500)();
+  assert.ok(old.closed);
+  assert.equal(intervals.size,0);
+  assert.equal(get("video").src,undefined);
+  assert.equal(run("shownNotice"),null);
+  assert.equal(run("state"),"hidden");
+  assert.ok(!timers.has(400) && !timers.has(1800));
+  s.orders_seq=9; s.now.elapsed=42;
+  await tick(); assert.equal(streams.length,1);
+  visible(true); visible(true);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(intervals.size,3);
+  assert.equal(streams.length,2);
+  assert.match(streams[1].url,/instance=1&after=9&/);
+  assert.match(get("video").src,/eid=7&t=42.000/);
+  old.onmessage({lastEventId:"1:10",data:JSON.stringify({seq:10,id:10,status:"accepted"})});
+  old.state({data:"stale"}); old.levels({data:"stale"});
+  assert.equal(posts.length,1);
+  assert.equal(run("cursor"),9);
+  handlers.obsExit();
+  handlers.pageshow(); active(true); visible(true);
+  assert.equal(intervals.size,0);
+  assert.ok(streams[1].closed);
+  assert.equal(get("video").src,undefined);
+});
+
+test("a background tab waits for first visibility and skips identical snapshots without losing the heartbeat",async()=>{
+  let starts=0, applies=0, stream, ms=0;
+  const s={instance:4,widget:"cover",now:{eid:3,playing:false,elapsed:12}};
+  class EventSource {
+    constructor() { stream=this; this.readyState=1; }
+    addEventListener(type,cb) { this[type]=cb; }
+    close() {}
+  }
+  const {run}=await page("widget",{},{
+    EventSource, Artwork:{warm(){applies++;}}, performance:{now:()=>ms},
+    async fetch() { starts++; return {ok:true,json:async()=>s}; }
+  },true);
+  assert.equal(starts,0);
+  run("document.hidden=false; document.onvisibilitychange()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(starts,1);
+  const push=()=>stream.state({data:JSON.stringify(s)});
+  push();
+  assert.equal(applies,2);
+  run("lastPush=-Infinity; missed=2");
+  push();
+  assert.equal(applies,2);
+  assert.equal(run("liveUpdates() && missed===0"),true);
+  s.now.elapsed=42;
+  push();
+  assert.equal(applies,3);
+  s.now.playing=true;
+  s.now.title="Track";
+  push();
+  ms=600;
+  assert.equal(run("audioNow()"),42.6);
+  push();
+  assert.equal(run("audioNow()"),42);
+  assert.equal(applies,4);
+});
+
+test("a hidden browser aborts in-flight recoveries, levels and state even when fetch resolves late", async () => {
+  const handlers={}, pending=[];
+  let stall=false, calls=0;
+  const s={instance:2,widget:"cover",orders_seq:7,now:{eid:3,session:2,playing:true,title:"Before",elapsed:2}};
+  const {run,tick,timers,posts}=await page("widget",{},{
+    addEventListener:(type,cb)=>handlers[type]=cb,
+    async fetch(path,{signal}) {
+      calls++;
+      if (!stall) return {ok:true,json:async()=>s};
+      return new Promise(resolve=>pending.push({path,signal,resolve}));
+    }
+  });
+  stall=true;
+  const old=Promise.all([tick(),run("levels()"),run("recoverOrders()")]);
+  assert.equal(pending.length,3);
+  run("document.hidden=true; document.onvisibilitychange()");
+  timers.get(2500)();
+  assert.ok(pending.every(p=>p.signal.aborted));
+  await tick(); await run("levels()"); await run("recoverOrders()");
+  assert.equal(calls,4);
+  s.orders_seq=12; s.now.eid=5; stall=false;
+  run("document.hidden=false; document.onvisibilitychange()");
+  await new Promise(resolve=>setImmediate(resolve));
+  for (const {path,resolve} of pending) resolve({ok:true,json:async()=>path.includes("orders")?
+    {instance:2,events:[{seq:13,id:7,status:"accepted",title:"Stale"}]}:
+    path.includes("levels")?[-10,-10,-10,-10,-10]:{instance:1,widget:"off"}});
+  await old;
+  assert.equal(run("eid"),5);
+  assert.equal(run("cursor"),12);
+  assert.equal(posts.length,0);
+  assert.ok(!timers.has(33));
+  handlers.pagehide();
+  assert.equal(run("running"),false);
+  handlers.pageshow(); await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(run("eid"),5);
+  assert.equal(calls,6);
+});
+
 test("YouTube sign-in waits for consent, dismisses once and retries only the challenged entry", async () => {
   const state = {instance:42, rev:1, notices:[], queue:[], now:{eid:3, title:"Still playing"}};
-  const data = {"/api/state":state,"/api/youtube":{ok:false,error:"Try a file"}};
+  const data = {"/api/state":state,"/api/youtube":youtubeMethods};
   const {get, posts, tick} = await page("panel", data);
   const dialog = get("yt-login"), source = get("yt-source"), retry = get("yt-retry");
   assert.ok(!dialog.open);
-  state.youtube_prompt = {id:12, eid:7, title:"Blocked <track>"};
+  state.youtube_prompt = {id:12, eid:7, title:"Blocked <track>", alternate:"SoundCloud returned no results"};
   await tick();
+  await new Promise(resolve=>setImmediate(resolve));
   assert.ok(dialog.open && retry.disabled);
   assert.equal(get("yt-song").textContent, "Blocked <track>");
+  assert.equal(get("yt-alternate").textContent, "SoundCloud returned no results");
   get("yt-later").onclick();
   await tick();
   assert.ok(!dialog.open && !get("yt-notice").classList.contains("hidden"));
   get("yt-show").onclick();
   assert.ok(dialog.open);
-  assert.equal(posts.length,0);
+  assert.deepEqual(posts.splice(0),[{instance:42,eid:7,prompt:12,action:"sources"}]);
+  data["/api/youtube"]={ok:false,error:"Try a file"};
   source.value = "chrome"; source.onchange();
   assert.ok(!retry.disabled && !get("yt-remember").checked);
   const pending = retry.onclick();
@@ -137,16 +410,355 @@ test("YouTube sign-in waits for consent, dismisses once and retries only the cha
   state.youtube_prompt = null;
   state.youtube_connected = true;
   await tick();
+  assert.equal(get("yt-alternate").textContent, "");
   assert.ok(!get("yt-connected").classList.contains("hidden"));
   await get("yt-disconnect").onclick();
   assert.deepEqual(posts.at(-1),{instance:42,action:"disconnect"});
 });
 
+test("YouTube website button sends only a fixed action and never signs the player in", async () => {
+  const state={instance:17,rev:1,notices:[],queue:[],paused:true,youtube_prompt:{id:5,eid:3,title:"A"}};
+  const data={"/api/state":state,"/api/youtube":youtubeMethods};
+  const {get,posts,tick}=await page("panel",data);
+  const target={instance:17,eid:3,prompt:5}, open=get("yt-open"), source=get("yt-source");
+  assert.deepEqual(posts.splice(0),[{...target,action:"sources"}]);
+  assert.ok(get("yt-consent").classList.contains("hidden") && get("yt-retry").disabled);
+  assert.ok(!open.disabled);
+  source.value="chrome"; source.onchange();
+  get("yt-remember").checked=true;
+  assert.match(get("yt-method-info").textContent,/Google Chrome/);
+  assert.ok(!get("yt-consent").classList.contains("hidden"));
+  let release;
+  data["/api/youtube"]=new Promise(resolve=>{release=resolve});
+  const first=open.onclick();
+  assert.ok(open.disabled);
+  await open.onclick();
+  release({ok:true});
+  await first;
+  await tick();
+  assert.deepEqual(posts,[{...target,action:"open"}]);
+  assert.ok(get("yt-connected").classList.contains("hidden") && get("yt-login").open);
+  assert.match(get("yt-open-status").textContent,/После входа/);
+  assert.ok(!open.disabled);
+  data["/api/youtube"]={ok:false,error:"No default browser"};
+  await open.onclick();
+  assert.equal(get("yt-open-status").textContent,"No default browser");
+  assert.ok(get("yt-open-status").classList.contains("err"));
+  data["/api/youtube"]=new Promise(resolve=>{release=resolve});
+  const old=open.onclick();
+  state.youtube_prompt={id:6,eid:7,title:"B"};
+  data["/api/youtube"]={ok:true,browsers:[],bundled:false};
+  await tick(); release({ok:true}); await old;
+  assert.equal(get("yt-open-status").textContent,"");
+  assert.ok(!open.disabled && get("yt-retry").disabled);
+  await open.onclick();
+  assert.deepEqual(posts.at(-1),{instance:17,eid:7,prompt:6,action:"open"});
+});
+
+test("YouTube file check reports the picker separately and cancels just the active check", async () => {
+  const state={instance:17,rev:1,notices:[],queue:[],paused:true,youtube_prompt:{id:7,eid:8,title:"A"}};
+  const data={"/api/state":state,"/api/youtube":youtubeMethods};
+  const {get,posts,tick}=await page("panel",data);
+  const source=get("yt-source"), retry=get("yt-retry"), cancel=get("yt-later");
+  source.value="file"; source.onchange();
+  get("yt-remember").checked=true;
+  let release;
+  data["/api/youtube"]=new Promise(resolve=>{release=resolve});
+  const first=retry.onclick();
+  assert.match(get("yt-status").textContent,/окне Windows/);
+  assert.ok(retry.disabled && get("yt-open").disabled);
+  state.youtube_prompt.check=91;
+  await tick();
+  assert.match(get("yt-status").textContent,/Файл выбран/);
+  assert.match(cancel.textContent,/Отменить проверку/);
+  data["/api/youtube"]={ok:true,cancelled:true};
+  await cancel.onclick();
+  assert.deepEqual(posts.at(-1),{instance:17,eid:8,prompt:7,action:"cancel",check:91});
+  state.youtube_prompt.check=null;
+  release({ok:true,cancelled:true}); await first; await tick();
+  assert.match(get("yt-status").textContent,/отменена/);
+  assert.ok(!retry.disabled && !get("yt-remember").checked && get("yt-login").open);
+  assert.equal(posts.length,3);
+});
+
+test("YouTube guest retry is explicit, clears consent and leaves a repeat challenge for skip", async () => {
+  const state={instance:42,rev:1,queue:[],notices:[],now:{eid:3,title:"Playing"},youtube_prompt:{id:5,eid:7,title:"Chosen"}};
+  const data={"/api/state":state,"/api/youtube":youtubeMethods};
+  const {get,posts,tick}=await page("panel",data);
+  const target={instance:42,eid:7,prompt:5};
+  const guest=get("yt-guest"), skip=get("yt-skip"), source=get("yt-source");
+  assert.deepEqual(posts.splice(0),[{...target,action:"sources"}]);
+  assert.ok(!guest.disabled && !skip.disabled);
+  source.value="helium";source.onchange();get("yt-remember").checked=true;
+  data["/api/youtube"]={ok:false,error:"YouTube still requires sign-in"};
+  const pending=guest.onclick();
+  assert.ok(guest.disabled && skip.disabled && get("yt-retry").disabled);
+  await Promise.all([guest.onclick(),skip.onclick(),get("yt-retry").onclick(),pending]);
+  await tick();await tick();
+  assert.deepEqual(posts,[{...target,action:"guest"}]);
+  assert.equal(get("yt-guest-status").textContent,"YouTube still requires sign-in");
+  assert.ok(!get("yt-remember").checked && get("yt-remember").disabled);
+  assert.equal(source.value,"");
+  assert.ok(get("yt-login").open && !skip.disabled && !guest.disabled);
+  data["/api/youtube"]={ok:true};
+  await skip.onclick();
+  assert.deepEqual(posts.at(-1),{...target,action:"skip"});
+  assert.ok(!get("yt-login").open);
+});
+
+test("a guest response cannot replace a newer challenge and missing tools still allow skip", async () => {
+  const state={instance:7,rev:1,queue:[],notices:[],paused:true,youtube_prompt:{id:1,eid:2,title:"One"}};
+  let release;
+  const data={"/api/state":state,"/api/youtube":youtubeMethods};
+  const {get,posts,tick}=await page("panel",data);
+  data["/api/youtube"]=new Promise(resolve=>{release=resolve});
+  const pending=get("yt-guest").onclick();
+  state.youtube_prompt={id:2,eid:3,title:"Two"};
+  data["/api/youtube"]={ok:true,bundled:false,browsers:[]};
+  await tick();release({ok:true});await pending;
+  assert.ok(get("yt-login").open && get("yt-guest").disabled && !get("yt-skip").disabled);
+  assert.equal(get("yt-song").textContent,"Two");
+  await get("yt-guest").onclick();
+  assert.equal(posts.filter(p=>p.action==="guest").length,1);
+  data["/api/youtube"]=youtubeMethods;
+  await get("yt-refresh").onclick();
+  data["/api/youtube"]={ok:true};
+  await get("yt-guest").onclick();
+  assert.deepEqual(posts.at(-1),{instance:7,eid:3,prompt:2,action:"guest"});
+  assert.ok(!get("yt-login").open);
+});
+
+test("proxy help offers four static templates, never the active connection", () => {
+  const html=require("node:fs").readFileSync(require("node:path").join(__dirname,"../web/panel.html"),"utf8");
+  const help=html.match(/<details id="proxy-help">([\s\S]*?)<\/details>/)[1];
+  const rows=[...help.matchAll(/<code class="mono" id="([^"]+)">([^<]+)<\/code>/g)];
+  assert.deepEqual(rows.map(m=>m[2]), [
+    "http://192.0.2.1:8080","https://192.0.2.1:8443",
+    "http://user:pass@192.0.2.1:8080","https://user:pass@192.0.2.1:8443"
+  ]);
+  assert.deepEqual([...help.matchAll(/data-copy="([^"]+)"/g)].map(m=>m[1]),rows.map(m=>m[1]));
+  assert.doesNotMatch(help,/data-copy="s-proxy"|<input|onclick=/);
+});
+
+test("proxy controls distinguish saved, checked, denied and stale results without leaking credentials", async () => {
+  const state={instance:5,rev:1,queue:[],notices:[],proxy_revision:2};
+  const prefs={instance:5,devices:[],music_sites:["youtube.com"],music_proxy:"https://192.0.2.1:443",proxy_auth:true,proxy_revision:2};
+  const data={"/api/state":state,"/api/settings":prefs};
+  const {get,posts,run}=await page("panel",data,{URL});
+  await run("loadSettings()");
+  const field=get("s-proxy"), eye=get("proxy-eye"), check=get("proxy-check"), status=get("proxy-state"), details=get("proxy-result");
+  assert.equal(posts.length,0);
+  assert.equal(status.textContent,"Сохранён");
+  assert.equal(field.type,"password");
+  assert.match(field.placeholder,/192\.0\.2\.1/);
+  const credentials="https://user:dummy@192.0.2.1:443";
+  data["/api/proxy"]={ok:true,value:credentials};
+  await eye.onclick();
+  assert.equal(field.type,"text");assert.equal(field.value,credentials);
+  await eye.onclick();assert.equal(field.type,"password");assert.equal(field.value,"");
+  assert.deepEqual(posts.splice(0),[{instance:5,revision:2,action:"reveal"}]);
+  const box=get("proxy-box");
+  box.open=false;
+  const reveal=eye.onclick();
+  box.ontoggle();
+  await reveal;
+  assert.equal(field.type,"password");
+  assert.equal(field.value,"");
+  assert.equal(posts.pop().action,"reveal");
+  data["/api/proxy"]={ok:true,status:"connected",ms:152,checked_at:1734778923};
+  const first=check.onclick();
+  assert.ok(check.disabled);
+  await check.onclick();await first;
+  assert.match(status.textContent,/^Сайт проверен · /);
+  box.ontoggle();
+  assert.match(status.textContent,/^Сайт проверен · /);
+  assert.match(details.textContent,/152/);
+  assert.deepEqual(posts.splice(0),[{instance:5,revision:2,action:"check"}]);
+  for (const [failure,expected] of [["auth",/407/],["dns",/DNS/],["timeout",/8/],["proxy_tls",/TLS/],["site_tls",/сертификат/],["connection",/порт/],["tunnel",/соединение/],["unexpected",/204/],["private-dummy",/не завершена/]]) {
+    data["/api/proxy"]={ok:true,status:failure,error:credentials,ms:100,checked_at:1734778923};
+    await check.onclick();
+    assert.equal(status.textContent,"Ошибка");
+    assert.match(details.textContent,expected);
+    assert.doesNotMatch(details.textContent,/dummy|user:/);
+  }
+  let finish;
+  data["/api/proxy"]=new Promise(r=>finish=r);
+  const pending=check.onclick();
+  field.value="https://new:dummy@192.0.2.2:443";field.oninput();
+  assert.equal(status.textContent,"Сохраняю…");
+  finish({ok:true,status:"connected",ms:12,checked_at:1734778923});await pending;
+  assert.doesNotMatch(status.textContent,/Сайт проверен/);
+  data["/api/settings"]={ok:true,music_proxy:"https://192.0.2.2:443",proxy_auth:true,proxy_revision:3};
+  await run("flushEdits()");
+  assert.equal(status.textContent,"Сохранён");
+  assert.equal(posts.at(-1).music_proxy,"https://new:dummy@192.0.2.2:443");
+  assert.equal(field.value,"");
+  data["/api/settings"]={ok:true,music_proxy:"",proxy_auth:false,proxy_revision:4};
+  await get("proxy-clear").onclick();
+  assert.equal(posts.at(-1).music_proxy,"");
+  assert.equal(status.textContent,"Без прокси");
+  assert.ok(check.disabled);
+  field.value="http://user:dummy@192.0.2.1:8080";field.oninput();
+  assert.equal(get("proxy-basic").classList.contains("hidden"),false);
+  await run("discardEdits()");
+  assert.equal(field.value,"");
+  assert.equal(field.type,"password");
+});
+
+test("proxy navigation, panel reload and Luma restart show the last check without rechecking",async()=>{
+  const state={instance:5,rev:1,queue:[],notices:[],proxy_revision:2};
+  const prefs={instance:5,devices:[],music_sites:[],music_proxy:"http://127.0.0.1:8080",proxy_auth:true,proxy_revision:2};
+  const data={"/api/state":state,"/api/settings":prefs};
+  const {get,posts,run,tick}=await page("panel",data,{URL});
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  const open=async()=>{run('go("set")');await settle();};
+  const title=()=>get("proxy-state").textContent;
+  const details=()=>get("proxy-result").textContent;
+  const field=get("s-proxy");
+  await open();
+  for(const [status,label,detail] of [["connected",/^Сайт проверен/,/151 мс/],["auth",/^Ошибка/,/407/]]) {
+    prefs.proxy_check={status,ms:151,checked_at:1734778923};
+    data["/api/proxy"]={ok:true,...prefs.proxy_check};
+    await get("proxy-check").onclick();
+    const before=[title(),details()];
+    data["/api/proxy"]={ok:true,value:"http://user:dummy@127.0.0.1:8080"};
+    await get("proxy-eye").onclick();
+    assert.equal(field.type,"text");
+    run('go("now")');
+    assert.equal(field.type,"password");
+    assert.equal(field.value,"");
+    await open();
+    assert.deepEqual([title(),details()],before);
+    assert.match(title(),label);
+    assert.match(details(),/Последняя проверка.*2024.*\d\d:\d\d/);
+    assert.match(details(),detail);
+    const reloaded=await page("panel",data,{URL});
+    await reloaded.run("loadSettings()");
+    assert.equal(reloaded.get("proxy-result").textContent,before[1]);
+    assert.deepEqual(reloaded.posts,[]);
+  }
+  assert.deepEqual(posts.map(p=>p.action),["check","reveal","check","reveal"]);
+  data["/api/state"]={...state,instance:6,proxy_revision:0};
+  Object.assign(prefs,{instance:6,proxy_revision:0});
+  await tick();await settle();
+  assert.match(details(),/407/);
+  prefs.proxy_check=null;
+  prefs.proxy_revision=1;
+  data["/api/state"]={...data["/api/state"],proxy_revision:1};
+  await tick();await settle();
+  assert.equal(title(),"Сохранён");
+  assert.doesNotMatch(details(),/407|Последняя проверка/);
+  assert.equal(field.value,"");
+  assert.equal(posts.length,4);
+});
+
+test("the test page can succeed while the YouTube audio server stalls on this proxy",async()=>{
+  const state={instance:5,rev:1,queue:[],notices:[],proxy_revision:2};
+  const check={status:"connected",ms:152,checked_at:1734778923};
+  const prefs={instance:5,devices:[],music_sites:[],music_proxy:"http://127.0.0.1:8080",proxy_auth:true,proxy_revision:2,proxy_check:check};
+  const data={"/api/state":state,"/api/settings":prefs,"/api/proxy":{ok:true,...check}};
+  const {get,posts,run,tick}=await page("panel",data,{URL});
+  const label=()=>get("proxy-state").textContent;
+  const audio=get("proxy-audio");
+  run('go("set")');await new Promise(resolve=>setImmediate(resolve));
+  assert.match(label(),/^Сайт проверен/);
+  assert.match(get("proxy-result").textContent,/152 мс.*аудиосерверы/);
+  assert.ok(audio.classList.contains("hidden"));
+  data["/api/state"]={...state,rev:2,proxy_audio_error:"Ошибка TLS с googlevideo.com."};
+  await tick();
+  assert.equal(get("proxy-box").dataset.state,"audio");
+  assert.match(label(),/YouTube/);
+  assert.match(audio.textContent,/TLS.*поставщика прокси/);
+  assert.equal(posts.length,0);
+  await get("proxy-check").onclick();
+  assert.match(label(),/YouTube/);
+  assert.match(get("proxy-result").textContent,/152 мс/);
+  assert.deepEqual(posts,[{instance:5,revision:2,action:"check"}]);
+  data["/api/state"]={...state,rev:3};
+  await tick();
+  assert.match(label(),/^Сайт проверен/);
+  assert.equal(audio.textContent,"");
+  data["/api/state"]={...state,rev:4,proxy_audio_error:"Совпадающий маршрут"};
+  await tick();
+  assert.match(audio.textContent,/Совпадающий/);
+  const field=get("s-proxy");
+  field.value="http://127.0.0.1:8888";field.oninput();
+  assert.equal(audio.textContent,"");
+  assert.equal(posts.length,1);
+});
+
+test("late proxy replies cannot overwrite a newer check, a new credential or a restarted player",async()=>{
+  const state={instance:5,rev:1,queue:[],notices:[],proxy_revision:2};
+  const prefs={instance:5,devices:[],music_sites:[],music_proxy:"http://127.0.0.1:8080",proxy_auth:true,proxy_revision:2};
+  const data={"/api/state":state,"/api/settings":prefs};
+  const {get,posts,run,tick}=await page("panel",data,{URL});
+  const settle=()=>new Promise(resolve=>setImmediate(resolve));
+  run('go("set")');await settle();
+  const status=get("proxy-state"), details=get("proxy-result");
+  const success={ok:true,status:"connected",ms:123,checked_at:1734778923};
+  let finish,read;
+  data["/api/proxy"]=new Promise(r=>finish=r);
+  const check=get("proxy-check").onclick();
+  run('go("now")');
+  data["/api/settings"]=new Promise(r=>read=r);
+  run('go("set")');
+  finish(success);await check;
+  read({...prefs,proxy_check:{status:"auth",ms:5,checked_at:1734778900}});await settle();
+  assert.match(details.textContent,/123 мс/);
+  data["/api/proxy"]=new Promise(r=>finish=r);
+  const reveal=get("proxy-eye").onclick();
+  run('go("now")');
+  finish({ok:true,value:"http://demo:dummy@127.0.0.1:8080"});await reveal;
+  assert.equal(get("s-proxy").type,"password");
+  assert.equal(get("s-proxy").value,"");
+  data["/api/settings"]={...prefs,proxy_check:success};
+  run('go("set")');await settle();
+  data["/api/proxy"]=new Promise(r=>finish=r);
+  const pending=get("proxy-check").onclick();
+  data["/api/settings"]={...prefs,instance:6};
+  data["/api/state"]={...state,instance:6};
+  await tick();await settle();
+  finish(success);await pending;
+  assert.equal(status.textContent,"Сохранён");
+  assert.doesNotMatch(details.textContent,/123 мс/);
+  data["/api/settings"]=new Promise(r=>read=r);
+  const delayed=run("loadSettings()");
+  data["/api/state"]={...data["/api/state"],proxy_revision:3};
+  await tick();
+  data["/api/settings"]={...prefs,instance:6,proxy_revision:3};
+  read({...prefs,instance:6,proxy_check:success});await delayed;
+  assert.equal(status.textContent,"Сохранён");
+  assert.equal(run("settingsInstance"),6);
+  assert.deepEqual(posts.map(p=>p.action),["check","reveal","check"]);
+});
+
+test("proxy validation never checks a partially entered address or a failed save",async()=>{
+  const state={instance:5,rev:1,queue:[],notices:[]};
+  const data={"/api/state":state,"/api/settings":{instance:5,devices:[],music_sites:[],music_proxy:"",proxy_revision:0}};
+  const {get,posts,run}=await page("panel",data,{URL});
+  await run("loadSettings()");
+  const field=get("s-proxy"),check=get("proxy-check");
+  for (const invalid of ["https://invalid","https://127.0.0.1:0","https://user@192.0.2.1:443","https://192.0.2.1:443/?extra","http://host:5000/path","socks://127.0.0.1:443"]){
+    field.value=invalid;field.oninput();
+    assert.ok(check.disabled);
+    await check.onclick();
+    await run("flushEdits()");
+  }
+  assert.equal(posts.length,0);
+  data["/api/settings"]={ok:false,error:"Save failed"};
+  field.value="http://127.0.0.1:8080";field.oninput();
+  await check.onclick();
+  assert.equal(posts.length,1);
+  assert.equal(get("proxy-state").textContent,"Ошибка");
+  assert.ok(check.disabled);
+});
+
 test("a stale YouTube login response cannot close a new prompt", async () => {
   const state = {instance:7,rev:1,queue:[],notices:[],paused:true,youtube_prompt:{id:1,eid:2,title:"One"}};
   let release;
-  const data = {"/api/state":state,"/api/youtube":new Promise(resolve => { release = resolve; })};
+  const data = {"/api/state":state,"/api/youtube":youtubeMethods};
   const {get,tick} = await page("panel",data);
+  data["/api/youtube"]=new Promise(resolve=>{release=resolve});
   get("yt-source").value="firefox";
   get("yt-source").onchange();
   const pending=get("yt-retry").onclick();
@@ -159,6 +771,74 @@ test("a stale YouTube login response cannot close a new prompt", async () => {
   state.youtube_prompt=null;
   await tick();
   assert.ok(!get("yt-login").open && get("yt-notice").classList.contains("hidden"));
+});
+
+const youtubeMethods = {ok:true, bundled:true, browsers:[
+  {id:"chrome",label:"Google Chrome",chromium:true},
+  {id:"firefox",label:"Firefox",chromium:false},
+  {id:"helium",label:"Helium",compatible:true,chromium:true},
+  {id:"yandex",label:"Яндекс Браузер",compatible:true,chromium:true},
+  {id:"zen",label:"Zen Browser",compatible:true,chromium:false}
+],video:"https://www.youtube.com/watch?v=abcdefghijk"};
+
+test("YouTube only lists detected methods and sends a browser id after consent", async () => {
+  const state={instance:7,rev:1,queue:[],notices:[],paused:true,youtube_prompt:{id:1,eid:2,title:"One"}};
+  const data={"/api/state":state,"/api/youtube":youtubeMethods};
+  const {get,posts,tick}=await page("panel",data);
+  const source=get("yt-source"), retry=get("yt-retry");
+  const list=()=>source.children.map(item=>item.value);
+  const request={instance:7,eid:2,prompt:1};
+  assert.deepEqual(posts,[{...request,action:"sources"}]);
+  assert.deepEqual(list(),["","chrome","firefox","helium","yandex","zen","file"]);
+  assert.equal(get("yt-site").href,youtubeMethods.video);
+  assert.ok(!get("yt-site").classList.contains("hidden"));
+  assert.ok(retry.disabled);
+  await tick();
+  assert.equal(posts.length,1);
+  data["/api/youtube"]={ok:false,error:"Windows protects this session"};
+  for(const name of ["helium","yandex","zen"]){
+    source.value=name; source.onchange();
+    assert.equal(get("yt-remember").checked,false);
+    assert.ok(!retry.disabled && !get("yt-browser-help").classList.contains("hidden"));
+    assert.equal(get("yt-compat").textContent.includes("Windows"),name!=="zen");
+    assert.ok(get("yt-method-info").textContent.includes("профиль"));
+    get("yt-remember").checked=true;
+    await retry.onclick();
+    assert.deepEqual(posts.at(-1),{...request,source:name,remember:true});
+    assert.equal(get("yt-status").textContent,"Windows protects this session");
+  }
+  source.value="chrome:Other";source.onchange();await retry.onclick();
+  assert.equal(posts.length,4);
+  data["/api/youtube"]={ok:true,browsers:[],bundled:true,video:"https://example.test/other"};
+  await get("yt-refresh").onclick();
+  assert.deepEqual(list(),["","file"]);
+  assert.equal(get("yt-site").href,"https://www.youtube.com/");
+  assert.ok(get("yt-site").classList.contains("hidden"));
+  assert.ok(retry.disabled && !get("yt-remember").checked);
+  source.value="file"; source.onchange();
+  assert.match(get("yt-method-info").textContent,/cookies\.txt/);
+  data["/api/youtube"]={ok:true,browsers:[],bundled:false};
+  await get("yt-refresh").onclick();
+  assert.deepEqual(list(),[""]);
+  assert.ok(source.disabled && retry.disabled);
+  assert.match(get("yt-method-info").textContent,/yt-dlp/);
+});
+
+test("late YouTube browser discovery cannot restore an older source or video", async () => {
+  const state={instance:72,rev:1,queue:[],notices:[],paused:true,youtube_prompt:{id:1,eid:2,title:"First"}};
+  let release;
+  const data={"/api/state":state,"/api/youtube":new Promise(resolve=>{release=resolve})};
+  const {get,tick}=await page("panel",data);
+  assert.ok(get("yt-source").disabled);
+  state.youtube_prompt={id:3,eid:4,title:"Second"};
+  data["/api/youtube"]={ok:true,bundled:true,browsers:[]};
+  await tick();
+  release(youtubeMethods);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(get("yt-song").textContent,"Second");
+  assert.deepEqual(get("yt-source").children.map(item=>item.value),["","file"]);
+  assert.equal(get("yt-site").href,"https://www.youtube.com/");
+  assert.ok(get("yt-retry").disabled);
 });
 
 test("widget tolerates transient failures, closes the clip and recovers reused IDs", async () => {
@@ -204,7 +884,7 @@ test("playlist Jam uses the clicked recording across reorders without playing it
   const pending = start.onclick();
   await start.onclick();
   await pending;
-  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:"B"}]);
+  assert.deepEqual(posts,[{cmd:"pl_jam",instance:7,id:"p",url:"B",row_id:null}]);
   assert.match(get("toasts").lastChild.textContent,/джем.*B/);
 });
 
@@ -526,7 +1206,7 @@ test("playlist covers pause and resume only the current playlist entry", async (
   await get("upcoming").firstChild.firstChild.onclick();
   assert.deepEqual(posts, Array(3).fill({cmd:"pause",instance:5,eid:9}));
   await get("pl-tracks").lastChild.firstChild.onclick();
-  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:other.url});
+  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:other.url,row_id:null});
   // The same recording can also belong to a different playlist or a viewer.
   state.paused = false;
   state.now = {...state.now,playlist_id:"b",eid:10};
@@ -534,11 +1214,11 @@ test("playlist covers pause and resume only the current playlist entry", async (
   assert.ok(!row.classList.contains("cur"));
   assert.equal(cover.title,"Включить сейчас");
   await cover.onclick();
-  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:song.url});
+  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:song.url,row_id:null});
   state.now = {kind:"order",eid:11,...song};
   await tick();
   await cover.onclick();
-  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:song.url});
+  assert.deepEqual(posts.at(-1), {cmd:"pl_play",instance:5,id:"a",url:song.url,row_id:null});
   state.now = {kind:"playlist",playlist_id:"a",eid:12,...song};
   await tick();
   await cover.onclick();
@@ -986,15 +1666,22 @@ test("settings save independent OBS effects and numeric prefetch depth, and reco
 
 test("wave highlights follow the current artwork even when the previous image loads late", async () => {
   const images = [];
-  class Image { constructor() { images.push(this); } }
+  class Image {
+    constructor() { images.push(this); }
+    removeAttribute(key) { delete this[key]; }
+  }
   const {run} = await page("widget", {"/api/state":{instance:1, widget:"cover"}}, {Image});
   run(`
     document.createElement = () => ({ getContext: () => ({
       drawImage(img) { this.pixels = img.pixels; },
       getImageData() { return {data: this.pixels}; }
     }) });
-    tint("first"); tint("second");
+    tint("first");
   `);
+  const first = images[0].onload;
+  run('tint("second")');
+  assert.equal(images[0].src,undefined);
+  assert.equal(images[0].onload,null);
   const palette = () => Array.from(run("['--tint','--wave-top'].map(k => document.documentElement.style[k])"));
   const fallback = palette();
   images[1].pixels = [90,25,220,255, 255,154,112,255];
@@ -1003,11 +1690,13 @@ test("wave highlights follow the current artwork even when the previous image lo
   assert.notDeepEqual(current, fallback);
   assert.ok(parseInt(current[1].slice(4)) > parseInt(current[0].slice(4)) + 40);
   images[0].pixels = [0,255,0,255];
-  images[0].onload();
+  first();
   assert.deepEqual(palette(), current);
-  run('tint("third"); tint(null)');
+  run('tint("third")');
+  const third = images[2].onload;
+  run('tint(null)');
   images[2].pixels = [0,255,0,255];
-  images[2].onload();
+  third();
   assert.deepEqual(palette(), fallback);
   run('tint("white")');
   images[3].pixels = [255,255,255,255];
@@ -1962,8 +2651,13 @@ test("mix report groups actual colored curves, status and metrics",async()=>{
   assert.match(mixReportText(card),/\u0447\u0451\u0442\u043a\u0430\u044f \u0441\u043c\u0435\u043d\u0430 \u0431\u0430\u0441\u0430.*\u0440\u0438\u0442\u043c \u0441\u043e\u0432\u043f\u0430\u043b.*\u0442\u0435\u043c\u043f \u043d\u0430 \u0432\u044b\u0445\u043e\u0434\u0435 \+3,7\s*%.*\u043a\u043e\u043d\u0435\u0446 \u22124,1\s\u0441/);
   const cutoff=await transitionPanel({...report,filter_curve:"cutoff"},"en");
   assert.ok(cutoff.host.lastChild.firstChild.children.some(item=>item.lastChild.textContent==="Cutoff position"));
+  const description=root=>root.children.find(el=>el.classList?.contains("mix-plot")).getAttribute("aria-label");
+  assert.match(description(host),/пунктир — сила фильтра/);
+  assert.match(description(cutoff.host),/dashes show cutoff position/);
+  assert.doesNotMatch(description(cutoff.host),/filter strength/);
   const minimal=await transitionPanel({seconds:3,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]},"en");
   assert.deepEqual(minimal.host.lastChild.firstChild.children.map(item=>item.lastChild.textContent),["Volume"]);
+  assert.doesNotMatch(description(minimal.host),/dashes show/);
   assert.equal(minimal.host.lastChild.children.length,2);
 });
 
@@ -2064,9 +2758,201 @@ test("a stale mix poll cannot restore a canceled job or cancel another playlist"
   timers.get(1000)();await wait();
   const pending=cancel.onclick();cancel.onclick();await pending;
   release(res);await wait();
-  assert.deepEqual(posts.map(p=>p.cmd),["harmonic_cancel"]);
+  assert.deepEqual(posts.map(p=>p.cmd),["harmonic_plan","harmonic_cancel"]);
+  assert.equal(posts[0].pid,"y");
   assert.match(host.lastChild.textContent,/отменён/);
   assert.ok(!timers.has(1000));
+});
+
+function busyAlbumFixture(){
+  const tracks=[{url:"a"},{url:"b"},{url:"c"}];
+  const library=(rev,on)=>({rev,active:"x",blacklist:[],lists:[
+    {id:"x",name:"Ready",smart_mix:on,tracks},
+    {id:"y",name:"Busy",tracks:[{url:"d"},{url:"e"}]}]});
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":library(3,false),"/api/harmonic":{state:"running",pid:"y",job:4,total:2,processed:1},
+    "/api/cmd":{ok:true,total:3,cached:2,new_scans:0,can_mix_saved:true,saved_only:true}};
+  return {data,library};
+}
+
+test("a busy scanner allows an album with measurements only in the shared index",async()=>{
+  const {data,library}=busyAlbumFixture();
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const host=get("mix-order"),toggle=host.firstChild.firstChild;
+  assert.equal(toggle.role,"switch");
+  assert.equal(toggle.disabled,false);
+  assert.match(host.lastChild.textContent,/сохранённые замеры/);
+  timers.get(1000)();await wait();
+  assert.deepEqual(posts,[{cmd:"harmonic_plan",instance:22,pid:"x",scope:"all"}]);
+  // The other scan completed just before the click. Keep the promise
+  // to use only saved measurements even if the scanner is now idle.
+  data["/api/harmonic"]={state:"idle"};
+  data["/api/library"]=library(4,true);
+  data["/api/cmd"]={ok:true,state:"done",pid:"x",result_pid:"x"};
+  await toggle.onclick();await wait();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",saved_only:true});
+  assert.equal(host.firstChild.firstChild["aria-checked"],"true");
+});
+
+test("another album's late error cannot replace the local Mix status",async()=>{
+  const {data}=busyAlbumFixture();
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const host=get("mix-order");
+  assert.match(host.lastChild.textContent,/сохранённые замеры/);
+  data["/api/harmonic"]={state:"error",pid:"y",job:4,error:"Error in Y"};
+  timers.get(1000)();await wait();
+  assert.doesNotMatch(host.lastChild.textContent,/Error in Y/);
+  assert.match(host.lastChild.textContent,/Расставит треки/);
+  assert.equal(host.firstChild.firstChild.disabled,false);
+  assert.ok(!timers.has(1000));
+  data["/api/cmd"]={ok:false,error:"Error in X"};
+  await host.firstChild.firstChild.onclick();await wait();
+  assert.equal(host.lastChild.textContent,"Error in X");
+  assert.deepEqual(posts.map(p=>[p.cmd,p.pid]),[["harmonic_plan","x"],["harmonic_start","x"]]);
+});
+
+test("browsing large albums keeps one pending estimate and only the latest selection",async()=>{
+  const lists=["x","y","z"].map(id=>({id,name:id,tracks:Array.from({length:51},(_,i)=>({url:id+i,duration:200}))}));
+  let release;
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists},"/api/harmonic":{state:"idle"},
+    "/api/cmd":new Promise(resolve=>{release=resolve;})};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  const open=async id=>{await run("openPlaylist('"+id+"')");await wait();};
+  await open("x");await open("y");await open("x");
+  assert.deepEqual(posts.map(p=>p.pid),["x"]);
+  release({ok:true,total:51,new_scans:1,eta_low:1,eta_high:10});await wait();
+  const help=()=>get("mix-order").firstChild.lastChild.lastChild.textContent;
+  assert.match(help(),/1 нов/);
+  assert.equal(posts.length,1);
+  data["/api/cmd"]=new Promise(resolve=>{release=resolve;});
+  await open("y");await open("x");await open("z");
+  assert.deepEqual(posts.map(p=>p.pid),["x","y"]);
+  data["/api/cmd"]={ok:true,total:51,new_scans:2,eta_low:1,eta_high:10};
+  release({ok:true,total:51,new_scans:3,eta_low:1,eta_high:10});await wait();
+  assert.deepEqual(posts.map(p=>p.pid),["x","y","z"]);
+  assert.ok(posts.every(p=>p.cmd==="harmonic_plan"));
+  assert.match(help(),/2 нов/);
+});
+
+test("a stalled album estimate releases the next visible draft on timeout",async()=>{
+  const lists=["x","y"].map(id=>({id,name:id,tracks:Array.from({length:60},(_,i)=>({url:id+i,duration:200}))}));
+  const calls=[],data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists},"/api/harmonic":{state:"idle"}};
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    const body=JSON.parse(opt.body);
+    calls.push({body,signal:opt.signal});
+    if(body.pid==="x")return new Promise((_,reject)=>opt.signal.addEventListener("abort",()=>reject(Error("timeout"))));
+    return {ok:true,json:async()=>({ok:true,total:16,new_scans:0})};
+  }});
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  await run("openPlaylist('y')");await wait();
+  const controls=get("mix-order").firstChild,draft=controls.lastChild.firstChild.lastChild.lastChild;
+  draft.value="16";draft.onchange();await wait();
+  assert.equal(calls.length,1);
+  timers.get(5000)();await wait();
+  assert.ok(calls[0].signal.aborted);
+  assert.deepEqual(calls.map(c=>c.body.scope),["60","16"]);
+  assert.ok(calls.every(c=>c.body.cmd==="harmonic_plan"));
+  assert.equal(controls.firstChild.disabled,false);
+  assert.match(controls.lastChild.lastChild.textContent,/16 \/ 60/);
+});
+
+test("a saved prefix reuses the pending estimate and refreshes it when the scanner frees up",async()=>{
+  const tracks=Array.from({length:120},(_,i)=>({url:String(i),duration:200}));
+  let release;
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"y",blacklist:[],lists:[{id:"x",name:"Long",tracks},{id:"y",name:"Busy",tracks:[{url:"a"},{url:"b"}]}]},
+    "/api/harmonic":{state:"running",pid:"y",job:7,total:2,processed:1},
+    "/api/cmd":new Promise(resolve=>{release=resolve;})};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  assert.equal(posts.length,1);
+  release({ok:true,total:100,cached:3,new_scans:0,can_mix_saved:true,saved_only:true});await wait();
+  const controls=get("mix-order").firstChild;
+  assert.equal(controls.firstChild.role,"switch");
+  assert.equal(controls.firstChild.disabled,false);
+  assert.match(controls.lastChild.lastChild.textContent,/100 \/ 120.*Без новых замеров/);
+  assert.doesNotMatch(controls.lastChild.lastChild.textContent,/до 0/);
+  assert.equal(posts.length,1);
+  data["/api/harmonic"]={state:"idle"};
+  data["/api/cmd"]={ok:true,total:100,cached:3,new_scans:97,eta_low:12,eta_high:120};
+  timers.get(1000)();await wait();
+  assert.equal(posts.length,2);
+  assert.match(controls.lastChild.lastChild.textContent,/100 \/ 120.*97 нов/);
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"100",expected_total:100});
+});
+
+test("a saved-only estimate stays binding if the delayed status already reports idle",async()=>{
+  const tracks=Array.from({length:60},(_,i)=>({url:String(i),duration:200}));
+  let release;
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Select",tracks}]},
+    "/api/harmonic":new Promise(resolve=>{release=resolve;}),
+    "/api/cmd":{ok:true,total:60,cached:3,new_scans:0,can_mix_saved:true,saved_only:true}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  release({state:"idle"});await wait();
+  const controls=get("mix-order").firstChild;
+  assert.match(controls.lastChild.lastChild.textContent,/Без новых замеров/);
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:60,processed:0};
+  await controls.firstChild.onclick();
+  assert.equal(posts.at(-1).saved_only,true);
+});
+
+test("a late busy estimate cannot strand a disabled mix after the scanner goes idle",async()=>{
+  const tracks=Array.from({length:60},(_,i)=>({url:String(i),duration:200}));
+  let release;
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Select",tracks}]},
+    "/api/harmonic":{state:"idle"},
+    "/api/cmd":new Promise(resolve=>{release=resolve;})};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  release({ok:true,total:60,cached:1,new_scans:0,can_mix_saved:false,saved_only:true});await wait();
+  const controls=get("mix-order").firstChild;
+  assert.equal(controls.firstChild.disabled,true);
+  data["/api/cmd"]={ok:true,total:60,cached:1,new_scans:59,eta_low:12,eta_high:120};
+  timers.get(1000)?.();await wait();
+  assert.equal(controls.firstChild.disabled,false);
+  assert.deepEqual(posts.map(p=>p.cmd),["harmonic_plan","harmonic_plan"]);
+  assert.match(controls.lastChild.lastChild.textContent,/59 нов/);
+});
+
+test("a new measurement in the same list can unlock a saved mix during the same busy job",async()=>{
+  const tracks=Array.from({length:60},(_,i)=>({url:String(i),duration:200}));
+  const library=(rev,items)=>({rev,active:"x",blacklist:[],lists:[
+    {id:"x",name:"Long",tracks:items},{id:"y",name:"Busy",tracks:[{url:"a"},{url:"b"}]}]});
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":library(3,tracks),"/api/harmonic":{state:"running",pid:"y",job:7,total:2,processed:1},
+    "/api/cmd":{ok:true,total:60,cached:1,new_scans:0,can_mix_saved:false,saved_only:true}};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const controls=get("mix-order").firstChild;
+  assert.equal(controls.lastChild.textContent,"Открыть");
+  data["/api/library"]=library(4,tracks.map((row,i)=>i<2?{...row,mix_intro:0,mix_bpm:121}:row));
+  data["/api/cmd"]={ok:true,total:60,cached:2,new_scans:0,can_mix_saved:true,saved_only:true};
+  await run("loadLibrary()");await wait();
+  timers.get(1000)();await wait();
+  assert.equal(posts.length,2);
+  assert.equal(controls.firstChild.role,"switch");
+  assert.equal(controls.firstChild.disabled,false);
+  data["/api/cmd"]={ok:true,state:"done",pid:"x",result_pid:"x"};
+  await controls.firstChild.onclick();
+  const start=posts.find(p=>p.cmd==="harmonic_start");
+  assert.deepEqual(start,{cmd:"harmonic_start",instance:22,pid:"x",scope:"60",expected_total:60,saved_only:true});
 });
 
 test("a measured playlist can switch its own mix on and off during another scan",async()=>{
@@ -2076,7 +2962,7 @@ test("a measured playlist can switch its own mix on and off during another scan"
     {id:"y",name:"Busy",tracks:[{url:"d"},{url:"e"}]}]});
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[],crossfade_seconds:5},
     "/api/library":library(3,false),"/api/harmonic":{state:"running",pid:"y",job:4,total:2,processed:1},
-    "/api/cmd":{ok:true,state:"done",pid:"x",result_pid:"x"}};
+    "/api/cmd":{ok:true,total:3,cached:2,new_scans:0,can_mix_saved:true,saved_only:true}};
   const {get,run,posts}=await page("panel",data);
   const wait=()=>new Promise(resolve=>setImmediate(resolve));
   await run("openPlaylist('x')");await wait();
@@ -2085,14 +2971,18 @@ test("a measured playlist can switch its own mix on and off during another scan"
   assert.equal(toggle().disabled,false);
   assert.match(get("mix-order").lastChild.textContent,/сохранённые замеры/);
   data["/api/library"]=library(4,true);
+  data["/api/cmd"]={ok:true,state:"done",pid:"x",result_pid:"x"};
   await toggle().onclick();await wait();
   assert.equal(toggle()["aria-checked"],"true");
-  data["/api/cmd"]={ok:true};
+  // The restored list asks for its own estimate after the off response.
+  data["/api/cmd"]={ok:true,total:3,cached:2,new_scans:0,can_mix_saved:true,saved_only:true};
   data["/api/library"]=library(5,false);
   await toggle().onclick();await wait();
   assert.equal(toggle()["aria-checked"],"false");
   assert.equal(toggle().disabled,false);
-  assert.deepEqual(posts,[{cmd:"harmonic_start",instance:22,pid:"x"},{cmd:"harmonic_off",instance:22,pid:"x"}]);
+  assert.deepEqual(posts,[{cmd:"harmonic_plan",instance:22,pid:"x",scope:"all"},
+    {cmd:"harmonic_start",instance:22,pid:"x",saved_only:true},{cmd:"harmonic_off",instance:22,pid:"x"},
+    {cmd:"harmonic_plan",instance:22,pid:"x",scope:"all"}]);
   await run("openPlaylist('y')");await wait();
   assert.equal(get("mix-order").firstChild.firstChild.firstChild.lastChild.textContent,"50%");
 });
@@ -2147,7 +3037,15 @@ test("Auto uses the main player, follows its clock and ignores stale responses",
   assert.deepEqual(calls[1].body,{cmd:"play_transition",pid:"p",instance:5,index:0,from:"a",to:"b",auto:false});
   const result={ok:true,eid:18,preview:{seconds:4,join:83,before:3,after:3,volume_mode:"phrase",filter_mode:"low_in",
     tone_match:true,envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]}};
+  const updated=[{...tracks[0],artist:"Verified"},{...tracks[1],title:"New title"},tracks[2]];
+  data["/api/library"]={rev:2,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks:updated,smart_mix:true}]};
+  await run("loadLibrary()");
+  assert.match(mixReportText(rail.firstChild),/New title/);
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  assert.ok(!calls[1].signal.aborted);
+  const thumbnails=[0,2].map(i=>rail.lastChild.children[i].firstChild);
   calls[1].finish(result);calls[0].finish(result);await task();
+  assert.ok([0,2].every((i,j)=>rail.lastChild.children[i].firstChild===thumbnails[j]));
   assert.equal(clips.length,0);
   assert.ok(rail.lastChild.children.some(row=>row.lastChild?.textContent?.includes("по тембру")));
   run("S.now.url='a';S.now.eid=18;S.now.elapsed=82;MixPreview.state(S)");
@@ -2167,6 +3065,74 @@ test("Auto uses the main player, follows its clock and ignores stale responses",
   assert.deepEqual(calls.map(x=>x.body.cmd),["mix_preview","play_transition","play_transition"]);
 });
 
+test("a passive album graph follows late track labels without reopening a ready pair",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,duration:90,row_id:url+"-1"}));
+  const list=(rev,tracks)=>({rev,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks,smart_mix:true}]});
+  const data={"/api/state":{instance:5,rev:1,queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":list(1,tracks),"/api/harmonic":{state:"idle"}};
+  const calls=[];
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    return new Promise(send=>calls.push({body:JSON.parse(opt.body),signal:opt.signal,
+      finish:json=>send({ok:true,json:async()=>json})}));
+  }});
+  await run("openPlaylist('p')");
+  const rail=get("pair-rail"),brief=()=>mixReportText(rail.firstChild);
+  const preview=()=>{const fn=timers.get(250);timers.delete(250);fn();};
+  const task=()=>new Promise(resolve=>setImmediate(resolve));
+  preview();
+  data["/api/library"]=list(2,[...tracks.slice(0,2).map(t=>({...t})),{...tracks[2],title:"Unrelated"}]);
+  await run("loadLibrary()");
+  assert.ok(!calls[0].signal.aborted);
+  assert.equal(timers.has(250),false);
+  const originalCover=rail.lastChild.firstChild.firstChild;
+  const next={...tracks[1],title:"New title",artist:"Verified",thumbnail:"art-b",duration:122};
+  data["/api/library"]=list(3,[tracks[0],next,tracks[2]]);
+  await run("loadLibrary()");
+  calls[0].finish({ok:false,cancelled:true});
+  await task();
+  assert.match(brief(),/New title/);
+  assert.match(mixReportText(rail.lastChild.children[2]),/Verified/);
+  assert.ok(calls[0].signal.aborted);
+  assert.ok(originalCover===rail.lastChild.firstChild.firstChild);
+  preview();
+  calls[1].finish({ok:true,preview:{seconds:4,before:2,after:2,envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]}});
+  await task();
+  const graph=rail.lastChild.children[1], cover=rail.lastChild.children[2].firstChild;
+  assert.ok(graph.classList.contains("pair-chart"));
+  const edited={...next,title:"Final title",artist:"Artist B",thumbnail:"new-art",mix_bpm:128,mix_key:"7A"};
+  data["/api/library"]=list(4,[{...tracks[0],artist:"Artist A"},edited,tracks[2]]);
+  await run("loadLibrary()");
+  assert.match(brief(),/Final title/);
+  assert.match(mixReportText(rail.lastChild.children[0]),/Artist A/);
+  const incoming=rail.lastChild.children[2];
+  assert.match(mixReportText(incoming),/Artist B.*128 BPM.*7A/);
+  assert.notEqual(incoming.firstChild,cover);
+  assert.equal(rail.lastChild.children[1],graph);
+  assert.equal(timers.has(250),false);
+  assert.equal(get("pl-tracks").firstChild.pairButton["aria-pressed"],"true");
+  assert.deepEqual(calls.map(c=>[c.body.cmd,c.body.auto]),[["mix_preview",true],["mix_preview",true]]);
+});
+
+test("an interrupted smart preview leaves a visible explanation without retrying remotely",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,duration:90}));
+  const data={"/api/state":{instance:5,rev:1,queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":{ok:false,cancelled:true}};
+  const {get,run,timers,posts}=await page("panel",data);
+  await run("openPlaylist('p')");
+  await timers.get(250)();
+  const status=()=>get("pair-rail").lastChild.children[1];
+  assert.match(status().firstChild.textContent,/Подготовка отменена/);
+  assert.match(mixReportText(get("pair-rail").firstChild),/Подготовка отменена/);
+  assert.equal(status().children.length,1);
+  get("pl-tracks").firstChild.pairButton.onclick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(status().firstChild.textContent,/Подготовка отменена/);
+  assert.equal(typeof status().lastChild.onclick,"function");
+  assert.deepEqual(posts.map(p=>p.cmd),["mix_preview","play_transition"]);
+});
+
 test("Smart mix time includes skipped cues and retimed audio once, and excludes wraparound",async()=>{
   const tracks=["a","b","c"].map(url=>({url,title:url,duration:120,mix_bpm:120,mix_intro:2,mix_outro:3}));
   const data={"/api/state":{instance:5,rev:1,queue:[],notices:[],crossfade_seconds:5},
@@ -2182,6 +3148,101 @@ test("Smart mix time includes skipped cues and retimed audio once, and excludes 
   assert.match(time.title,/1 \/ 2/);
   run("lib.lists[0].smart_mix=false;renderLists()");
   assert.equal(time.textContent,"");
+});
+
+test("opening during an overlap waits for the real pair without decoding a third song",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,mix_bpm:124}));
+  const now={...tracks[1],playlist_id:"p",kind:"playlist",eid:2,elapsed:1};
+  const data={"/api/state":{instance:4,rev:1,now,transition_rev:3,active:"p",crossfade_seconds:5,
+      active_transition:{status:"mixing"},queue:[],notices:[]},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const calls=[];
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    return new Promise(send=>calls.push({body:JSON.parse(opt.body),signal:opt.signal,
+      finish:preview=>send({ok:true,json:async()=>({ok:true,preview})})}));
+  }});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  assert.deepEqual(calls.map(c=>c.body.cmd),["transition_preview"]);
+  assert.ok(!timers.has(250));
+  run("S.paused=true;S.active_transition.status='mixing_paused';MixPreview.state(S)");
+  run("S.paused=false;S.active_transition.status='mixing';MixPreview.state(S)");
+  assert.equal(calls.length,1);
+  assert.equal(calls[0].signal.aborted,false);
+  const preview={eid_in:2,rev:3,playlist_out:"p",url_out:"a",seconds:5,intro:0,
+    envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+  calls[0].finish(preview);
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(list.firstChild.pairButton["aria-pressed"],"true");
+  assert.ok(!timers.has(250));
+  assert.equal(calls.length,1);
+});
+
+test("An album never presents a manual handoff as its own transition",async()=>{
+  for(const smart_mix of [false,true]){
+    const tracks=["a","b","c"].map(url=>({url,title:url}));
+    const now={...tracks[1],playlist_id:"p",kind:"playlist",eid:2,elapsed:1};
+    const data={"/api/state":{instance:4,rev:1,active:"p",crossfade_seconds:5,now,transition_rev:3,
+      active_transition:{status:"mixing"},queue:[],notices:[]},
+      "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix}]},
+      "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,preview:{
+        eid_in:2,rev:3,url_out:"m",seconds:5,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]}}};
+    const {get,run,timers,posts}=await page("panel",data);
+    await run("openPlaylist('p')");
+    await new Promise(resolve=>setImmediate(resolve));
+    const rail=get("pair-rail");
+    if(smart_mix){
+      assert.match(rail.lastChild.children[1].firstChild.textContent,/вне плейлиста/);
+    }else{
+      assert.ok(rail.classList.contains("hidden"));
+    }
+    assert.equal(timers.has(250),false);
+    assert.deepEqual(posts.map(p=>p.cmd),["transition_preview"]);
+  }
+});
+
+test("The album follows the on-air overlap clock through pause and a cancelled seek",async()=>{
+  for(const smart_mix of [false,true]){
+    const tracks=["a","b","c"].map(url=>({url,title:url,duration:90}));
+    const now={...tracks[1],playlist_id:"p",kind:"playlist",eid:2,elapsed:12.4,playing:true};
+    const report={eid_in:2,rev:3,playlist_out:"p",url_out:"a",seconds:5,intro:5.5,
+      envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+    const active_transition={status:"mixing",ready:true,cursor:{elapsed:.25,span:5,advance:.05}};
+    const data={"/api/state":{instance:4,rev:1,active:"p",crossfade_seconds:5,now,transition_rev:3,
+      active_transition,queue:[],notices:[]},
+      "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix}]},
+      "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,preview:report}};
+    const {get,run}=await page("panel",data);
+    await run("openPlaylist('p')");
+    await new Promise(resolve=>setImmediate(resolve));
+    const chart=()=>get("pair-rail").lastChild.children[1];
+    assert.ok(chart().classList.contains("pair-chart"));
+    const cursor=chart().lastChild;
+    const at=p=>assert.ok(Math.abs(parseFloat(cursor.style.left)-p)<.001,cursor.style.left);
+    at(6);
+    run("MixPreview.clock(12.5,true)");
+    at(8);
+    run("S.paused=true;S.active_transition.status='mixing_paused';MixPreview.state(S);MixPreview.clock(30,false)");
+    at(6);
+    run("S.paused=false;S.active_transition.status='mixing';MixPreview.state(S);seekTo=30;frame();seekTo=null");
+    assert.equal(chart().lastChild,cursor);
+    at(6);
+    // At 990 ms the envelope has caught up with a 40 ms late start.
+    // The timer must still show the actual time on the device.
+    run("S.active_transition.cursor={elapsed:.99,span:5.04,advance:.04};MixPreview.clock(S.now.elapsed,false)");
+    at(100*1.03/5.04);
+    const time=get("pair-rail").lastChild.children.find(el=>el.classList.contains("pair-controls")).firstChild;
+    assert.equal(time.textContent,"0:00 / 0:05");
+    run("S.active_transition.cursor.elapsed=1.01;MixPreview.clock(S.now.elapsed,false)");
+    assert.equal(time.textContent,"0:01 / 0:05");
+    run("S.now.eid=3;MixPreview.state(S)");
+    await new Promise(resolve=>setImmediate(resolve));
+    if(smart_mix)assert.ok(chart().classList.contains("pair-wait"));
+    else assert.ok(get("pair-rail").classList.contains("hidden"));
+  }
 });
 
 test("The on-air overlap stays visible on B only for its actual playback occurrence",async()=>{
@@ -2221,22 +3282,304 @@ test("The on-air overlap stays visible on B only for its actual playback occurre
   assert.ok(get("pair-rail").classList.contains("hidden"));
 });
 
-test("Only a playing pair in the visible playlist falls back to a source lookup",async()=>{
+test("An album follows the actual plan immediately without starting a second source lookup",async()=>{
+  for(const smart_mix of [false,true]){
+    const tracks=["a","b","b"].map((url,i)=>({url,title:url,row_id:"id"+i,duration:90}));
+    const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:2,elapsed:46,playing:true};
+    const plan={key:"waiting",ready:false,status:"pending",playlist_in:"p",url_in:"b",row_in:"id1"};
+    const data={"/api/state":{instance:4,rev:1,now,active:"p",queue:[],personal_queue:[{eid:3,deferred:true}],
+      notices:[],upcoming:[tracks[1]],crossfade_seconds:5,active_transition:plan},
+      "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix}]},
+      "/api/harmonic":{state:"idle"}};
+    const calls=[];
+    const {get,run,timers}=await page("panel",data,{innerWidth:1600,fetch:async(url,opt)=>{
+      if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+      return new Promise(send=>calls.push({body:JSON.parse(opt.body),signal:opt.signal,
+        finish:transition=>send({ok:true,json:async()=>({ok:true,transition})})}));
+    }});
+    await run("openPlaylist('p')");
+    assert.equal(calls.length,0);
+    const brief=()=>mixReportText(get("pair-rail").firstChild);
+    assert.match(brief(),/Ожидаем расчёт сведения/);
+    run("Object.assign(S.active_transition,{key:'ready',ready:true,plan_revision:'pair:7'});MixPreview.state(S);MixPreview.state(S)");
+    assert.deepEqual(calls.map(c=>c.body),[{cmd:"active_transition",instance:4,key:"ready"}]);
+    run("Object.assign(S.active_transition,{key:'other',row_in:'id2'});MixPreview.state(S)");
+    assert.ok(calls[0].signal.aborted);
+    run("Object.assign(S.active_transition,{key:'new',row_in:'id1',plan_revision:'pair:8'});MixPreview.state(S)");
+    const preview={seconds:4,envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+    calls[1].finish({key:"new",join:75,preview});
+    calls[0].finish({key:"ready",join:61,preview});
+    await new Promise(resolve=>setImmediate(resolve));
+    const rail=get("pair-rail");
+    assert.ok(rail.lastChild.children[1].classList.contains("pair-chart"));
+    assert.match(brief(),/Схема готова · 4 с/);
+    assert.doesNotMatch(brief(),/Ожидаем/);
+    assert.equal(rail.firstChild["aria-describedby"],"pair-brief");
+    rail.firstChild.onclick();
+    assert.ok(rail.classList.contains("expanded"));
+    rail.children[1].lastChild.onclick();
+    assert.ok(!rail.classList.contains("expanded"));
+    run("MixPreview.clock(77)");
+    assert.match(rail.lastChild.children[3].firstChild.textContent,/0:02/);
+    run("S.active_transition.key='paused';S.paused=true;MixPreview.state(S)");
+    assert.equal(calls.length,2);
+    assert.ok(!timers.has(4500));
+    assert.ok(!timers.has(15000));
+    assert.ok(calls.every(c=>c.body.cmd==="active_transition"));
+    assert.equal(!!get("pl-tracks").firstChild.pairButton,smart_mix);
+  }
+});
+
+test("album graphs show the musical cue on the overlap clock and keep it separate from the start",async()=>{
+  for(const [smart_mix,lang,cue_at,entry_section,dj_strategy] of [
+    [false,"ru",20,"drop","relay"],[true,"en",19,"lead_cue","phrase"],
+    [true,"ru",25,"drop","harmonic"],[false,"en",18,"phrase",null]
+  ]){
+    const tracks=["a","b"].map(url=>({url,title:url,duration:90}));
+    const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:2,elapsed:46,playing:true};
+    const plan={key:"ready",ready:true,status:"prepared",plan_revision:"a:b",playlist_in:"p",url_in:"b"};
+    const preview={seconds:4,before:3,after:2,join:83,intro:18,outro:3,cue_at,entry_section,dj_strategy,
+      rhythmic_exit:true,envelope:[[1,0,1,0,0,0],[0,1,0,1,0,0]]};
+    const data={"/api/state":{instance:4,rev:1,now,lang,active:"p",queue:[],crossfade_seconds:5,notices:[],active_transition:plan},
+      "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix}]},
+      "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,transition:{...plan,preview}}};
+    const {get,run,posts}=await page("panel",data);
+    run(`const originalCreate=document.createElement, cueMarks=[];
+      document.createElement=tag=>{
+        const el=originalCreate(tag);
+        if(tag==="canvas")el.getContext=()=>({
+          fillRect(x,y,w){if(this.fillStyle==="#d8ffbc")cueMarks.push((x+w/2)/el.width);},
+          beginPath(){},lineTo(){},stroke(){}
+        });
+        return el;
+      }`);
+    await run("openPlaylist('p')");
+    await new Promise(resolve=>setImmediate(resolve));
+    const text=mixReportText(get("pair-rail").lastChild);
+    assert.deepEqual(posts.map(p=>p.cmd),["active_transition"]);
+    assert.match(text,lang==="ru"?/Вход с 18 с.*выход по ритму до затухания, конец −3 с/:/Starts at 18 s.*beat exit before fade, outro −3 s/);
+    if(cue_at===20)assert.match(text,/Дроп \/ вступление баса · 0:20\.0.*передача ритма/);
+    if(cue_at===19)assert.match(text,/Likely vocal entrance · 0:19\.0.*phrase-aware mix/);
+    if(cue_at===18)assert.match(text,/Musical phrase · 0:18\.0/);
+    if(cue_at===25){
+      assert.match(text,/уменьшение конфликта мелодий/);
+      assert.doesNotMatch(text,/Музыкальная точка|Дроп/);
+      assert.equal(run("cueMarks.length"),0);
+    }else{
+      const expected=.11+.78*(cue_at-18)/4;
+      assert.ok(run("cueMarks.length")>0);
+      assert.ok(Math.abs(run("cueMarks[0]")-expected)<1e-6);
+    }
+    const chart=get("pair-rail").lastChild.children[1];
+    run("S.active_transition={...S.active_transition,key:'live',status:'live',join:82.5};MixPreview.state(S);MixPreview.clock(83.5)");
+    const shown=()=>mixReportText(get("pair-rail").lastChild.firstChild);
+    assert.match(shown(),lang==="ru"?/Сведение с 1:22/:/Mix at 1:22/);
+    assert.match(get("pair-rail").lastChild.children[3].firstChild.textContent,/0:04/);
+    const cursor=chart.lastChild.style.left;
+    const updated=[{...tracks[0],artist:"A revised"},{...tracks[1],title:"New title",mix_key:"9A"}];
+    data["/api/library"]={rev:2,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks:updated,smart_mix}]};
+    await run("loadLibrary()");
+    assert.equal(get("pair-rail").lastChild.children[1],chart);
+    assert.equal(chart.lastChild.style.left,cursor);
+    assert.match(mixReportText(get("pair-rail").firstChild),/New title/);
+    assert.match(mixReportText(get("pair-rail").lastChild.children[2]),/9A/);
+    run("S.active_transition.join=80;MixPreview.state(S);MixPreview.clock(83.5)");
+    assert.match(shown(),/A revised/);
+    assert.match(shown(),lang==="ru"?/Сведение с 1:20/:/Mix at 1:20/);
+    assert.match(get("pair-rail").lastChild.children[3].firstChild.textContent,/0:06/);
+    assert.equal(get("pair-rail").lastChild.children[1],chart);
+    assert.equal(posts.length,1);
+  }
+});
+
+test("album and player use one plan across tabs and skip writes for unrelated library edits",async()=>{
+  const tracks=Array.from({length:500},(_,i)=>({row_id:"r"+i,url:"u"+i,title:"Song "+i,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:2,elapsed:46,playing:true};
+  const plan={key:"ready",ready:true,status:"prepared",plan_revision:"a:b",title_out:"Song 0",title_in:"Song 1",
+    playlist_in:"p",url_in:"u1",row_in:"r1"};
+  const preview={seconds:4,join:86,title_out:"Song 0",title_in:"Song 1",envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+  const data={"/api/state":{instance:4,rev:1,now,active:"p",queue:[],crossfade_seconds:5,notices:[],active_transition:plan},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true},{id:"q",name:"Other",tracks:[]}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true,transition:{...plan,preview}}};
+  const tick=()=>new Promise(resolve=>setImmediate(resolve));
+  const {get,run,posts}=await page("panel",data,{innerWidth:1600});
+  const reads=()=>posts.filter(c=>c.cmd==="active_transition").length;
+  await get("mix-graph-toggle").onclick();await tick();
+  await run("openPlaylist('p')");await tick();
+  assert.equal(reads(),1);
+  assert.ok(get("pair-rail").lastChild.children[1].classList.contains("pair-chart"));
+  const list=get("pl-tracks"),first=list.firstChild;
+  let writes=0;
+  for(const row of list.children){
+    const original=row.pairButton.setAttribute;
+    row.pairButton.setAttribute=function(...args){writes++;return original.apply(this,args);};
+  }
+  const lib=data["/api/library"]=JSON.parse(JSON.stringify(data["/api/library"]));
+  lib.rev++;
+  lib.lists[1].name="Edited";
+  await run("loadLibrary()");
+  assert.equal(writes,0);
+  assert.equal(list.firstChild,first);
+  await run("go('now');Studio.currentGraph(S)");await tick();
+  assert.equal(reads(),1);
+  data["/api/cmd"].transition={...plan,key:"ready2",plan_revision:"a:b:2",preview};
+  await run("S.active_transition={...S.active_transition,key:'ready2',plan_revision:'a:b:2'};Studio.currentGraph(S)");
+  assert.equal(reads(),2);
+});
+
+test("a delayed album retry follows a paused key and releases a hung shared request",async()=>{
+  for(const hang of [false,true]){
+    const tracks=["a","b"].map(url=>({url,title:url,duration:90}));
+    const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:7,elapsed:20,playing:true};
+    const plan={key:"ab",ready:true,status:"prepared",plan_revision:"pair:1",title_out:"a",title_in:"b",
+      playlist_in:"p",url_in:"b"};
+    const preview={seconds:4,join:86,title_out:"a",title_in:"b",envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+    const data={"/api/state":{instance:5,rev:1,now,active:"p",queue:[],crossfade_seconds:5,notices:[],active_transition:plan},
+      "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks}]},
+      "/api/harmonic":{state:"idle"}};
+    const calls=[];
+    const turn=()=>new Promise(resolve=>setImmediate(resolve));
+    const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+      if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+      const {cmd,key}=JSON.parse(opt.body);
+      calls.push({cmd,key,signal:opt.signal});
+      if(calls.length===1){
+        if(!hang)return {ok:false,status:503};
+        return new Promise((_,fail)=>opt.signal.addEventListener("abort",()=>fail(new Error("aborted"))));
+      }
+      return {ok:true,json:async()=>({ok:true,transition:{...plan,key,preview}})};
+    }});
+    await run("openPlaylist('p')");await turn();
+    if(hang){
+      assert.ok(timers.has(5000));
+      timers.get(5000)();await turn();
+      assert.ok(calls[0].signal.aborted);
+    }
+    run("S.paused=true;S.active_transition={...S.active_transition,key:'pause',status:'paused'};MixPreview.state(S)");
+    timers.get(1000)();await turn();
+    assert.deepEqual(calls.map(c=>[c.cmd,c.key]),[["active_transition","ab"],["active_transition","pause"]]);
+    assert.ok(get("pair-rail").lastChild.children[1].classList.contains("pair-chart"));
+    assert.ok(!timers.has(5000));
+  }
+});
+
+test("a pending album graph follows the listener back to Now Playing",async()=>{
+  const tracks=["a","b"].map(url=>({url,title:url,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:7,elapsed:20,playing:true};
+  const plan={key:"ab",ready:true,status:"prepared",plan_revision:"pair:1",title_out:"a",title_in:"b",
+    playlist_in:"p",url_in:"b"};
+  const preview={seconds:4,join:86,title_out:"a",title_in:"b",envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+  let done;
+  const data={"/api/state":{instance:5,rev:1,now,active:"p",queue:[],crossfade_seconds:5,notices:[],active_transition:plan},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":new Promise(r=>done=r)};
+  const turn=()=>new Promise(resolve=>setImmediate(resolve));
+  const {get,run,posts}=await page("panel",data);
+  await run("openPlaylist('p')");await turn();
+  run("go('now')");
+  const open=get("mix-graph-toggle").onclick();await turn();
+  done({ok:true,transition:{...plan,preview}});
+  await open;await turn();
+  assert.equal(posts.filter(c=>c.cmd==="active_transition").length,1);
+  assert.ok(get("active-transition-panel").children[1].classList.contains("active-mix-chart"));
+});
+
+test("the album joins a pending player graph and ignores an unrelated paused overlap",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:7,elapsed:20,playing:true};
+  const plan={key:"ab",ready:true,status:"prepared",plan_revision:"pair:1",title_out:"a",title_in:"b",
+    playlist_in:"p",url_in:"b"};
+  const preview={seconds:4,join:86,title_out:"a",title_in:"b",envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+  let done;
+  const data={"/api/state":{instance:5,rev:1,now,active:"p",queue:[],crossfade_seconds:5,notices:[],active_transition:plan},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":new Promise(r=>done=r)};
+  const turn=()=>new Promise(resolve=>setImmediate(resolve));
+  const {get,run,posts,timers}=await page("panel",data);
+  const started=get("mix-graph-toggle").onclick();await turn();
+  await run("openPlaylist('p')");await turn();
+  assert.equal(posts.filter(c=>c.cmd==="active_transition").length,1);
+  done({ok:true,transition:{...plan,preview}});
+  await started;await turn();
+  const rail=get("pair-rail");
+  assert.ok(rail.lastChild.children[1].classList.contains("pair-chart"));
+  // The actual overlap no longer has the upcoming row fields.
+  await run("S.active_transition={...S.active_transition,key:'mix',status:'mixing',playlist_in:undefined,url_in:undefined};go('now');Studio.currentGraph(S)");
+  assert.equal(posts.filter(c=>c.cmd==="active_transition").length,1);
+  data["/api/cmd"]={ok:true,preview};
+  run("S.now.playlist_id='q';S.active='q';S.active_transition={status:'prepared'}");
+  await run("openPlaylist('p')");await turn();
+  await timers.get(250)();await turn();
+  assert.ok(rail.lastChild.children[1].classList.contains("pair-chart"));
+  const drawing=rail.lastChild;
+  run("S.paused=true;S.transition_rev=4;S.active_transition.status='mixing_paused';MixPreview.state(S)");
+  assert.equal(rail.lastChild,drawing);
+  assert.ok(rail.lastChild.children[1].classList.contains("pair-chart"));
+});
+
+test("replacing a playlist URL under the same row ID updates its play action",async()=>{
+  const tracks=["a","b","b"].map((url,i)=>({url,title:"Recording",row_id:"r"+i,duration:90}));
+  const data={"/api/state":{instance:7,rev:1,queue:[],notices:[]},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":{ok:true}};
+  const {get,run,posts}=await page("panel",data);
+  await run("openPlaylist('p')");
+  const lib=data["/api/library"]=JSON.parse(JSON.stringify(data["/api/library"]));
+  lib.rev++;
+  lib.lists[0].tracks[1].url="replaced";
+  await run("loadLibrary()");
+  const row=get("pl-tracks").children[1];
+  assert.equal(row.dataset.url,"replaced");
+  await row.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:7,id:"p",url:"replaced",row_id:"r1"});
+});
+
+test("A slow audition cannot hide a new album plan or restore one after seeking",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:2,elapsed:46,playing:true};
+  const plan={key:"waiting",ready:false,status:"no_overlap",reason:"repeat",playlist_in:"p",url_in:"b"};
+  const data={"/api/state":{instance:4,rev:1,now,active:"p",queue:[],notices:[],crossfade_seconds:5,active_transition:plan},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const calls=[],step=()=>new Promise(resolve=>setImmediate(resolve));
+  const {get,run}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url!=="/api/cmd")return {ok:true,json:async()=>data[url]};
+    return new Promise(send=>calls.push({body:JSON.parse(opt.body),finish:value=>send({ok:true,json:async()=>value})}));
+  }});
+  await run("openPlaylist('p')");
+  const rail=get("pair-rail"),list=get("pl-tracks");
+  assert.match(rail.lastChild.children[1].firstChild.textContent,/Повтор трека/);
+  list.firstChild.pairButton.onclick();
+  run("Object.assign(S.now,{url:'c',eid:3});Object.assign(S.active_transition,{url_in:'a',key:'new',ready:true,status:'prepared',audition:false});MixPreview.state(S)");
+  calls[0].finish({ok:false,error:"obsolete"});await step();
+  assert.equal(calls[1].body.key,"new");
+  const preview={seconds:4,join:76,envelope:[[1,0,1,0,0,1],[0,1,0,1,0,0]]};
+  calls[1].finish({ok:true,transition:{key:"new",preview}});await step();
+  assert.equal(list.lastChild.pairButton["aria-pressed"],"true");
+  list.lastChild.pairButton.onclick();
+  run("S.now.eid=4;S.active_transition.audition=true;MixPreview.state(S)");
+  calls[2].finish({ok:true,eid:4,preview});await step();
+  run("Object.assign(S.active_transition,{key:'seek',audition:false});MixPreview.state(S)");
+  assert.equal(calls[3].body.key,"seek");
+  assert.ok(!list.lastChild.pairButton.classList.contains("listening"));
+});
+
+test("A passive album preview stays local even if no playback descriptor is available",async()=>{
   const tracks=["a","b","c"].map(url=>({url,title:url}));
   const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:2,elapsed:46,playing:true};
   const data={"/api/state":{instance:4,rev:1,now,active:"p",queue:[],notices:[],upcoming:[tracks[1]],crossfade_seconds:5},
     "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"X",tracks,smart_mix:true}]},
     "/api/harmonic":{state:"idle"},"/api/cmd":{ok:false,pending:true}};
-  const {posts,run,timers}=await page("panel",data,{innerWidth:1600});
+  tracks[1].thumbnail="https://example.test/album.jpg";
+  const {posts,run,timers,get}=await page("panel",data,{innerWidth:1600});
   await run("openPlaylist('p')");
+  const incoming=()=>get("pair-rail").lastChild.children[2].firstChild;
+  const cover=incoming();
   await timers.get(250)();
-  assert.equal(posts.at(-1).auto,true);
-  await timers.get(4500)();
-  assert.equal(posts.at(-1).auto,false);
-  run("S.queue=[{eid:65}];MixPreview.state(S)");
-  await timers.get(250)();
+  assert.ok(incoming()===cover);
   assert.equal(posts.at(-1).auto,true);
   assert.ok(!timers.has(4500));
+  assert.ok(!timers.has(15000));
 });
 
 test("Smart mix distinguishes a measured zero from a missing outro",async()=>{
@@ -2244,6 +3587,9 @@ test("Smart mix distinguishes a measured zero from a missing outro",async()=>{
   const facts=run("Studio.mixFacts({mix_bpm:123,mix_intro:0.6,mix_outro:0})");
   assert.equal(facts.lastChild.firstChild.textContent,"Конец");
   assert.equal(facts.lastChild.lastChild.firstChild,"0 с");
+  assert.equal(run("Studio.mixFacts({})"),null);
+  assert.equal(run("Studio.mixFacts({mix_intro:-1,mix_key:'?'})"),null);
+  assert.equal(run("Studio.mixFacts({mix_bpm:98})").firstChild.lastChild.firstChild,"98 BPM");
   const partial=run("Studio.mixFacts({mix_intro:0})");
   assert.equal(partial.firstChild.lastChild.firstChild,"0 с");
   assert.equal(partial.lastChild.lastChild.firstChild,"—");
@@ -2273,6 +3619,7 @@ test("Smart mix refreshes the same playlist, labels the measurements and restore
   assert.equal(list.firstChild.dataset.url,"b");
   assert.equal(list.firstChild,initialRow);
   assert.equal(list.firstChild.lastChild.children.length,1);
+  assert.ok(!list.lastChild.classList.contains("analyzed") && list.lastChild.pairButton);
   const facts=list.firstChild.children[2];
   assert.equal(facts.firstChild.lastChild.firstChild,"113 BPM");
   assert.equal(facts.children[1].lastChild.firstChild,"Ля минор");
@@ -2345,12 +3692,18 @@ test("Smart mix moves only visible rows in both directions on a 1000-song playli
   assert.equal(cancelled,3);
   main.scrollTop+=5;main.onscroll();
   assert.equal(cancelled,6);
-  // Every visible song is replaced and the metrics wrap in the narrow dock.
-  nextHeight=108;
+  // The Auto button adds a line even without measurements. Reuse off-screen rows
+  // when a reorder brings a different set of songs into view.
+  list.clientWidth=588;
+  const before=list.children[900], cover=before.firstChild;
+  nextHeight=98;
   data["/api/library"]=library(true);
   data["/api/library"].lists[0].tracks=tracks.slice(400).concat(tracks.slice(0,400));
   await run("loadLibrary()");
-  assert.equal(main.scrollTop,500*108+5);
+  assert.equal(main.scrollTop,500*98+5);
+  assert.ok(list.children[500]===before && before.firstChild===cover);
+  assert.equal(before.pairIndex,500);
+  assert.ok(before.pairButton);
   assert.deepEqual(motions.map(m=>m[0]),["900","901","902","903"]);
   assert.ok(measured<=36);
   measured=0;motions.length=0;
@@ -2359,7 +3712,11 @@ test("Smart mix moves only visible rows in both directions on a 1000-song playli
   await run("loadLibrary()");
   assert.equal(measured,0);
   assert.equal(motions.length,0);
-  assert.equal(main.scrollTop,500*108+5);
+  assert.equal(main.scrollTop,500*98+5);
+  assert.ok(list.children[900]===before && before.firstChild===cover);
+  assert.equal(before.pairButton,null);
+  assert.ok(!before.classList.contains("analyzed"));
+  assert.equal(before.lastChild.children.length,2);
 });
 
 test("broadcast updates skip hidden orders and refresh once on return", async () => {
@@ -2481,7 +3838,7 @@ test("opening a playlist only browses, and the playing source uses its ID even w
   assert.deepEqual(posts,[{cmd:"pl_select",instance:5,id:"b"}]);
   assert.equal(run("tab"),"lists");
   await get("pl-listen").onclick();
-  assert.deepEqual(posts[1],{cmd:"pl_play",instance:5,id:"b",url:song.url});
+  assert.deepEqual(posts[1],{cmd:"pl_play",instance:5,id:"b",url:song.url,row_id:null});
   assert.equal(run("tab"),"now");
 });
 
@@ -2507,7 +3864,7 @@ test("dock additions send only a link, a search selection or a saved track ident
     {cmd:"q_add",instance:5,url:track.url},
     {cmd:"pl_search",q:"Singer"},
     {cmd:"q_add",instance:5,url:track.url,search_id:"cached"},
-    {cmd:"q_add",instance:5,id:"a",url:track.url}
+    {cmd:"q_add",instance:5,id:"a",url:track.url,row_id:null}
   ]);
   state.personal_queue = [{kind:"manual",eid:8,title:"Test",refundable:false}];
   await tick();
@@ -2544,6 +3901,29 @@ test("clearing requests confirms a snapshot and leaves personal songs and new ar
   assert.equal(posts.length,1);
   await menu.firstChild.onclick();
   assert.deepEqual(posts.at(-1),{cmd:"remove",instance:5,eid:2});
+});
+
+test("selecting a middle album cover keeps the old queue playable on hold",async()=>{
+  const tracks=["a","b","c"].map(url=>({url,title:url,row_id:"album-"+url}));
+  const old={eid:8,title:"Old",kind:"manual"};
+  const state={instance:4,rev:1,notices:[],queue:[],personal_queue:[old],active:"p",upcoming:[tracks[0]]};
+  const library={rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Album",tracks}]};
+  const {get,posts,run,tick}=await page("panel",{"/api/state":state,"/api/library":library,"/api/cmd":{ok:true}});
+  await run("openPlaylist('p')");
+  await get("pl-tracks").children[1].firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"pl_play",instance:4,id:"p",url:"b",row_id:"album-b"});
+  state.now={...tracks[1],playlist_id:"p",kind:"playlist",eid:9,playing:true};
+  state.upcoming=[tracks[2]];
+  state.personal_queue=[{...old,eid:10,title:"New"},{...old,deferred:true}];
+  await tick();
+  const personal=get("personal-queue"), held=personal.lastChild;
+  assert.equal(held.dataset.deferred,"true");
+  assert.match(held.children[2].lastChild.textContent,/Отложено/);
+  assert.equal(personal.firstChild.dataset.deferred,undefined);
+  await run('moveRow($("personal-queue"),$("personal-queue").lastChild,$("personal-queue").firstChild,false)');
+  assert.equal(posts.length,1);
+  await held.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"play_now",instance:4,eid:8});
 });
 
 test("personal queue moves target the other song by entry ID",async()=>{
@@ -2855,6 +4235,282 @@ test("a late Jam cannot overwrite a newer search and failed additions can be ret
   assert.deepEqual(posts.at(-1).urls,["B"]);
 });
 
+function artworkClient(extra = {}) {
+  const calls = [], images = [], revoked = [];
+  let blobs = 0;
+  class Image {
+    naturalWidth = 1280;
+    set src(value) { images.push(value); this.url=value; }
+    get src() { return this.url; }
+    async decode() {}
+  }
+  const context = vm.createContext({
+    AbortController, setTimeout, clearTimeout, queueMicrotask, Image,
+    URL:{createObjectURL:()=>"blob:"+(++blobs), revokeObjectURL:url=>revoked.push(url)},
+    document:{querySelectorAll:()=>[]},
+    async fetch(path, options) {
+      calls.push({path,options});
+      return {ok:true,blob:async()=>({type:"image/jpeg",size:8976})};
+    }, ...extra
+  });
+  const cache=vm.runInContext(readFileSync(join(__dirname,"../web/artwork.js"),"utf8")+"\nArtwork",context);
+  return {cache, calls, images, revoked, Image};
+}
+
+test("panel, OBS, desktop and accepted requests use local artwork, including on failure", async () => {
+  const url = "https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg";
+  for (const name of ["panel","widget","desktop"]) {
+    const {cache, calls, images, Image, revoked} = artworkClient();
+    const state = {instance:7,proxy_revision:1,orders_seq:0,rev:0,widget:"cover",widget_theme:"island",
+      notices:[],queue:[],paused:false,now:{eid:3,session:1,title:"A",playing:true,elapsed:1,thumbnail:url}};
+    const desktop = name==="desktop";
+    const globals = {Artwork:cache,Image};
+    if (desktop) Object.assign(globals,{location:{hash:"",search:"?desktop=1"},URLSearchParams,window:{}});
+    const {get,run,tick} = await page(desktop?"widget":name,{"/api/state":state,"/api/widget-state?desktop=true":state},globals);
+    await cache.get(url).done;
+    assert.equal(calls.length,1);
+    const cover = () => name==="panel" ? get("np-cover").src : get("clipbox").style.backgroundImage;
+    assert.match(cover(),/blob:1/);
+    if (name==="panel") {
+      for (const id of ["mini-art","widget-art"]) assert.equal(get(id).src,"blob:1");
+    } else {
+      run('receive({seq:1,id:2,user:"Viewer",status:"accepted",title:"New",thumbnail:"https://i1.sndcdn.com/art.jpg"})');
+      await cache.get("https://i1.sndcdn.com/art.jpg").done;
+      await new Promise(resolve=>setImmediate(resolve));
+      if (!desktop) assert.match(get("n-cover").src,/^blob:/);
+    }
+    const before = calls.length;
+    state.proxy_revision++;
+    await tick();
+    await new Promise(resolve=>setImmediate(resolve));
+    assert.ok(revoked.includes("blob:1"));
+    assert.ok(calls.length > before);
+    assert.doesNotMatch(cover(),/blob:1\b/);
+    for (const {path,options} of calls) {
+      assert.equal(path,"/api/artwork");
+      assert.equal(options.method,"POST");
+      assert.equal(options.headers["X-Luma"],"1");
+      assert.equal(options.credentials,"omit");
+      assert.deepEqual(Object.keys(JSON.parse(options.body)),["url"]);
+    }
+    assert.ok(images.every(src=>src.startsWith("blob:")));
+    cache.suspend();
+  }
+  const requests=[];
+  const {cache,images,Image}=artworkClient({fetch:async (path,options)=>{
+    requests.push(path);
+    return {ok:false,status:407};
+  }});
+  const state={instance:1,orders_seq:0,widget:"cover",now:{eid:1,playing:true,title:"One",thumbnail:url}};
+  const {get,run}=await page("widget",{"/api/state":state},{Artwork:cache,Image});
+  run('receive({seq:1,id:2,user:"Viewer",status:"accepted",title:"New",thumbnail:"'+url+'"})');
+  await cache.get(url).done;
+  assert.ok(requests.length>0 && requests.every(path=>path==="/api/artwork"));
+  assert.deepEqual(images,[]);
+  assert.equal(get("n-cover").src,undefined);
+  assert.doesNotMatch(get("clipbox").style.backgroundImage || "",/https?:/);
+  cache.suspend();
+});
+
+test("a missing artwork bundle cannot turn a widget cover into a direct remote request",async()=>{
+  const images=[];
+  class Image { constructor(){images.push(this);} }
+  const state={instance:1,widget:"cover",orders_seq:0,now:{eid:3,playing:true,title:"One",thumbnail:"https://i1.sndcdn.com/song.jpg"}};
+  const {get,run}=await page("widget",{"/api/state":state},{Image});
+  run('receive({seq:1,id:2,user:"Viewer",status:"accepted",title:"New",thumbnail:"//i1.sndcdn.com/cover.jpg"})');
+  run('receive({seq:2,id:3,user:"Viewer",status:"accepted",title:"Next",thumbnail:"https://i1.sndcdn.com/queued.jpg"})');
+  assert.deepEqual(images,[]);
+  assert.equal(get("n-cover").src,undefined);
+  assert.doesNotMatch(get("clipbox").style.backgroundImage || "",/sndcdn/);
+});
+
+test("a missed cover recovers on the same song and rapid skips release pending dock work",async()=>{
+  let time=0, calls=0;
+  const {cache,Image}=artworkClient({Date:{now:()=>time},fetch:async()=>{
+    calls++;
+    return {ok:calls>1,blob:async()=>({type:"image/jpeg",size:21})};
+  }});
+  const thumbnail="https://i1.sndcdn.com/demo.jpg";
+  const state={instance:1,proxy_revision:1,widget:"cover",orders_seq:0,now:{eid:3,playing:true,title:"One",thumbnail}};
+  const {get,tick}=await page("widget",{"/api/state":state},{Artwork:cache,Image});
+  await cache.get(thumbnail).done;
+  assert.equal(calls,1);
+  time=19999;
+  await tick();
+  assert.equal(calls,1);
+  time++;
+  await tick();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(calls,2);
+  assert.match(get("clipbox").style.backgroundImage,/blob:/);
+  cache.suspend();
+  const pending=[];
+  const dock=artworkClient({fetch(path,{signal,body}){
+    pending.push({url:JSON.parse(body).url,signal});
+    return new Promise((resolve,reject)=>signal.addEventListener("abort",()=>reject(Error("abort"))));
+  }}).cache;
+  dock.warm({now:{thumbnail:"a"},cover_preload:["b","c","d","e","f"]});
+  assert.equal(pending.length,2);
+  dock.warm({now:{thumbnail:"z"},cover_preload:[]});
+  assert.deepEqual(pending.map(x=>[x.url,x.signal.aborted]),[["a",true],["b",true],["z",false]]);
+  dock.suspend();
+});
+
+test("visible playlist rows leave room for playback and release each temporary URL",async()=>{
+  let see;
+  const jobs=[], rows=[];
+  const {cache,revoked}=artworkClient({
+    document:{querySelectorAll:()=>rows},
+    IntersectionObserver:class {constructor(fn){see=fn;} observe(){} unobserve(){}},
+    fetch(path,options) {
+      return new Promise(resolve=>jobs.push({
+        path,src:JSON.parse(options.body).url,signal:options.signal,
+        finish:()=>resolve({ok:true,blob:async()=>({type:"image/png",size:20})})
+      }));
+    }
+  });
+  cache.warm({instance:1,proxy_revision:0});
+  const {run}=await page("panel",{"/api/state":{instance:1,proxy_revision:0,rev:0,queue:[],notices:[]}},{Artwork:cache});
+  for (let i=0;i<20;i++) {
+    const img=run('art("https://i.ytimg.com/row'+i+'.jpg")');
+    Object.assign(img,{isConnected:true,decode:async()=>{}});
+    rows.push(img);
+  }
+  assert.equal(jobs.length,0);
+  see(rows.map(target=>({target,isIntersecting:true})));
+  assert.equal(jobs.length,2);
+  assert.equal(rows[0].src,undefined);
+  const now=cache.get("https://i1.sndcdn.com/current.jpg");
+  jobs[0].finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(jobs[2].src,"https://i1.sndcdn.com/current.jpg");
+  assert.equal(rows[0].src,"blob:1");
+  assert.deepEqual(revoked,["blob:1"]);
+  see(rows.slice(1).map(target=>({target,isIntersecting:false})));
+  assert.ok(jobs[1].signal.aborted);
+  jobs[1].finish();
+  jobs[2].finish();
+  await now.done;
+  assert.equal(jobs.length,3);
+  assert.equal(rows[1].src,undefined);
+  assert.ok(jobs.every(job=>job.path==="/api/artwork"));
+  cache.warm({instance:1,proxy_revision:1});
+  see([{target:rows[1],isIntersecting:true}]);
+  jobs.at(-1).finish();
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.match(rows[1].src,/^blob:/);
+  cache.suspend();
+});
+
+test("album rows reuse a pending playback cover without occupying the second slot",async()=>{
+  const src="https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg";
+  const high=src.replace("mqdefault","maxresdefault"),other="https://i.scdn.co/image/b";
+  const requests=[];
+  let see,release;
+  const {cache,Image}=artworkClient({
+    IntersectionObserver:class {constructor(fn){see=fn;} observe(){} unobserve(){}},
+    fetch:async(path,{body})=>{
+      const {url}=JSON.parse(body);
+      requests.push(url);
+      if(url===high)await new Promise(resolve=>{release=resolve;});
+      return {ok:true,blob:async()=>({type:"image/jpeg",size:8976})};
+    }
+  });
+  const hot=cache.get(src);
+  const rows=[src.replace("mqdefault","hqdefault"),src,src,other].map(url=>{
+    const row=Object.assign(new Image(),{isConnected:true});
+    cache.tile(row,url,false);
+    return row;
+  });
+  see(rows.map(target=>({target,isIntersecting:true})));
+  await new Promise(resolve=>setImmediate(resolve));
+  see([{target:rows[2],isIntersecting:false}]);
+  const before=rows.map(row=>row.src);
+  release();await hot.done;
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,[high,other]);
+  assert.match(before[3],/^blob:/);
+  assert.equal(rows[0].src,hot.url);
+  assert.equal(rows[1].src,hot.url);
+  assert.equal(rows[2].src,undefined);
+});
+
+test("a visible row can fetch its original cover after a skipped song releases it",async()=>{
+  const src="https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg";
+  const requests=[];
+  let see;
+  const {cache,Image}=artworkClient({
+    IntersectionObserver:class {constructor(fn){see=fn;} observe(){} unobserve(){}},
+    fetch:async(path,{body,signal})=>{
+      const {url}=JSON.parse(body);
+      requests.push(url);
+      if(url!==src)await new Promise(resolve=>signal.addEventListener("abort",resolve));
+      return {ok:true,blob:async()=>({type:"image/jpeg",size:8976})};
+    }
+  });
+  const image=Object.assign(new Image(),{isConnected:true});
+  cache.warm({now:{thumbnail:src}});
+  cache.tile(image,src,false);
+  see([{target:image,isIntersecting:true}]);
+  assert.equal(requests.length,1);
+  cache.warm({});
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.deepEqual(requests,[src.replace("mqdefault","maxresdefault"),src]);
+  assert.match(image.src,/^blob:/);
+});
+
+test("a paused album thumbnail waits for another visible visit after the deadline",async()=>{
+  let see,now=0,calls=0;
+  const watched=new Set();
+  const {cache}=artworkClient({Date:{now:()=>now},IntersectionObserver:class {
+    constructor(fn){see=fn;} observe(image){watched.add(image);} unobserve(image){watched.delete(image);}
+  },fetch:async()=>{
+    calls++;
+    if(now<60000)return {ok:false,status:429,headers:{get:()=>"60"}};
+    return {ok:true,blob:async()=>({type:"image/jpeg",size:8976})};
+  }});
+  const image=Object.assign(element(),{isConnected:true,decode:async()=>{}});
+  cache.tile(image,"https://i.ytimg.com/vi/abcdefghijk/hqdefault.jpg",false);
+  const visit=async()=>{
+    assert.ok(watched.has(image));
+    for(const isIntersecting of [false,true])see([{target:image,isIntersecting}]);
+    await new Promise(resolve=>setImmediate(resolve));
+  };
+  await visit();now=59999;await visit();
+  assert.equal(calls,1);
+  now=60000;await visit();
+  assert.equal(calls,2);
+  assert.equal(image.src,"blob:1");
+  assert.ok(!watched.has(image));
+});
+
+test("a throttled YouTube cover stops resolution fallbacks until the local retry time",async()=>{
+  for (const status of [429,503]){
+    let now=1000;
+    const calls=[];
+    const {cache}=artworkClient({Date:{now:()=>now},fetch:async(path,{body})=>{
+      assert.equal(path,"/api/artwork");
+      const {url}=JSON.parse(body);
+      calls.push(url);
+      if(now<61000&&url.includes("ytimg.com"))
+        return {ok:false,status,headers:{get:k=>k.toLowerCase()==="retry-after"?"60":null}};
+      return {ok:true,blob:async()=>({type:"image/jpeg",size:8976})};
+    }});
+    const src="https://i.ytimg.com/vi/abcdefghijk/mqdefault.jpg";
+    const first=cache.get(src);
+    await first.done;
+    assert.deepEqual(calls,[src.replace("mqdefault","maxresdefault")]);
+    now=60999;
+    assert.equal(cache.get(src.replace("mqdefault","hqdefault")),first);
+    await cache.get("https://i.scdn.co/image/a").done;
+    assert.equal(calls.length,2);
+    now=61000;
+    await cache.get(src).done;
+    assert.equal(calls.length,3);
+    assert.ok(cache.get(src).url);
+  }
+});
+
 test("artwork cache reuses decoded covers by video, falls back on 404 and releases old blobs", async () => {
   const requests=[],revoked=[];
   let n=0;
@@ -2862,7 +4518,8 @@ test("artwork cache reuses decoded covers by video, falls back on 404 and releas
     AbortController, setTimeout, clearTimeout,
     Image:class { naturalWidth=1280; async decode() {} },
     URL:{createObjectURL:()=>"blob:"+(++n), revokeObjectURL:url=>revoked.push(url)},
-    async fetch(url) {
+    async fetch(path,{body}) {
+      const {url}=JSON.parse(body);
       requests.push(url);
       return {ok:!/\/missing0001\/(?:maxres|sddefault)/.test(url),blob:async()=>({type:"image/jpeg",size:8976})};
     }
@@ -2897,6 +4554,83 @@ test("turning off a widget releases its warm artwork even while audio keeps play
   assert.deepEqual(warm.map(v=>Array.from(v)),[["next"],[],["next"]]);
 });
 
+test("viewer preloads one cover, cancels displaced lookahead and releases all pending images on suspension",async()=>{
+  const calls=[];
+  const context=vm.createContext({
+    AbortController, setTimeout, clearTimeout, Image:class {},
+    fetch(path,{body,signal}){
+      const {url}=JSON.parse(body);
+      calls.push({url,signal});
+      return new Promise((resolve,reject)=>signal.addEventListener("abort",()=>reject(Error("abort"))));
+    }
+  });
+  const cache=vm.runInContext(readFileSync(join(__dirname,"../web/artwork.js"),"utf8")+"\nArtwork",context);
+  const s={now:{thumbnail:"now",playing:true},cover_preload:["next","later","last"]};
+  cache.warm(s,true); cache.warm(s,true);
+  assert.deepEqual(calls.map(c=>c.url),["now","next"]);
+  s.cover_preload.shift(); cache.warm(s,true);
+  assert.deepEqual(calls.map(c=>c.signal.aborted),[false,true,false]);
+  s.now.playing=false; cache.warm(s,true);
+  assert.ok(calls[2].signal.aborted);
+  cache.suspend();
+  assert.ok(calls.every(c=>c.signal.aborted));
+  cache.warm(s,true);
+  assert.equal(calls.length,4);
+  cache.suspend();
+});
+
+test("suspending a custom theme releases the design without loading another stylesheet",()=>{
+  const styles=[];
+  let destroyed=0, href;
+  const link=Object.defineProperty(element(),"href",{get(){return href;},set(v){styles.push(v);href=v;}});
+  const context=vm.createContext({
+    document:{documentElement:element(),createElement:tag=>tag==="link"?link:element()},
+    matchMedia:()=>({matches:false}),
+    ResizeObserver:class {observe(){}},
+    WidgetDesigns:{variants:{deck:"deck",cat:"cat"},mountDesign(host,frame,video,name){
+      return {name,material(){},destroy(){destroyed++;}};
+    }}
+  });
+  const w=vm.runInContext(readFileSync(join(__dirname,"../web/widget-themes.js"),"utf8")+"\nWidgetThemes",context);
+  const api=w.mount({attachShadow:()=>element()});
+  api.select("deck");
+  api.select("island");
+  assert.equal(destroyed,1);
+  api.select("deck");
+  api.select("cat");
+  assert.deepEqual(styles,["/widget-designs.css"]);
+});
+
+test("pending Deck and Jelly covers belong to visible slots even if prefetch stops on pause",()=>{
+  const pending=new Map();
+  const context=vm.createContext({
+    AbortController, setTimeout, clearTimeout, Image:class {},
+    fetch(path,{body,signal}){
+      const {url}=JSON.parse(body);
+      pending.set(url,signal);
+      return new Promise((resolve,reject)=>signal.addEventListener("abort",()=>reject(Error("abort"))));
+    }
+  });
+  const cache=vm.runInContext(readFileSync(join(__dirname,"../web/artwork.js"),"utf8")+"\nArtwork",context);
+  const s={widget_theme:"deck",now:{playing:true},cover_preload:["a"],poster_cards:[{thumbnail:"a"},{thumbnail:"b"}]};
+  cache.warm(s,true);
+  assert.equal(pending.size,1);
+  const first=cache.get("a"),second=cache.get("b");
+  s.now.playing=false;
+  s.cover_preload=[];
+  cache.warm(s,true);
+  for(let i=0;i<14;i++) cache.get("tile"+i);
+  assert.equal(cache.get("a"),first);
+  assert.equal(cache.get("b"),second);
+  assert.ok(!first.controller.signal.aborted && !second.controller.signal.aborted);
+  s.widget_theme="jelly";
+  cache.warm(s,true);
+  assert.ok(!first.controller.signal.aborted && second.controller.signal.aborted);
+  cache.warm({},true);
+  assert.ok(first.controller.signal.aborted);
+  cache.suspend();
+});
+
 test("playlist browsing preserves playback artwork and releases cold images without refetching", async () => {
   const requests=[], revoked=[];
   let blobs=0, finish;
@@ -2905,7 +4639,8 @@ test("playlist browsing preserves playback artwork and releases cold images with
     AbortController, setTimeout, clearTimeout,
     Image:class { naturalWidth=1280; async decode() { this.decoded=true; } },
     URL:{createObjectURL:()=>"blob:"+(++blobs), revokeObjectURL:url=>revoked.push(url)},
-    async fetch(url) {
+    async fetch(path,{body}) {
+      const {url}=JSON.parse(body);
       requests.push(url);
       return {ok:true, blob:async()=>{
         if (url.endsWith("slow")) await slow;
@@ -3803,6 +5538,13 @@ test("Auto ignores noise, a logo, a flash and an isolated cut, then closes the s
   assert.ok(!video.src);
   await tick();
   assert.ok(!video.src);
+  run("suspendWidget(); visibility()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.ok(!video.src,"returning to this session must not retry a rejected still clip");
+  state.instance++;
+  await tick();
+  assert.ok(video.src,"a new process may reuse the same track and session IDs");
+  run("failClip()");
   state.widget="clip";
   await tick();
   assert.ok(video.src);
@@ -3832,6 +5574,10 @@ test("Auto keeps confirmed motion during seeks and handles stalls, orders and mi
   assert.equal(form(),"notice");
   run("clearNotices();render()");
   assert.equal(form(),"clip");
+  run("suspendWidget(); visibility()");
+  await new Promise(resolve=>setImmediate(resolve));
+  assert.equal(form(),"clip","a previously verified running session resumes immediately");
+  assert.equal(video.src,src);
   // A seek may include a non-playing snapshot, or skip straight to a new session.
   state.now.playing=false;
   await tick();
@@ -3941,6 +5687,18 @@ test("a non-seekable clip follows the audio clock across stalls and seeks withou
   v.currentTime+=.08;
   run("progress()");
   assert.ok(v.playbackRate<1 && v.playbackRate>.6);
+  v.currentTime=ms/1000+.32;
+  run("progress()");
+  assert.equal(v.playbackRate,.65);
+  v.currentTime=ms/1000+1.6;
+  run("progress()");
+  assert.equal(v.playbackRate,.25);
+  for(let i=0;i<8;i++){
+    ms+=250; v.currentTime+=v.playbackRate*.25;
+    run("progress()");
+  }
+  assert.ok(Math.abs(ms/1000-v.currentTime)<.25);
+  assert.equal(v.src,src);
   state.now.session++;
   state.now.elapsed=5.45;
   await tick();
@@ -4196,13 +5954,211 @@ test("Orbit, Ticket and Cassette animate only visible elements during compact or
   }
 });
 
+test("a same-size album edit refreshes the estimate once without losing the chosen scope",async()=>{
+  const tracks=Array.from({length:60},(_,i)=>({url:String(i),duration:200}));
+  const library=(rev,tracks)=>({rev,active:"x",blacklist:[],lists:[{id:"x",name:"Long",tracks}]});
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":library(3,tracks),"/api/harmonic":{state:"idle"},
+    "/api/cmd":{ok:true,total:60,cached:60,new_scans:0}};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const controls=get("mix-order").firstChild;
+  const draft=controls.lastChild.firstChild.lastChild.lastChild;
+  data["/api/cmd"]={ok:true,total:14,cached:14,new_scans:0};
+  draft.value="14";draft.onchange();await wait();
+  assert.equal(posts.length,2);
+  const cosmetic=tracks.map(t=>({...t,title:"new"}));
+  data["/api/library"]=library(4,cosmetic);
+  await run("loadLibrary()");await wait();
+  assert.equal(posts.length,2);
+  data["/api/cmd"]={ok:true,total:14,cached:13,new_scans:1,eta_low:2,eta_high:12};
+  data["/api/library"]=library(5,[{url:"new",duration:30},...cosmetic.slice(1)]);
+  await run("loadLibrary()");await wait();
+  assert.equal(posts.length,3);
+  assert.equal(posts.at(-1).cmd,"harmonic_plan");
+  assert.equal(posts.at(-1).scope,"14");
+  assert.equal(get("mix-order").firstChild.lastChild.firstChild.lastChild.lastChild,draft);
+  assert.match(controls.lastChild.lastChild.textContent,/14 \/ 60.*1 нов/);
+});
+
+test("an edited scope waits until the other playlist's scan is gone",async()=>{
+  const tracks=Array.from({length:120},(_,i)=>({url:String(i),duration:200}));
+  const library=(rev,items)=>({rev,active:"x",blacklist:[],lists:[
+    {id:"x",name:"Long",tracks:items},{id:"y",name:"Busy",tracks:[{url:"a"},{url:"b"}]}]});
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":library(3,tracks),"/api/harmonic":{state:"running",pid:"y",job:7,total:2,processed:1},
+    "/api/cmd":{ok:true,total:100,cached:100,new_scans:0}};
+  const {get,run,posts,timers}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  assert.equal(posts.length,1);
+  data["/api/library"]=library(4,[tracks.at(-1),...tracks.slice(0,-1)]);
+  await run("loadLibrary()");await wait();
+  assert.equal(posts.length,1);
+  data["/api/harmonic"]={state:"idle"};
+  data["/api/cmd"]={ok:true,total:100,cached:99,new_scans:1,eta_low:2,eta_high:12};
+  timers.get(1000)();await wait();
+  assert.deepEqual(posts.map(p=>p.cmd),["harmonic_plan","harmonic_plan"]);
+  assert.match(get("mix-order").firstChild.lastChild.lastChild.textContent,/100 \/ 120.*1 нов/);
+});
+
+test("mix estimates keep keyboard focus on the new action unless the user moved",async()=>{
+  const tracks=Array.from({length:60},(_,i)=>({url:String(i),duration:210}));
+  const local={ok:true,total:60,new_scans:0,link_scans:1,deferred:1,can_mix_saved:true};
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Mixed",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":local};
+  const {get,run,posts}=await page("panel",data);
+  const doc=run("document"),create=doc.createElement;
+  doc.createElement=tag=>{
+    const el=create(tag);
+    el.focus=()=>{doc.activeElement=el;};
+    return el;
+  };
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const controls=get("mix-order").firstChild,field=controls.lastChild,help=field.lastChild;
+  const mode=field.firstChild.lastChild.firstChild;
+  help.lastChild.focus();
+  data["/api/cmd"]={ok:false,error:"offline"};
+  await help.lastChild.onclick();await wait();
+  assert.match(help.lastChild.textContent,/Повторить/);
+  assert.ok(doc.activeElement===help.lastChild);
+  data["/api/cmd"]=local;
+  await help.lastChild.onclick();await wait();
+  assert.ok(doc.activeElement===help.lastChild);
+  let release;
+  data["/api/cmd"]=new Promise(resolve=>{release=resolve;});
+  const pending=help.lastChild.onclick();
+  mode.focus();
+  release({...local,new_scans:1,deferred:0,eta_low:2,eta_high:12});
+  await pending;await wait();
+  assert.ok(doc.activeElement===mode);
+  assert.match(help.textContent,/1 нового замера · примерно 1 мин/);
+  assert.ok(posts.every(p=>p.cmd==="harmonic_plan"));
+  assert.deepEqual(posts.map(p=>!!p.scan_links),[false,true,false,true]);
+});
+
+test("a link estimate cannot enable unseen tracks while the library update is in flight",async()=>{
+  const tracks=[{url:"first"},{url:"old"}];
+  const library={rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Rows",tracks}]};
+  const local={ok:true,total:2,new_scans:0,link_scans:1,deferred:1};
+  const links={...local,new_scans:1,deferred:0,link_plan:"new",library_rev:4,eta_low:1,eta_high:4};
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":library,"/api/harmonic":{state:"idle"},"/api/cmd":local};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const root=get("mix-order"),controls=root.firstChild;
+  root.lastChild.lastChild.onclick();await wait();
+  const help=controls.lastChild.lastChild;
+  let deliver;
+  data["/api/library"]=new Promise(resolve=>{deliver=resolve;});
+  data["/api/cmd"]=links;
+  const reviewed=help.lastChild.onclick();await wait();
+  assert.equal(controls.firstChild.disabled,true);
+  assert.equal(run("lib.rev"),3);
+  assert.equal(posts.length,2);
+  const edited={...library,rev:4,lists:[{...library.lists[0],tracks:[tracks[0],{url:"new"}]}]};
+  data["/api/cmd"]=local;
+  deliver(edited);await reviewed;await wait();
+  assert.equal(run("lib.lists[0].tracks[1].url"),"new");
+  assert.deepEqual(posts.map(p=>!!p.scan_links),[false,true,false]);
+  assert.match(help.lastChild.textContent,/Добавить анализ по ссылкам/);
+  // A later position-only revision can keep the choice.
+  data["/api/library"]={...edited,rev:5,lists:[{...edited.lists[0],tracks:[...edited.lists[0].tracks],pos:1}]};
+  data["/api/cmd"]={...links,library_rev:5};
+  await help.lastChild.onclick();await wait();
+  assert.equal(run("lib.rev"),5);
+  assert.equal(controls.firstChild.disabled,false);
+  assert.match(help.lastChild.textContent,/Без анализа по ссылкам/);
+  assert.equal(posts.length,4);
+  assert.ok(posts.every(p=>p.cmd==="harmonic_plan"));
+});
+
+test("link analysis is optional, scoped to one draft and never starts from an estimate",async()=>{
+  const tracks=Array.from({length:4},(_,i)=>({url:String(i),duration:240}));
+  const local={ok:true,total:4,new_scans:0,link_scans:2,deferred:3,can_mix_saved:false};
+  const linked={...local,new_scans:2,deferred:1,eta_low:4,eta_high:24,link_plan:"draft-4"};
+  const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
+    "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Mixed",tracks}]},
+    "/api/harmonic":{state:"idle"},"/api/cmd":local};
+  const {get,run,posts}=await page("panel",data);
+  const wait=()=>new Promise(resolve=>setImmediate(resolve));
+  await run("openPlaylist('x')");await wait();
+  const root=get("mix-order"),controls=root.firstChild;
+  assert.equal(posts.length,0);
+  root.lastChild.lastChild.onclick();await wait();
+  const field=controls.lastChild,help=field.lastChild;
+  const mode=field.firstChild.lastChild.firstChild;
+  assert.deepEqual(posts,[{cmd:"harmonic_plan",instance:22,pid:"x",scope:"all"}]);
+  assert.match(help.lastChild.textContent,/ссылкам.*2/);
+  assert.match(help.textContent,/мало замеров.*исходный порядок/);
+  assert.doesNotMatch(help.textContent,/до 0/);
+  assert.equal(controls.firstChild.disabled,false);
+  data["/api/cmd"]=linked;
+  const old=help.lastChild;
+  await old.onclick();await wait();
+  assert.equal(posts.at(-1).scan_links,true);
+  assert.match(help.textContent,/2 нов.*при воспроизведении 1/);
+  data["/api/cmd"]=local;
+  mode.value="tracks";mode.onchange();await wait();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_plan",instance:22,pid:"x",scope:"4"});
+  await old.onclick();await wait();
+  assert.equal(posts.length,3);
+  data["/api/cmd"]=linked;
+  await help.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).scan_links,true);
+  data["/api/cmd"]=local;
+  await help.lastChild.onclick();await wait();
+  assert.equal(posts.at(-1).scan_links,undefined);
+  data["/api/cmd"]=linked;
+  await help.lastChild.onclick();await wait();
+  assert.ok(posts.every(p=>p.cmd==="harmonic_plan"));
+  data["/api/cmd"]={ok:false,plan_changed:true,error:"Check the changed tracks"};
+  const library=data["/api/library"];
+  delete data["/api/library"];
+  const stale=controls.firstChild.onclick();
+  data["/api/cmd"]=local;
+  await stale;await wait();
+  const rejected={cmd:"harmonic_start",instance:22,pid:"x",scope:"4",expected_total:4,scan_links:true,link_plan:"draft-4"};
+  assert.deepEqual(posts.at(-1),rejected);
+  assert.equal(controls.firstChild.disabled,true);
+  assert.match(help.lastChild.textContent,/Повторить/);
+  let deliver;
+  data["/api/library"]=new Promise(resolve=>{deliver=resolve;});
+  const retry=help.lastChild.onclick();await wait();
+  assert.deepEqual(posts.at(-1),rejected);
+  assert.equal(controls.firstChild.disabled,true);
+  const updated=[...tracks];
+  updated[2]={...tracks[2],url:"replacement"};
+  deliver({...library,rev:4,lists:[{...library.lists[0],tracks:updated}]});
+  await retry;await wait();
+  assert.equal(run("lib.lists[0].tracks[2].url"),"replacement");
+  assert.deepEqual(posts.at(-2),rejected);
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_plan",instance:22,pid:"x",scope:"4"});
+  assert.match(root.lastChild.textContent,/Check the changed tracks/);
+  assert.match(help.lastChild.textContent,/Добавить анализ по ссылкам/);
+  data["/api/cmd"]={...linked,link_plan:"draft-5"};
+  await help.lastChild.onclick();await wait();
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:8,total:4,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"4",expected_total:4,scan_links:true,link_plan:"draft-5"});
+  data["/api/cmd"]={...local,state:"cancelled",pid:"x",job:8};
+  await controls.lastChild.onclick();await wait();
+  data["/api/cmd"]={ok:true,state:"running",pid:"x",job:9,total:4,processed:0};
+  await controls.firstChild.onclick();
+  assert.deepEqual(posts.at(-1),{cmd:"harmonic_start",instance:22,pid:"x",scope:"4",expected_total:4});
+});
+
 test("large playlist estimates the chosen scope before starting",async()=>{
   const tracks=Array.from({length:500},(_,i)=>({url:String(i),duration:240}));
   const data={"/api/state":{instance:22,rev:3,queue:[],notices:[]},
     "/api/library":{rev:3,active:"x",blacklist:[],lists:[{id:"x",name:"Long",tracks}]},
     "/api/harmonic":{state:"idle"},
     "/api/cmd":{ok:true,total:100,cached:40,new_scans:60,eta_low:120,eta_high:720}};
-  const {get,run,posts}=await page("panel",data);
+  const {get,run,posts,timers}=await page("panel",data);
   const wait=()=>new Promise(resolve=>setImmediate(resolve));
   await run("openPlaylist('x')");await wait();
   const controls=get("mix-order").firstChild;
@@ -4213,7 +6169,12 @@ test("large playlist estimates the chosen scope before starting",async()=>{
   assert.equal(posts.at(-1).cmd,"harmonic_plan");
   assert.match(controls.lastChild.lastChild.textContent,/100 \/ 500/);
   data["/api/cmd"]={ok:true,total:73,cached:40,new_scans:33,eta_low:66,eta_high:396};
-  scope.value="73";scope.onchange();await wait();
+  scope.value="73";scope.oninput();
+  const estimating=timers.get(250)();
+  scope.onchange();
+  await estimating;await wait();
+  scope.onchange();await wait();
+  assert.equal(posts.filter(p=>p.cmd==="harmonic_plan"&&p.scope==="73").length,1);
   assert.equal(posts.at(-1).scope,"73");
   assert.match(controls.lastChild.lastChild.textContent,/73 \/ 500/);
   scope.value="";scope.oninput();assert.equal(controls.firstChild.disabled,true);
@@ -4611,6 +6572,49 @@ test("shuffle only targets the opened playlist on explicit click and keeps repea
   assert.deepEqual(list.children.map(row=>row.dataset.url),["a","b","a","b"]);
   assert.equal(new Set(list.children).size,4);
   assert.equal(posts.length,1);
+});
+
+test("an adjacent repeat keeps both playlist rows without advertising or fetching an overlap",async()=>{
+  const tracks=["a","a","b"].map((url,i)=>({url,title:url,row_id:"r"+i,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:3,elapsed:20};
+  const data={"/api/state":{instance:5,rev:1,active:"p",now,upcoming:[tracks[1]],queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const commands=[];
+  const {get,run,timers}=await page("panel",data,{fetch:async(url,opt)=>{
+    if(url==="/api/cmd")commands.push(JSON.parse(opt.body));
+    return {ok:true,json:async()=>data[url]};
+  }});
+  await run("openPlaylist('p')");
+  const list=get("pl-tracks");
+  assert.equal(list.children.length,3);
+  assert.equal(list.firstChild.pairButton,null);
+  assert.ok(list.children[1].pairButton);
+  await timers.get(250)?.();
+  assert.equal(commands.length,0);
+  assert.match(get("pair-rail").lastChild.children[1].firstChild.textContent,/Повтор трека без сведения|Repeat without overlap/);
+});
+
+test("Auto recognizes a watch alias without merging rows or unrelated links",async()=>{
+  const id="fixture0001", short="https://youtu.be/"+id;
+  const urls=["https://www.youtube.com/watch?list=q&v="+id,short+"?t=2",
+    "https://example.com/watch?v="+id,short,"https://youtu.be:8443/"+id,
+    "https://youtube.com/watch?v=fixture0002&v="+id,"https://music.youtube.com/watch?v="+id];
+  const tracks=urls.map((url,i)=>({url,title:"S"+i,row_id:"r"+i,duration:90}));
+  const now={...tracks[0],playlist_id:"p",kind:"playlist",eid:3,elapsed:20};
+  const data={"/api/state":{instance:5,rev:1,active:"p",now,upcoming:[tracks[1]],queue:[],notices:[],crossfade_seconds:5},
+    "/api/library":{rev:1,active:"p",blacklist:[],lists:[{id:"p",name:"Live",tracks,smart_mix:true}]},
+    "/api/harmonic":{state:"idle"}};
+  const {get,run,timers,posts}=await page("panel",data);
+  await run("openPlaylist('p')");
+  const rows=get("pl-tracks").children;
+  assert.equal(rows.length,tracks.length);
+  assert.deepEqual(rows.map(row=>!!row.pairButton),[false,true,true,true,true,true,false]);
+  assert.match(get("pl-mix-time").textContent,/10:05/);
+  assert.match(get("pl-mix-time").title,/0 \/ 5/);
+  assert.match(get("pair-rail").lastChild.children[1].firstChild.textContent,/Повтор трека без сведения|Repeat without overlap/);
+  await timers.get(250)?.();
+  assert.equal(posts.length,0);
 });
 
 test("Auto follows the exact repeated row and sends both occurrence IDs on click",async()=>{

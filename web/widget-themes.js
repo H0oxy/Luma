@@ -140,7 +140,6 @@ const WidgetThemes = (() => {
     const shadow = host.attachShadow({mode:"open"});
     const link = document.createElement("link");
     link.rel = "stylesheet";
-    link.href = "/widget-themes.css";
     const frame = document.createElement("div");
     frame.className = "frame";
     frame.hidden = true;
@@ -151,7 +150,8 @@ const WidgetThemes = (() => {
     let lang = document.documentElement.lang;
     let hideTimer, scrollAt = 0, lastTime = 0, lastDuration = 0;
     const silence = [0,0,0,0,0,0];
-    let levels = silence, nextFrame = 0, previous = 0, left = 0, right = 0;
+    let levels = silence;
+    const reels = [];
     const set = (key,value) => frame.style.setProperty(key,value);
     const mini = () => root === card && card.classList.contains("miniCard");
 
@@ -174,8 +174,8 @@ const WidgetThemes = (() => {
       const key = names.indexOf(name);
       if (key === k) return k !== -1;
       clearTimeout(hideTimer);
-      cancelAnimationFrame(nextFrame);
-      nextFrame = 0;
+      for (const reel of reels) reel.cancel();
+      reels.length = 0;
       if (root) WidgetMotion.clear(root);
       if (video && k >= 0) {
         video.classList.remove("movie");
@@ -248,14 +248,18 @@ const WidgetThemes = (() => {
       lastDuration = duration;
       if (!root || frame.hidden || mode === "notice") return;
       const f = duration > 0 ? Math.min(1,seconds/duration) : 0;
-      set("--fraction", f);
-      set("--progress", 100*f+"%");
-      set("--angle", 360*f+"deg");
+      if (k===1) {
+        set("--fraction", f);
+        set("--angle", 360*f+"deg");
+      } else if (k!==3) set("--progress", 100*f+"%");
       for (const el of root.querySelectorAll("[data-counter]")) {
-        el.textContent = Math.floor(seconds/60)+":"+String(Math.floor(seconds%60)).padStart(2,"0");
+        const label = Math.floor(seconds/60)+":"+String(Math.floor(seconds%60)).padStart(2,"0");
+        if (el.textContent !== label) el.textContent = label;
       }
       if (k===3) {
-        full.querySelectorAll(".reel").forEach((el,i) => el.style.setProperty("--radius",Math.sqrt(.255+.735*(i?f:1-f))));
+        if (root===full) full.querySelectorAll(".reel").forEach((el,i) =>
+          el.style.setProperty("--radius",Math.sqrt(.255+.735*(i?f:1-f))));
+        spinReels(f);
       }
       if (fx && playing && performance.now() >= scrollAt) {
         scrollAt = performance.now() + WidgetMotion.marquee(root) + Math.max(15000,(duration || 0)*100);
@@ -274,17 +278,21 @@ const WidgetThemes = (() => {
       drawMeter(root===card ? cardMeter : fullMeter,levels,root===full ? 73 : mini() ? 32 : 144);
     }
 
-    function rotate(now) {
-      nextFrame = 0;
-      if (!fx || !playing || frame.hidden || mode==="notice" || k!==3) return;
-      const dt = Math.min(.08,(now-previous)/1000);
-      previous = now;
-      const f = lastDuration>0 ? Math.min(1,lastTime/lastDuration) : 0;
-      left = (left+dt*72/Math.sqrt(1-.735*f))%360;
-      right = (right+dt*72/Math.sqrt(.255+.735*f))%360;
-      set("--hubA",left+"deg");
-      set("--hubB",right+"deg");
-      nextFrame = requestAnimationFrame(rotate);
+    // At full radius the tape advances 72 degrees per second. The browser
+    // rotates each hub between clock ticks, without restyling the whole card.
+    function spinReels(f) {
+      if (!fx || !playing || frame.hidden || mode==="notice") {
+        for (const reel of reels) if (reel.playState!=="paused") reel.pause();
+        return;
+      }
+      root.querySelectorAll(".reel i,.tapeDeck i").forEach((hub,i) => {
+        const reel = reels[i] ??= hub.animate(
+          [{transform:"rotate(0deg)"},{transform:"rotate(360deg)"}],
+          {duration:5000,iterations:Infinity});
+        if (reel.effect.target!==hub) reel.effect.target=hub;
+        if (reel.playState!=="running") reel.play();
+        reel.updatePlaybackRate(1/Math.sqrt(i ? .255+.735*f : 1-.735*f));
+      });
     }
 
 
@@ -336,6 +344,7 @@ const WidgetThemes = (() => {
         if (mode==="hidden") return;
         mode = "hidden";
         playing = false;
+        if (k===3) spinReels();
         lastTime = lastDuration = 0;
         orderId = current = null;
         if (fx && root) {
@@ -379,6 +388,7 @@ const WidgetThemes = (() => {
       }
       if (k===4) root.classList.toggle("paused",!playing);
       if (state==="notice") {
+        if (k===3) spinReels();
         lights(0,0);
         if (languageChanged && current) updateText(current);
         if (data) order(data, languageChanged);
@@ -398,7 +408,6 @@ const WidgetThemes = (() => {
         if (newTrack || !lastDuration) progress(n?.elapsed || 0,n?.duration || 0);
         else progress(lastTime,lastDuration);
         sound(playing ? levels : silence);
-        if (!nextFrame) rotate(performance.now());
       }
     }
     // Both families use the same host, positioning observer and muted video.
@@ -409,9 +418,12 @@ const WidgetThemes = (() => {
         return true;
       }
       const next = Object.hasOwn(WidgetDesigns.variants,name);
-      if (!!design !== next) {
+      // The island and a suspended host need neither shadow stylesheet.
+      // Keep the loaded family in place for a later return to this scene.
+      const css = next ? "/widget-designs.css" : names.includes(name) ? "/widget-themes.css" : null;
+      if (css && link.getAttribute("href") !== css) {
         frame.style.visibility = "hidden";
-        link.href = next ? "/widget-designs.css" : "/widget-themes.css";
+        link.href = css;
       }
       if (design) {
         design.destroy();

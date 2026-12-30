@@ -13,13 +13,19 @@ fn dock_shows_measurements_only_for_the_current_mixed_song() {
     let mut measured = track(1);
     measured["mix_bpm"] = json!(113);
     measured["mix_key"] = json!("8A");
-    e.lib
-        .apply_mix(&pid, vec![track(2), measured], vec![1, 0], &url, false);
+    e.lib.apply_mix(
+        &pid,
+        vec![track(2), measured],
+        vec![1, 0],
+        Some(crate::store::MixFocus::Playing(url.clone())),
+        false,
+    );
     let current = e.now(true).unwrap();
     assert_eq!(current["mix_bpm"], 113);
     assert_eq!(current["mix_key"], "8A");
     assert!(e.now(false).unwrap().get("mix_key").is_none());
-    e.lib.restore_order(&pid, &url);
+    e.lib
+        .restore_order(&pid, Some(crate::store::MixFocus::Playing(url)));
     assert!(e.now(true).unwrap().get("mix_bpm").is_none());
     assert_eq!(e.now(true).unwrap()["eid"], current["eid"]);
 }
@@ -531,7 +537,7 @@ fn clear_orders_validates_the_entire_snapshot_and_keeps_other_selections() {
     e.orders.back_mut().unwrap().origin = Origin::Test;
     let keep = enqueue(&mut e, 2);
     let selected = e.orders.back().unwrap().clone();
-    e.arm(Mode::Next, selected);
+    e.arm(Mode::Next { passed: None }, selected);
     let target = e.target();
     let rev = e.log_rev;
     for command in [

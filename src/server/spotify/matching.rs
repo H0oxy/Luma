@@ -1,6 +1,6 @@
 //! Match catalogue credits against enabled recording sources.
-use super::{api::Song, text};
-use crate::{music, store};
+use super::{Server, api::Song, text};
+use crate::{engine::Engine, music, store};
 use serde_json::Value;
 
 fn normalized(input: &str) -> String {
@@ -164,21 +164,28 @@ pub(super) fn best(song: &Song, hits: Vec<Value>, route: &Value) -> Option<Value
 }
 
 pub(super) async fn lookup(
+    server: &Server,
     song: Song,
     route: &Value,
-    current: impl Fn() -> bool,
 ) -> Result<Option<Value>, String> {
-    if !current() {
-        return Ok(None);
-    }
+    Engine::while_current(
+        &server.app.inner,
+        |e| Server::current_route(e, route),
+        lookup_song(&song, route),
+    )
+    .await
+    .unwrap_or(Ok(None))
+}
+
+async fn lookup_song(song: &Song, route: &Value) -> Result<Option<Value>, String> {
     let youtube = music::allow("https://youtube.com", route).is_ok();
     let soundcloud = music::fallback::enabled(route);
     let primary = if youtube {
-        search_youtube(&song, route).await
+        search_youtube(song, route).await
     } else {
         Ok(None)
     };
-    if !soundcloud || matches!(primary, Ok(Some(_))) || !current() {
+    if !soundcloud || matches!(primary, Ok(Some(_))) {
         return primary;
     }
     let Some(artist) = song.artists.first() else {
@@ -254,7 +261,7 @@ mod tests {
                 title,
                 seconds: 180.,
             };
-            assert!(lookup(song, &route, || true).await.unwrap().is_none());
+            assert!(lookup_song(&song, &route).await.unwrap().is_none());
         }
     }
 }

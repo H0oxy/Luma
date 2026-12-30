@@ -44,6 +44,10 @@ impl Transport {
         self.release.is_some()
     }
 
+    pub(super) fn starting(&self) -> bool {
+        self.phase == 0 && !self.pausing()
+    }
+
     pub(super) fn limit(&self, n: usize) -> usize {
         self.release.as_ref().map_or(n, |r| n.min(r.left))
     }
@@ -129,8 +133,7 @@ impl Playback {
     }
 
     pub(crate) fn starting(&self) -> bool {
-        let b = self.buffers.lock();
-        b.transport.phase == 0 && !b.transport.pausing()
+        self.buffers.lock().transport.starting()
     }
 
     pub(crate) fn pausing(&self) -> bool {

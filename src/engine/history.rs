@@ -74,7 +74,7 @@ impl Engine {
         if let Err(err) = music::allow(string(&meta, "url"), &self.s) {
             return json!({"error":err.to_string()});
         }
-        let item = match self.manual_entry(meta) {
+        let item = match self.manual_entry(meta, None) {
             Ok(item) => item,
             Err(error) => return error,
         };

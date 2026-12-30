@@ -1,6 +1,8 @@
 //! Скрытое окно для меню и уведомлений Windows. Цикл живёт в отдельном потоке.
 use crate::i18n::text;
+mod overlay;
 use anyhow::{Result, ensure};
+use overlay::Overlay;
 use std::{
     io,
     ptr::{null, null_mut},
@@ -28,9 +30,9 @@ fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
 }
 
-pub fn open_url(url: &str) {
+pub fn open_url(url: &str) -> bool {
     if url.starts_with("https://") || url.starts_with("http://") {
-        unsafe {
+        let result = unsafe {
             ShellExecuteW(
                 null_mut(),
                 w!("open"),
@@ -38,9 +40,11 @@ pub fn open_url(url: &str) {
                 null(),
                 null(),
                 SW_SHOWNORMAL,
-            );
-        }
+            )
+        };
+        return result as isize > 32;
     }
+    false
 }
 
 fn copy(hwnd: HWND, text: &str) {
@@ -196,14 +200,12 @@ impl Tray {
             );
             let restore = RegisterWindowMessageW(w!("TaskbarCreated"));
             SetWindowLongW(hwnd, GWL_USERDATA, restore as i32);
-            tray.update_menu()?;
             Ok(tray)
         }
     }
 
-    // Windows keeps menu strings until explicitly changed. Refresh on open
-    // so the dock can switch languages while the player keeps running.
-    fn update_menu(&self) -> Result<()> {
+    // Rebuild on open so language, hotkey conflicts and checked options are current.
+    fn update_menu(&self, overlay: &Overlay) -> Result<()> {
         let labels = [
             (OPEN, text("Открыть панель", "Open dock")),
             (
@@ -216,29 +218,32 @@ impl Tray {
             ),
             (GUIDE, text("Руководство", "User guide")),
             (0, ""),
-            (EXIT, text("Выход", "Quit")),
         ];
         unsafe {
-            let new = GetMenuItemCount(self.menu) == 0;
-            for (id, label) in labels {
-                let flags = if id == 0 { MF_SEPARATOR } else { MF_STRING };
-                let ok = if new {
-                    AppendMenuW(self.menu, flags, id, wide(label).as_ptr())
-                } else if id != 0 {
-                    ModifyMenuW(
-                        self.menu,
-                        id as u32,
-                        flags | MF_BYCOMMAND,
-                        id,
-                        wide(label).as_ptr(),
-                    )
-                } else {
-                    continue;
-                };
-                ensure!(ok != 0, io::Error::last_os_error());
+            while GetMenuItemCount(self.menu) > 0 {
+                ensure!(
+                    DeleteMenu(self.menu, 0, MF_BYPOSITION) != 0,
+                    io::Error::last_os_error()
+                );
             }
         }
-        Ok(())
+        for (id, label) in labels {
+            overlay::item(self.menu, id, label, false)?;
+        }
+        overlay.menu(self.menu)?;
+        overlay::item(self.menu, 0, "", false)?;
+        overlay::item(self.menu, EXIT, text("Выход", "Quit"), false)
+    }
+
+    fn notify(&self, message: &str) {
+        let mut data = self.data;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO;
+        data.szInfoTitle = field(text("Личный оверлей Luma", "Luma personal overlay"));
+        data.szInfo = field(message);
+        unsafe {
+            Shell_NotifyIconW(NIM_MODIFY, &data);
+        }
     }
 
     fn show(&self, panel: Option<&str>) -> Result<()> {
@@ -269,7 +274,7 @@ impl Tray {
         Ok(())
     }
 
-    fn pump(&self, panel: &str, widget: &str) -> Result<()> {
+    fn pump(&self, panel: &str, widget: &str, overlay: &mut Overlay) -> Result<()> {
         let hwnd = self.data.hWnd;
         let mut msg = MSG::default();
         loop {
@@ -277,6 +282,9 @@ impl Tray {
                 -1 => return Err(io::Error::last_os_error().into()),
                 0 => return Ok(()),
                 _ => {}
+            }
+            if overlay.message(&msg, self) {
+                continue;
             }
             match msg.message {
                 RESTORE if msg.hwnd == hwnd => {
@@ -288,13 +296,23 @@ impl Tray {
                 }
                 ACTION if msg.hwnd == hwnd => {
                     let id = if msg.wParam == 0 {
-                        self.update_menu()?;
+                        if let Err(error) = self.update_menu(overlay) {
+                            // A transient failure allocating a submenu must not stop audio.
+                            crate::log(format!("Tray menu: {error:#}"));
+                            self.notify(text(
+                                "Не удалось открыть меню. Попробуйте ещё раз.",
+                                "Could not open the menu. Please try again.",
+                            ));
+                            continue;
+                        }
                         popup(hwnd, self.menu)
                     } else {
                         msg.wParam
                     };
                     match id {
-                        OPEN => open_url(panel),
+                        OPEN => {
+                            open_url(panel);
+                        }
                         COPY_PANEL => copy(hwnd, panel),
                         COPY_WIDGET => copy(hwnd, widget),
                         GUIDE => {
@@ -302,7 +320,7 @@ impl Tray {
                             open_url(&format!("{base}/guide?lang={}", text("ru", "en")));
                         }
                         EXIT => return Ok(()),
-                        _ => {}
+                        _ => overlay.action(id, self),
                     }
                 }
                 _ => unsafe {
@@ -314,11 +332,29 @@ impl Tray {
     }
 }
 
-pub fn run(base: &str, show_message: bool) -> Result<()> {
+// Isolated tests still register the tray and receive WM_CLOSE.
+// Suppress only the optional startup balloon for an explicit test launch.
+fn startup_notice(
+    panel: &str,
+    enabled: bool,
+    test_launch: bool,
+    mut args: impl Iterator<Item = std::ffi::OsString>,
+) -> Option<&str> {
+    let quiet = test_launch && args.any(|arg| arg == "--test-quiet-tray");
+    (enabled && !quiet).then_some(panel)
+}
+
+pub fn run(base: &str, show_message: bool, player: crate::Shared) -> Result<()> {
     let tray = Tray::new()?;
     let panel = format!("{base}/panel");
-    tray.show(show_message.then_some(&panel))?;
-    tray.pump(&panel, &format!("{base}/widget"))
+    tray.show(startup_notice(
+        &panel,
+        show_message,
+        cfg!(debug_assertions) || std::env::var("LUMA_PORTABLE_TEST").as_deref() == Ok("1"),
+        std::env::args_os().skip(1),
+    ))?;
+    let mut overlay = Overlay::init(&tray, player, Some(base));
+    tray.pump(&panel, &format!("{base}/widget"), &mut overlay)
 }
 
 #[cfg(test)]
@@ -326,7 +362,27 @@ mod tests {
     use super::*;
     use windows_sys::Win32::Graphics::Gdi::*;
 
-    static WINDOW_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(super) static WINDOW_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn only_an_explicit_test_launch_can_suppress_the_startup_balloon() {
+        let notice = |enabled, test_launch, args: &[&str]| {
+            startup_notice(
+                "panel",
+                enabled,
+                test_launch,
+                args.iter().map(std::ffi::OsString::from),
+            )
+        };
+        let flag = &["--test-quiet-tray"];
+        assert_eq!(notice(true, false, &[]), Some("panel"));
+        assert_eq!(notice(true, false, flag), Some("panel"));
+        assert_eq!(notice(true, true, &[]), Some("panel"));
+        assert_eq!(notice(true, true, &["--test-quiet-tray=0"]), Some("panel"));
+        assert_eq!(notice(false, false, &[]), None);
+        assert_eq!(notice(false, true, flag), None);
+        assert_eq!(notice(true, true, flag), None);
+    }
 
     #[test]
     fn embedded_icon_has_transparent_corners_and_moon_above_the_island() {
@@ -370,22 +426,42 @@ mod tests {
     fn menu_and_exit_without_opening_a_browser() {
         let _lock = WINDOW_CLASS.lock().unwrap();
         let tray = Tray::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut overlay = Overlay::new(&tray, crate::App::new(dir.path()).0.inner);
+        tray.update_menu(&overlay).unwrap();
         unsafe {
-            assert_eq!(GetMenuItemCount(tray.menu), 6);
+            assert_eq!(GetMenuItemCount(tray.menu), 10);
             crate::i18n::activate(&serde_json::json!({"language":"en"}));
-            tray.update_menu().unwrap();
+            tray.update_menu(&overlay).unwrap();
             let mut title = [0; 64];
             let n = GetMenuStringW(tray.menu, OPEN as u32, title.as_mut_ptr(), 64, MF_BYCOMMAND);
             assert_eq!(String::from_utf16_lossy(&title[..n as usize]), "Open dock");
             assert_eq!(GetMenuItemID(tray.menu, 3), GUIDE as u32);
-            assert_eq!(GetMenuItemCount(tray.menu), 6);
-            assert_eq!(GetMenuItemID(tray.menu, 5), EXIT as u32);
+            assert_eq!(GetMenuItemCount(tray.menu), 10);
+            assert!(!GetSubMenu(tray.menu, 7).is_null());
+            assert_eq!(GetMenuItemID(tray.menu, 9), EXIT as u32);
             assert_ne!(PostMessageW(tray.data.hWnd, ACTION, EXIT, 0), 0);
         }
-        tray.pump("", "").unwrap();
+        tray.pump("", "", &mut overlay).unwrap();
+        drop(overlay);
         drop(tray);
         // Повторная регистрация проверяет освобождение окна и класса.
         drop(Tray::new().unwrap());
+    }
+
+    #[test]
+    fn a_failed_menu_refresh_keeps_the_player_running() {
+        let _lock = WINDOW_CLASS.lock().unwrap();
+        let mut tray = Tray::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut overlay = Overlay::new(&tray, crate::App::new(dir.path()).0.inner);
+        unsafe {
+            assert_ne!(DestroyMenu(tray.menu), 0);
+            tray.menu = null_mut();
+            assert_ne!(PostMessageW(tray.data.hWnd, ACTION, 0, 0), 0);
+            assert_ne!(PostMessageW(tray.data.hWnd, ACTION, EXIT, 0), 0);
+        }
+        tray.pump("", "", &mut overlay).unwrap();
     }
 
     #[test]
@@ -393,12 +469,14 @@ mod tests {
     fn register_restore_and_close() {
         let _lock = WINDOW_CLASS.lock().unwrap();
         let tray = Tray::new().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let mut overlay = Overlay::new(&tray, crate::App::new(dir.path()).0.inner);
         tray.show(None).unwrap();
         unsafe {
             assert_ne!(PostMessageW(tray.data.hWnd, RESTORE, 0, 0), 0);
             assert_ne!(PostMessageW(tray.data.hWnd, WM_CLOSE, 0, 0), 0);
         }
-        tray.pump("", "").unwrap();
+        tray.pump("", "", &mut overlay).unwrap();
         assert_ne!(unsafe { Shell_NotifyIconW(NIM_MODIFY, &tray.data) }, 0);
     }
 }

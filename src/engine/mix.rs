@@ -66,16 +66,29 @@ impl Mix {
         Some(page)
     }
 
+    pub(super) fn generated(&self, id: u64) -> bool {
+        self.ids.contains(&id)
+    }
+
+    pub(super) fn suspend(&mut self) {
+        // Even a first Jam lookup can be in flight before seeds exist.
+        self.epoch += 1;
+        if !self.seeds.is_empty() {
+            self.cancel.notify_one();
+            self.cancel = Arc::new(Notify::new());
+        }
+    }
+
     pub(super) fn notify(&self) {
         if !self.seeds.is_empty() {
             self.wake.notify_one();
         }
     }
-    pub(super) fn state(&self) -> Value {
+    pub(super) fn state(&self, suspended: bool) -> Value {
         if self.seeds.is_empty() {
             return Value::Null;
         }
-        json!({"title":self.title,"retry":self.retry.is_some(),"epoch":self.epoch})
+        json!({"title":self.title,"suspended":suspended,"retry":self.retry.is_some(),"epoch":self.epoch})
     }
 }
 
@@ -149,6 +162,7 @@ impl Engine {
         tracks: Vec<Value>,
     ) -> Value {
         self.stop_mix();
+        self.resume_queue();
         self.mix.remember(url_key(&page));
         self.mix.source_artist.clone_from(&artist);
         self.mix.add_seed(page, artist);
@@ -199,7 +213,8 @@ impl Engine {
     }
 
     fn next_seed(&mut self) -> Option<(u64, String, String)> {
-        if self.mix.seeds.is_empty()
+        if self.album.is_some()
+            || self.mix.seeds.is_empty()
             || self.orders.len() - self.personal_start() > 5
             || self.paused
             || self.mix.retry.is_some_and(|t| t > Instant::now())
@@ -305,6 +320,36 @@ mod tests {
     }
 
     #[test]
+    fn changing_the_route_twice_cancels_the_old_refill_and_preserves_jam() {
+        let dir = tempfile::tempdir().unwrap();
+        let (app, _) = crate::App::new(dir.path());
+        let mut e = app.inner.lock();
+        e.start_mix(
+            string(&song(0, "A"), "url").into(),
+            "Seed".into(),
+            "a".into(),
+            vec![song(1, "B")],
+        );
+        let (epoch, _, proxy) = e.next_seed().unwrap();
+        let queued = e.orders[0].id;
+        let cancel = e.mix.cancel.clone();
+        let mut notified = Box::pin(cancel.notified());
+        assert!(!notified.as_mut().enable());
+        e.refresh_route();
+        assert_eq!(e.mix.epoch, epoch);
+        e.s["music_proxy"] = json!("http://127.0.0.1:8009");
+        e.refresh_route();
+        e.s["music_proxy"] = json!(proxy);
+        e.refresh_route();
+        assert!(notified.as_mut().enable());
+        let (new_epoch, _, new_proxy) = e.next_seed().unwrap();
+        assert_ne!(new_epoch, epoch);
+        assert_eq!(new_proxy, proxy);
+        assert_eq!(e.orders[0].id, queued);
+        assert!(e.mix.generated(queued));
+    }
+
+    #[test]
     fn solo_pages_progress_and_short_searches_keep_an_alternative_in_rotation() {
         let dir = tempfile::tempdir().unwrap();
         let (app, _) = crate::App::new(dir.path());
@@ -374,7 +419,7 @@ mod tests {
         );
         e.take_next();
         assert!(e.next_seed().is_some());
-        let manual = e.manual_entry(song(40)).unwrap();
+        let manual = e.manual_entry(song(40), None).unwrap();
         e.play_selected(manual);
         e.stop_mix();
         assert!(e.orders.is_empty());

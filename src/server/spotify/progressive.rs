@@ -247,23 +247,24 @@ pub(super) fn launch(
     destination: Destination,
     route: Value,
     mut imports: Vec<Import>,
-    collections: usize,
-    yandex: bool,
+    add: Option<ManualAdd>,
 ) -> Json<Value> {
     let mut jobs = server.spotify.jobs.lock();
     if jobs.front().is_some_and(|j| j.result.is_none()) {
         return busy();
     }
     let key = rand::random::<u64>().to_string();
+    let merge = destination == Destination::Merged;
+    let collections = if merge { 1 } else { imports.len() };
+    let yandex = matches!(imports.first(), Some(Import::Yandex(..)));
     let mut job = Job::new(key.clone(), destination, collections, yandex);
     let single_track = matches!(imports.as_slice(), [Import::Spotify(_,kind,_)] if kind=="track");
     job.progress.direct = matches!(imports.first(), Some(Import::Link(_) | Import::Direct(_)));
     let worker = server.clone();
     let attempt = key.clone();
-    let merge = job.destination == Destination::Merged;
     let task = tokio::spawn(async move {
         if single_track {
-            return single(&worker, &attempt, &route, imports.remove(0)).await;
+            return single(&worker, &attempt, &route, imports.remove(0), add).await;
         }
         let groups = if merge {
             vec![imports]
@@ -337,7 +338,7 @@ async fn execute(
         storage::keep(server, key).await
     } else {
         run(server, key, route, groups, |song| {
-            matching::lookup(song, route, || server.import_settings() == *route)
+            matching::lookup(server, song, route)
         })
         .await
     };
@@ -394,18 +395,20 @@ async fn load_group(
         group = reopen(server, target)?;
     }
     let mut group = group.into_iter();
-    let mut loaded = group
-        .next()
+    let load = |source: Import| async move {
+        crate::engine::Engine::while_current(
+            &server.app.inner,
+            |e| Server::current_route(e, route),
+            source.load(route, target.owner.as_ref()),
+        )
+        .await
         .ok_or_else(changed)?
-        .load(route, target.owner.as_ref())
-        .await?;
+    };
+    let mut loaded = load(group.next().ok_or_else(changed)?).await?;
     if target.destination == Destination::Merged {
         let mut previous: HashSet<_> = loaded.list.songs.iter().map(|s| s.id.clone()).collect();
         for next in group {
-            if server.import_settings() != *route {
-                return Err(changed());
-            }
-            let mut other = next.load(route, target.owner.as_ref()).await?;
+            let mut other = load(next).await?;
             let n = other.list.songs.len();
             other.list.songs.retain(|s| !previous.contains(&s.id));
             previous.extend(other.list.songs.iter().map(|s| s.id.clone()));

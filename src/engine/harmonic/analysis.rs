@@ -16,7 +16,7 @@ const FRAME: usize = RATE / 100;
 // This only schedules enrichment from normal playback. Old measurements
 // remain usable for sorting immediately, even when offline.
 // Versions 3/4 used uncentred pitch windows; remeasure on normal playback.
-const MEASUREMENT_VERSION: u8 = 5;
+pub(super) const MEASUREMENT_VERSION: u8 = 5;
 // A four-bar phrase at 84 BPM needs more than the ten-second key window.
 const EDGE_FRAMES: usize = MAX_SECONDS as usize * (RATE / FRAME);
 
@@ -29,6 +29,10 @@ pub(super) struct Profile {
     pub outro: Option<u16>,
     #[serde(default)]
     pub(super) measurement_version: u8,
+    // Keep the original measured duration when a different or unknown
+    // row length would let repeated reuse accumulate the tolerance.
+    #[serde(skip)]
+    pub(super) source_seconds: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) head: Option<EdgeProfile>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -69,12 +73,11 @@ impl Spectrum {
     fn distance(self, next: Self) -> f32 {
         // Half the squared distance between unit vectors is their cosine
         // distance. Normalize once at measurement, outside the pair loop.
-        let squared: u32 = self
-            .chroma
-            .iter()
-            .zip(next.chroma)
-            .map(|(&a, b)| u32::from(a.abs_diff(b)).pow(2))
-            .sum();
+        let mut squared = 0u32;
+        for i in 0..self.chroma.len() {
+            let d = u32::from(self.chroma[i].abs_diff(next.chroma[i]));
+            squared += d * d;
+        }
         (squared as f32 / (2. * 255. * 255.)).min(1.)
     }
 }
@@ -108,13 +111,31 @@ impl Profile {
         {
             return None;
         }
+        let source_seconds = row["mix_duration"]
+            .as_u64()
+            .unwrap_or_default()
+            .try_into()
+            .ok()?;
+        if !crate::store::same_mix_duration(f64::from(source_seconds), super::duration(row)) {
+            return None;
+        }
         Some(Self {
             bpm,
             key,
             intro,
             outro,
+            source_seconds,
             ..Self::default()
         })
+    }
+
+    pub(super) fn for_duration(mut self, measured: u32, duration: f64) -> Self {
+        self.source_seconds = if measured == duration.round() as u32 {
+            0
+        } else {
+            measured
+        };
+        self
     }
 
     pub fn valid(self) -> bool {
@@ -153,6 +174,11 @@ impl Profile {
 
     pub(super) fn annotate(self, mut track: Value) -> Value {
         if let Some(fields) = track.as_object_mut() {
+            if self.source_seconds > 0 {
+                fields.insert("mix_duration".into(), self.source_seconds.into());
+            } else {
+                fields.remove("mix_duration");
+            }
             for (field, value) in [
                 ("mix_bpm", self.bpm.map(|v| json!(v))),
                 (
@@ -168,6 +194,9 @@ impl Profile {
                     fields.remove(field);
                 }
             }
+        }
+        if self.source_seconds > 0 {
+            crate::store::check_mix_duration(&mut track);
         }
         track
     }
@@ -186,27 +215,24 @@ impl Profile {
         {
             return None;
         }
-        let (grid, _) = outgoing.direct_fit(incoming, Some((a.bpm?, b.bpm?)));
-        Some((self.penalty(next), grid >= 1.))
+        let (grid, _) = outgoing.direct_fit(&incoming, Some((a.bpm?, b.bpm?)));
+        Some((self.penalty(&next), grid >= 1.))
     }
 
-    fn penalty(self, next: Self) -> f32 {
+    fn penalty(&self, next: &Self) -> f32 {
+        self.penalty_with_limit(next, f32::INFINITY)
+    }
+
+    fn penalty_with_limit(&self, next: &Self, limit: f32) -> f32 {
         // Support half/double time. Relative major/minor and adjacent
         // fifths are closer than more distant keys on the Camelot wheel.
-        let pair = self.tail.zip(next.head);
-        let tempo = self
-            .tail
-            .and_then(|e| e.bpm)
-            .or(self.bpm)
-            .zip(next.head.and_then(|e| e.bpm).or(next.bpm));
-        let shape = pair.and_then(|(a, b)| a.shape.zip(b.shape));
-        let transition =
-            preview::penalty(tempo, shape, pair.map_or(0, |(a, b)| a.bass.min(b.bass)));
-        let keys = self
-            .tail
+        let (tail, head) = (self.tail.as_ref(), next.head.as_ref());
+        let pair = tail.zip(head);
+        let shape = pair.and_then(|(a, b)| a.shape.as_ref().zip(b.shape.as_ref()));
+        let keys = tail
             .and_then(|e| e.key)
             .or(self.key)
-            .zip(next.head.and_then(|e| e.key).or(next.key));
+            .zip(head.and_then(|e| e.key).or(next.key));
         let keys = keys.filter(|((a, am), (b, bm))| {
             (1..=12).contains(a)
                 && (1..=12).contains(b)
@@ -249,14 +275,25 @@ impl Profile {
         });
         // A track-wide key can describe the chorus rather than the join.
         // Trust it less when local pitch evidence is available on both sides.
-        let (harmony, contrast) = if let Some((a, b)) = pair
-            && let Some((left, right)) = a.spectrum.zip(b.spectrum)
-        {
-            let weight = if a.key.is_some() && b.key.is_some() {
-                0.8
-            } else {
-                0.5
-            };
+        let spectrum = pair.and_then(|(a, b)| a.spectrum.zip(b.spectrum));
+        let harmony = match (pair, spectrum) {
+            (Some((a, b)), Some(_)) if a.key.is_some() && b.key.is_some() => harmony * 0.8,
+            (_, Some(_)) => harmony * 0.5,
+            _ => harmony,
+        };
+        // Only a supported direct grid can discount these two terms.
+        // Ties retain the earlier candidate. Skip the expensive window
+        // and chroma comparisons when this join cannot win.
+        if harmony + texture >= limit && !shape.is_some_and(|(a, b)| a.steady && b.steady) {
+            return f32::INFINITY;
+        }
+        let tempo = tail
+            .and_then(|e| e.bpm)
+            .or(self.bpm)
+            .zip(head.and_then(|e| e.bpm).or(next.bpm));
+        let transition =
+            preview::penalty(tempo, shape, pair.map_or(0, |(a, b)| a.bass.min(b.bass)));
+        let (harmony, contrast) = if let Some(((a, b), (left, right))) = pair.zip(spectrum) {
             let bright = f32::from(
                 left.brightness
                     .abs_diff(right.brightness)
@@ -266,7 +303,7 @@ impl Profile {
             let low = f32::from(a.bass.abs_diff(b.bass).saturating_sub(15)) / 10.;
             let contrast = 0.13 * bright + 0.10 * low + 0.10 * bright.min(low);
             (
-                harmony * weight + left.distance(right) * 2.4 + bright * 0.11,
+                harmony + left.distance(right) * 2.4 + bright * 0.11,
                 Some(contrast),
             )
         } else {
@@ -274,7 +311,7 @@ impl Profile {
         };
         let mut cost = transition + harmony + texture;
         if let Some(((a, b), (outgoing, incoming))) = pair.zip(shape) {
-            cost += overlap::penalty(&outgoing, &incoming, a.bpm.zip(b.bpm));
+            cost += overlap::penalty(outgoing, incoming, a.bpm.zip(b.bpm));
             let local_clash = distant && a.key.is_some() && b.key.is_some();
             if local_clash {
                 cost += 0.5;
@@ -311,15 +348,27 @@ impl Profile {
     }
 }
 
+#[cfg(test)]
 pub(super) fn arrange(tracks: &[Value], profiles: &[Profile]) -> Option<(Vec<Value>, Vec<usize>)> {
-    arrange_from_slots(tracks, profiles, None)
+    arrange_from_slots(
+        tracks,
+        profiles,
+        &crate::store::track_keys(tracks),
+        None,
+        &|| false,
+    )
 }
 
 pub(super) fn arrange_from_slots(
     tracks: &[Value],
     profiles: &[Profile],
+    keys: &[String],
     original: Option<&[usize]>,
+    stop: &dyn Fn() -> bool,
 ) -> Option<(Vec<Value>, Vec<usize>)> {
+    if stop() {
+        return None;
+    }
     let (mut order, mut unknown): (Vec<_>, Vec<_>) =
         (0..profiles.len()).partition(|&i| profiles[i].useful());
     if order.len() < 2 {
@@ -331,13 +380,185 @@ pub(super) fn arrange_from_slots(
         order[1..].sort_unstable_by_key(|&i| slots[i]);
         unknown.sort_unstable_by_key(|&i| slots[i]);
     }
-    ordering::optimize(&mut order, profiles);
+    let full = order.len() == tracks.len();
+    let rows = &tracks[..profiles.len()];
+    ordering::optimize(&mut order, profiles, full, stop);
+    if stop() {
+        return None;
+    }
+    separate_artists(&mut order, rows, profiles);
+    separate_copies(&mut order, keys, profiles, full);
+    if full {
+        improve_return(&mut order, rows, keys, profiles);
+    }
     order.extend(unknown);
+    // Compare the actual neighbors, before partitioning unmeasured
+    // tracks and after appending them. Older playlists lack row IDs.
+    avoid_new_repeats(&mut order, keys, &tracks[rows.len()..]);
     let rows = order
         .iter()
         .map(|&i| profiles[i].annotate(tracks[i].clone()))
         .collect();
     Some((rows, order))
+}
+
+// The path solver has no right neighbor at the end. On a complete
+// album only, prefer a closer return if neither internal join gets worse.
+// Keep the opening pair, the artist spacing and the recording identities.
+fn improve_return(order: &mut [usize], rows: &[Value], keys: &[String], profiles: &[Profile]) {
+    let &[first, .., prev, a, b] = &*order else {
+        return;
+    };
+    let gap = |i: usize, j: usize| Some(profiles[i].tail?.level.abs_diff(profiles[j].head?.level));
+    let cost = |i: usize, j: usize| profiles[i].penalty(&profiles[j]);
+    if keys[a] == keys[b]
+        || gap(a, first)
+            .zip(gap(b, first))
+            .is_none_or(|(new, old)| new >= old)
+        || cost(a, first) >= cost(b, first)
+    {
+        return;
+    }
+    for (x, y, i, j) in [(prev, b, prev, a), (b, a, a, b)] {
+        if gap(x, y).zip(gap(i, j)).is_none_or(|(new, old)| new > old) || cost(x, y) > cost(i, j) {
+            return;
+        }
+    }
+    for (x, y) in [(prev, b), (a, first)] {
+        let artist = crate::music::variety::artist(&rows[x]);
+        if keys[x] == keys[y]
+            || (!artist.is_empty() && artist == crate::music::variety::artist(&rows[y]))
+        {
+            return;
+        }
+    }
+    let n = order.len();
+    order.swap(n - 2, n - 1);
+}
+
+fn avoid_new_repeats(order: &mut Vec<usize>, keys: &[String], tail: &[Value]) {
+    let n = order.len();
+    let same = |a: &str, b: &str| !a.is_empty() && a == b;
+    // A partial sort joins the untouched tail, never its own opening.
+    // Only the two edges of the tail can gain a new neighbor.
+    let key = |row: &Value| crate::store::url_key(crate::music::string(row, "url"));
+    let outside = tail.first().zip(tail.last()).map(|(a, b)| (key(a), key(b)));
+    let repeats = |path: &[usize]| {
+        let first = &keys[path[0]];
+        let last = &keys[path[n - 1]];
+        let boundary = match &outside {
+            Some((next, prev)) => usize::from(same(last, next)) + usize::from(same(prev, first)),
+            None => usize::from(same(last, first)),
+        };
+        boundary
+            + path
+                .windows(2)
+                .filter(|p| same(&keys[p[0]], &keys[p[1]]))
+                .count()
+    };
+    let count = repeats(order);
+    if count > 0 {
+        let source = (0..n).collect::<Vec<_>>();
+        if count > repeats(&source) {
+            *order = source;
+        }
+    }
+}
+
+// Imports can contain distinct occurrences of one recording. Exchange
+// neighbors only if this removes a repeat, creates none (including the
+// wrap) and preserves both the sum and the worst directed join or better.
+fn separate_copies(order: &mut [usize], keys: &[String], profiles: &[Profile], full: bool) {
+    let n = order.len();
+    if n < 4 {
+        return;
+    }
+    let url = |i: usize| keys[i].as_str();
+    let end = if full { n - 1 } else { n - 2 };
+    for i in 1..end {
+        let [a, b, c, d] = [order[i - 1], order[i], order[i + 1], order[(i + 2) % n]];
+        let (x, y) = (url(b), url(c));
+        if x.is_empty()
+            || y.is_empty()
+            || x == y
+            || (url(a) != x && url(d) != y)
+            || url(a) == y
+            || url(d) == x
+        {
+            continue;
+        }
+        if profiles[b] != profiles[c] {
+            let joints = |left: usize, right: usize| {
+                let costs = [
+                    profiles[a].penalty(&profiles[left]),
+                    profiles[left].penalty(&profiles[right]),
+                    profiles[right].penalty(&profiles[d]),
+                ];
+                (
+                    costs.iter().sum::<f32>(),
+                    costs.into_iter().fold(0., f32::max),
+                )
+            };
+            let (total, peak) = joints(b, c);
+            let (new_total, new_peak) = joints(c, b);
+            if new_total > total || new_peak > peak {
+                continue;
+            }
+        }
+        order.swap(i, i + 1);
+    }
+}
+
+// Only break ties between equivalent measurements. Do not trade a known
+// musical entrance, a quiet tail or a verified pulse for artist variety.
+fn separate_artists(order: &mut [usize], tracks: &[Value], profiles: &[Profile]) {
+    if order.len() < 3 || !tracks.iter().any(|t| t["artist"].is_string()) {
+        return;
+    }
+    // Most measured recordings have no interchangeable neighbor. Skip
+    // artist normalization (including its first-use regex) in that case.
+    if !(1..order.len()).any(|i| {
+        let end = (i + crate::music::variety::WINDOW).min(order.len());
+        order[i + 1..end]
+            .iter()
+            .any(|&j| profiles[order[i]] == profiles[j])
+    }) {
+        return;
+    }
+    let artists: Vec<_> = tracks.iter().map(crate::music::variety::artist).collect();
+    for i in 1..order.len() {
+        let repeated = &artists[order[i]];
+        if repeated.is_empty() || repeated != &artists[order[i - 1]] {
+            continue;
+        }
+        // The last run may have no later alternative. A single backwards
+        // step can separate it without moving the opening track.
+        if i >= 3
+            && profiles[order[i - 2]] == profiles[order[i - 1]]
+            && !artists[order[i - 2]].is_empty()
+            && &artists[order[i - 2]] != repeated
+            && &artists[order[i - 3]] != repeated
+        {
+            order.swap(i - 2, i - 1);
+            continue;
+        }
+        let end = (i + crate::music::variety::WINDOW).min(order.len());
+        for j in i + 1..end {
+            let alternative = &artists[order[j]];
+            if alternative.is_empty()
+                || alternative == repeated
+                || profiles[order[i]] != profiles[order[j]]
+                || (j > i + 1
+                    && (&artists[order[i + 1]] == alternative
+                        || &artists[order[j - 1]] == repeated))
+                || order.get(j + 1).is_some_and(|&n| &artists[n] == repeated)
+            {
+                continue;
+            }
+            order.swap(i, j);
+            break;
+        }
+    }
 }
 
 fn levels(bytes: &[u8]) -> Vec<f32> {
@@ -668,6 +889,7 @@ pub(super) fn measure(first: &[u8], last: Option<&[u8]>, complete: bool) -> Prof
         intro: intro.map(|edge| edge.quiet),
         outro: outro.map(|edge| edge.quiet),
         measurement_version: MEASUREMENT_VERSION,
+        source_seconds: 0,
         head,
         tail,
     }

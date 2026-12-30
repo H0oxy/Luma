@@ -54,6 +54,9 @@ fn estimate(a: &Window, b: &Window) -> f32 {
         let abrupt = step.max((right[3] - previous).abs()) / reference;
         let hole = (0.5 - floor / reference).max(0.);
         best = best.min((abrupt - 0.35).clamp(0., 2.) * 0.55 + 1.4 * hole);
+        if best == 0. {
+            break;
+        }
     }
     rhythm + colour + best
 }
@@ -77,6 +80,9 @@ pub(super) fn penalty(a: &Shape, b: &Shape, bpm: Option<(u32, u32)>) -> f32 {
             let risk = estimate(x, y);
             short.get_or_insert(risk);
             best = best.min(risk);
+            if best == 0. {
+                break;
+            }
         }
     }
     // A longer render may be unavailable on late standby.

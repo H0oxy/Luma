@@ -70,9 +70,10 @@ pub(crate) fn render_preview_with_cues(
         level.prime(&start[..start.len().min(RATE / 100 * FRAME)].to_vec().into());
         advance(level, warmup);
     }
+    let opening = &head[..head_bytes(lookahead).min(head.len())];
     let mut plan = Plan::prepare_timing(
         tail,
-        &head[..head_bytes(lookahead).min(head.len())],
+        opening,
         (budget.min(f64::from(MUSICAL_MAX_SECONDS)) * RATE as f64) as usize,
         length,
         true,
@@ -159,6 +160,7 @@ pub(crate) fn render_preview_with_cues(
             super::strategy::phrase_bass(&mut plan, tail, head, &levels, at);
         }
     }
+    plan.confirm_missed_padding(tail, opening, hints);
     super::strategy::foreground_release(&mut plan, tail, head, &(out.clone(), input.clone()));
     // The late-standby emergency fade can start in silence when only the
     // normal preview was empty. Move that same plain fade to the confirmed

@@ -9,6 +9,10 @@ struct Route {
     active: Option<Playback>,
     reusable: bool,
     seen: [Option<Instant>; 2],
+    clock: clock::EndpointClock,
+    // Only the primary endpoint can carry an unfinished local ramp
+    // across a change of playback. No source frames or clocks follow it.
+    rejoin: Option<[i16; 2]>,
 }
 
 impl Route {
@@ -30,10 +34,16 @@ impl Route {
 
     fn render(&mut self, out: &mut [i16], mirror: bool, timestamp: OutputStreamTimestamp) {
         self.seen[usize::from(mirror)] = Some(Instant::now());
+        if cfg!(windows) && !mirror {
+            self.clock.observe(timestamp, out.len() / 2);
+        }
         if let Some(playback) = &self.active {
-            playback.render_output(out, mirror, timestamp);
+            playback.render_output(out, mirror, timestamp, &mut self.rejoin);
         } else {
             out.fill(0);
+            if !mirror && !out.is_empty() {
+                self.rejoin = Some([0; 2]);
+            }
         }
     }
 
@@ -57,7 +67,23 @@ impl Route {
                     "Stream output disconnected: {error}"
                 ));
             } else {
-                buf.failure = Some(error.to_string());
+                // CPAL 0.18.2 also reports DeviceNotAvailable when there is
+                // no replacement default. That notification has no backend
+                // detail and the old endpoint may still drain.
+                buf.retry_frame = if cfg!(windows)
+                    && error.kind() == ErrorKind::DeviceNotAvailable
+                    && error.message().is_some()
+                    && buf.failure.is_none()
+                {
+                    // Pending can still point at an earlier callback when
+                    // this one returned only silence.
+                    self.seen[0]
+                        .filter(|&seen| buf.last_frame.is_some_and(|last| last >= seen))
+                        .and_then(|seen| self.clock.retry(&buf, seen.elapsed()))
+                } else {
+                    None
+                };
+                buf.failure = Some(error);
             }
             playback.consumed.notify_one();
         }
@@ -143,6 +169,8 @@ impl Devices {
             active: Some(playback.clone()),
             reusable: true,
             seen: [None; 2],
+            clock: Default::default(),
+            rejoin: None,
         }));
         let main = match device(own) {
             Ok(d) => d,
@@ -228,6 +256,86 @@ fn start(route: &Arc<Mutex<Route>>, device: Device, mirror: bool) -> Result<Stre
 mod tests {
     use super::*;
 
+    #[cfg(windows)]
+    fn timed(route: &mut Route, frames: usize, callback: u64, playback: u64) {
+        route.render(
+            &mut vec![0; 2 * frames],
+            false,
+            OutputStreamTimestamp {
+                callback: StreamInstant::from_millis(callback),
+                playback: StreamInstant::from_millis(playback),
+            },
+        );
+    }
+
+    #[cfg(windows)]
+    impl Playback {
+        pub(crate) fn test_device_loss(&self, native: bool) -> anyhow::Error {
+            let mut route = Route {
+                active: Some(self.clone()),
+                reusable: true,
+                seen: [None; 2],
+                clock: Default::default(),
+                rejoin: None,
+            };
+            self.feed_stereo(4_851);
+            timed(&mut route, 4_410, 0, 0);
+            timed(&mut route, 441, 10, 100);
+            let event = if native {
+                DeviceError::with_message(ErrorKind::DeviceNotAvailable, "invalidated")
+            } else {
+                ErrorKind::DeviceNotAvailable.into()
+            };
+            route.error(false, event);
+            Output {
+                playback: self.clone(),
+                devices: None,
+                notice: Box::new(|_| unreachable!()),
+            }
+            .check()
+            .unwrap_err()
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_silent_callback_cannot_replay_a_previous_block() {
+        let (p, out, route) = pair();
+        {
+            let mut b = p.buffers.lock();
+            b.stream_required = false;
+            b.mirror = None;
+        }
+        p.feed_stereo(4_410);
+        let mut r = route.lock();
+        // The second timestamp is slightly earlier than the predicted
+        // end of the first block. The second buffer contains only zeros.
+        timed(&mut r, 4_410, 0, 0);
+        timed(&mut r, 441, 10, 99);
+        r.error(
+            false,
+            DeviceError::with_message(ErrorKind::DeviceNotAvailable, "invalidated"),
+        );
+        let loss = out.check().unwrap_err();
+        assert_eq!(p.local_retry_position(&loss), p.played());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_continuing_route_cancels_the_loss_estimate() {
+        let p = Playback::new();
+        let message = p.test_device_loss(false);
+        assert_eq!(p.local_retry_position(&message), p.played());
+        let p = Playback::new();
+        let loss = p.test_device_loss(true);
+        assert!(p.local_retry_position(&loss) < p.played());
+        let network = anyhow::anyhow!("timeout");
+        assert_eq!(p.local_retry_position(&network), p.played());
+        assert_eq!(p.successor().local_retry_position(&loss), 0.);
+        p.callback(441, false);
+        assert_eq!(p.local_retry_position(&loss), p.played());
+    }
+
     fn pair() -> (Playback, Output, Arc<Mutex<Route>>) {
         let p = Playback::new().successor();
         p.volume(1., 1.);
@@ -237,6 +345,8 @@ mod tests {
             active: Some(p.clone()),
             reusable: true,
             seen: [Some(Instant::now()); 2],
+            clock: Default::default(),
+            rejoin: None,
         }));
         let devices = Devices {
             own: "main".into(),
@@ -263,6 +373,69 @@ mod tests {
             },
         );
         block
+    }
+
+    #[tokio::test]
+    async fn a_switch_recovers_from_the_last_local_frame_without_fading_the_stream() {
+        use super::crossfade::Switch;
+
+        for (gap, refill, phase) in [
+            (44, 0, "direct"),
+            (441, 0, "direct"),
+            (44, 22, "direct"),
+            (44, 0, "idle"),
+            (44, 0, "warmup"),
+            (44, 0, "play"),
+            (0, 0, "direct"),
+        ] {
+            let (p, out, route) = pair();
+            p.buffers.lock().broadcast_stream = true;
+            p.feed_stereo(441);
+            let mut last = [0; 2];
+            for _ in 0..441 + gap {
+                last = render(&route, false);
+            }
+            p.feed_stereo(RATE / 4);
+            for _ in 0..refill {
+                last = render(&route, false);
+            }
+            let fade = p
+                .switch_fade(180, 60., None, Switch::Manual { allow_stream: true }, None)
+                .unwrap();
+            let next = p.successor();
+            next.volume(1., 1.);
+            next.require_stream();
+            next.start_priority(Some(fade));
+            drop(out);
+            assert_eq!(render(&route, true), [0; 2]);
+            if phase == "idle" {
+                last = render(&route, false);
+                assert_eq!(last, [0; 2]);
+            }
+            let _output = Output::open(next.clone(), "main", "side", |e| panic!("{e}")).unwrap();
+            if matches!(phase, "warmup" | "play") {
+                last = render(&route, false);
+                assert_eq!(last, [0; 2]);
+            }
+            if phase == "play" {
+                next.fade_in();
+            }
+            next.feed_stereo(441);
+            let first = render(&route, false);
+            for ch in 0..2 {
+                assert!(last[ch].abs_diff(first[ch]) <= 5, "{last:?} to {first:?}");
+            }
+            assert_eq!(next.audible_seconds(), 0.);
+            let stream = render(&route, true);
+            let expected = if phase == "play" {
+                [0; 2]
+            } else {
+                [12000, -6000]
+            };
+            assert_eq!(stream, expected);
+            assert_eq!(next.audible_seconds(), 1. / RATE as f64);
+            assert_eq!(next.underruns(), (0, 0));
+        }
     }
 
     #[tokio::test]

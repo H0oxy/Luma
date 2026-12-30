@@ -288,6 +288,17 @@ impl Playback {
         });
     }
 
+    // The next join cannot consume the end of the incoming fade or its
+    // gain recovery. Segment starts at the seek, including after a pause.
+    pub(crate) fn free_tail(&self, segment: f64) -> f64 {
+        let b = self.buffers.lock();
+        let Some(f) = b.fade.as_ref().filter(|f| !f.done()) else {
+            return f64::INFINITY;
+        };
+        let occupied = b.frames + (f.frames + f.recovery - f.index) as u64;
+        (segment - occupied as f64 / RATE as f64).max(0.)
+    }
+
     pub(crate) fn has_release(&self) -> bool {
         self.buffers.lock().edges.release > 0
     }

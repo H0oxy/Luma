@@ -1,4 +1,5 @@
 //! FFmpeg processes and the session audio cache.
+use crate::music::proxy::{self, Child, Lease};
 use crate::{
     audio::{self, Output, Playback},
     music::{self, Stream, Track, string},
@@ -17,7 +18,7 @@ use std::{
 use tempfile::TempPath;
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
-    process::{Child, Command},
+    process::Command,
     sync::{OwnedSemaphorePermit, Semaphore, SemaphorePermit, watch},
     time::{sleep, timeout},
 };
@@ -34,7 +35,24 @@ pub(crate) fn reconnect(cmd: &mut Command) {
     cmd.args(["-reconnect", "1", "-reconnect_delay_max", "1"]);
 }
 
-pub(crate) fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) {
+pub(crate) fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64) -> Result<Lease> {
+    remote_input(cmd, stream, proxy, seek, Probe::Normal)
+}
+
+fn remote_input(
+    cmd: &mut Command,
+    stream: &Stream,
+    proxy: &str,
+    seek: f64,
+    probe: Probe,
+) -> Result<Lease> {
+    // Audio, cache copies and optional video all honor the same cooldown.
+    music::youtube_budget::check_stream(stream)?;
+    let lease = if probe == Probe::ProxyAuth {
+        proxy::retry_auth(cmd, proxy, &stream.url)?
+    } else {
+        proxy::attach(cmd, proxy, &stream.url)?
+    };
     cmd.args([
         "-protocol_whitelist",
         "http,https,tls,tcp,crypto,hls,httpproxy",
@@ -44,16 +62,14 @@ pub(crate) fn remote(cmd: &mut Command, stream: &Stream, proxy: &str, seek: f64)
     if !stream.headers.is_empty() {
         cmd.args(["-headers", &stream.headers]);
     }
-    if !proxy.is_empty() {
-        cmd.args(["-http_proxy", proxy]);
-    }
     if seek > 0. {
         cmd.arg("-ss").arg(format!("{seek:.6}"));
     }
     cmd.args(["-i", &stream.url]);
+    Ok(lease)
 }
 
-pub fn clip(track: &Track, seek: f64, auto: bool) -> Option<Child> {
+pub fn clip(video: &Stream, proxy: &str, seek: f64, auto: bool) -> Option<Child> {
     let mut cmd = ffmpeg();
     if auto {
         // The keyframe preroll and MP4 fragments consume part of this burst.
@@ -68,7 +84,7 @@ pub fn clip(track: &Track, seek: f64, auto: bool) -> Option<Child> {
             "1.5",
         ]);
     }
-    remote(&mut cmd, track.video.as_ref()?, &track.proxy, seek);
+    let lease = remote(&mut cmd, video, proxy, seek).ok()?;
     // Keep the preroll from the preceding keyframe for decoding, but mark
     // the requested instant as time zero in the MP4 edit list. The muxer
     // needs the first packet timestamps before writing the movie header.
@@ -92,9 +108,16 @@ pub fn clip(track: &Track, seek: f64, auto: bool) -> Option<Child> {
         "pipe:1",
     ])
     .stdout(Stdio::piped())
-    .stderr(Stdio::null())
-    .spawn()
-    .ok()
+    .stderr(if video.youtube_cdn() {
+        Stdio::piped()
+    } else {
+        Stdio::null()
+    });
+    let mut child = cmd.spawn().ok()?;
+    if let Some(pipe) = child.stderr.take() {
+        tokio::spawn(diagnostics(pipe, true));
+    }
+    Some(Child::new(child, lease))
 }
 
 // FFmpeg logs these diagnostics even after an exact byte-range resume.
@@ -183,15 +206,28 @@ pub struct Prepared {
     claim: Option<Arc<str>>,
 }
 
-async fn diagnostics(pipe: impl AsyncRead + Unpin) -> Result<String> {
-    decoder_errors(BufReader::new(pipe).lines(), |_| true).await
+async fn diagnostics(pipe: impl AsyncRead + Unpin, youtube: bool) -> Result<String> {
+    let mut status = music::youtube_budget::ResponseLog::default();
+    let errors = decoder_errors(BufReader::new(pipe).lines(), |line| {
+        if youtube {
+            status.inspect(line);
+        }
+        true
+    })
+    .await;
+    // Keep draining even when the preload is dropped. A subsequent range
+    // request can be refused after the decoder has emitted usable PCM.
+    if status.throttled() {
+        return Err(music::Issue::RateLimit.into());
+    }
+    errors
 }
 
 // Drain the entire pipe. A repaired transfer can leave many warnings before
 // a real decode failure. Keep one of each for validation and recovery.
 pub(crate) async fn decoder_errors(
     mut lines: tokio::io::Lines<BufReader<impl AsyncRead + Unpin>>,
-    is_error: fn(&str) -> bool,
+    mut is_error: impl FnMut(&str) -> bool,
 ) -> Result<String> {
     let mut warning = String::new();
     let mut fatal = String::new();
@@ -218,16 +254,102 @@ fn fast_probe(url: &str) -> bool {
     })
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Probe {
+    Normal,
+    Fast,
+    ProxyAuth,
+}
+
+fn proxy_reset(message: &str) -> bool {
+    message.lines().any(|line| {
+        line.contains("[httpproxy @")
+            && line.contains("Error reading HTTP response: Error number -10054 occurred")
+    })
+}
+
+fn proxy_failure(child: &Child) -> Option<anyhow::Error> {
+    Some(match child.proxy_failure()? {
+        proxy::Failure::Auth => music::Issue::ProxyAuth.into(),
+        proxy::Failure::ProxyTls => music::Issue::Certificate.into(),
+        proxy::Failure::Timeout => anyhow::Error::from(music::Issue::Proxy).context(crate::i18n::text(
+            "Прокси не ответил вовремя на запрос соединения с аудиосервером.",
+            "The proxy did not answer the audio tunnel request in time.",
+        )),
+        _ => anyhow::Error::from(music::Issue::Proxy).context(crate::i18n::text(
+            "Не удалось открыть аудиопоток через прокси. Проверка в настройках обращается к другому серверу.",
+            "Could not open the audio stream through the proxy. The settings check contacts a different server.",
+        )),
+    })
+}
+
 impl Source {
-    fn input(&self, cmd: &mut Command, stream: &Stream, seek: f64, fast: bool) {
+    // Only classify a failed remote open. A completed decode may have logged
+    // the same TLS warning before recovering with a byte-range request.
+    fn audio_issue(&self, stream: &Stream, error: Option<&str>) -> Option<music::Issue> {
+        use music::Issue;
+        if self.local.is_none()
+            && stream.youtube_cdn()
+            && music::fallback::youtube(string(&self.track.meta, "url"))
+            && error.is_some_and(music::youtube_budget::reports_limit)
+        {
+            return Some(Issue::RateLimit);
+        }
+        if self.local.is_some() || self.track.proxy.is_empty() {
+            return None;
+        }
+        let detail = error.unwrap_or_default().to_ascii_lowercase();
+        if detail.contains("407 proxy authentication required") || detail.contains("http error 407")
+        {
+            return Some(Issue::ProxyAuth);
+        }
+        if detail.contains("certificate verification failed")
+            || detail.contains("certificate verify failed")
+            || detail.contains("certificate is not trusted")
+        {
+            return Some(Issue::Certificate);
+        }
+        if !stream.youtube_cdn() || !music::fallback::youtube(string(&self.track.meta, "url")) {
+            return None;
+        }
+        // A decoder deadline alone does not establish that CONNECT succeeded.
+        if error.is_none() {
+            return Some(Issue::YoutubeAudioWaiting);
+        }
+        // Native HTTP CONNECT can collapse a 407 and other client errors
+        // into the same message. Only an explicit 407 proves an auth failure.
+        if detail.contains("server returned 4xx client error") {
+            return Some(Issue::YoutubeAudioRejected);
+        }
+        if detail.contains("http error ") || detail.contains("server returned ") {
+            return None;
+        }
+        for line in detail.lines().filter(|line| line.starts_with("[tls @")) {
+            if line.contains("io error: error number -138 occurred") || line.contains("timed out") {
+                return Some(Issue::YoutubeAudioTimeout);
+            }
+        }
+        detail
+            .lines()
+            .any(|line| {
+                line.starts_with("[tls @")
+                    && (line.contains("error in the pull function")
+                        || line.ends_with("io error: i/o error")
+                        || line.ends_with("io error: end of file"))
+            })
+            .then_some(Issue::YoutubeAudioTls)
+    }
+
+    fn input(&self, cmd: &mut Command, stream: &Stream, seek: f64, probe: Probe) -> Result<Lease> {
         if let Some(path) = &self.local {
             cmd.args(["-protocol_whitelist", "file"]);
             if seek > 0. {
                 cmd.arg("-ss").arg(format!("{seek:.6}"));
             }
             cmd.arg("-i").arg(&path.path);
+            Ok(None)
         } else {
-            if fast {
+            if probe == Probe::Fast {
                 cmd.args(["-probesize", "32768", "-analyzeduration", "100000"]);
                 if url::Url::parse(&stream.url)
                     .is_ok_and(|url| url.path().to_ascii_lowercase().ends_with(".wav"))
@@ -237,7 +359,7 @@ impl Source {
             }
             reconnect(cmd);
             music::direct::restrict(cmd, &self.track);
-            remote(cmd, stream, &self.track.proxy, seek);
+            remote_input(cmd, stream, &self.track.proxy, seek, probe)
         }
     }
 
@@ -253,7 +375,7 @@ impl Source {
         let _slot = cache.analysis_slot().await;
         let mut cmd = ffmpeg();
         cmd.args(["-filter_threads", "1", "-threads", "1"]);
-        self.input(&mut cmd, &self.track.audio, seek, false);
+        let _lease = self.input(&mut cmd, &self.track.audio, seek, Probe::Normal)?;
         let (channels, rate) = (1, 8000);
         let mut child = cmd
             .args(["-vn", "-sn", "-dn", "-t"])
@@ -279,12 +401,12 @@ impl Source {
         Ok(bytes)
     }
 
-    fn decoder(&self, stream: &Stream, seek: f64, fast: bool) -> Result<Child> {
+    fn decoder(&self, stream: &Stream, seek: f64, probe: Probe) -> Result<Child> {
         let mut cmd = ffmpeg();
         // Each parked decoder otherwise keeps a per-core worker pool for
         // simple stereo conversion, volume and limiting.
         cmd.args(["-filter_threads", "1"]);
-        self.input(&mut cmd, stream, seek, fast);
+        let lease = self.input(&mut cmd, stream, seek, probe)?;
         cmd.arg("-vn");
         if let Some(filter) = audio::filter(self.gain) {
             cmd.args(["-af", &filter]);
@@ -293,10 +415,8 @@ impl Source {
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
-            .context(crate::i18n::text(
-                "не удалось запустить FFmpeg",
-                "could not start FFmpeg",
-            ))
+            .map(|child| Child::new(child, lease))
+            .map_err(|_| music::Issue::Dependency(music::helpers::Tool::Ffmpeg).into())
     }
 
     pub async fn prepare(&self, seek: f64) -> Result<Prepared> {
@@ -312,27 +432,41 @@ impl Source {
             return self.open_stream(&self.track.audio, seek).await;
         }
         self.track
-            .fastest(|stream| self.open_stream(stream, seek))
+            .fastest(None, |stream| self.open_stream(stream, seek))
             .await
     }
 
     async fn open_stream(&self, stream: &Stream, seek: f64) -> Result<Prepared> {
-        let mut fast = self.local.is_none() && seek == 0. && fast_probe(&stream.url);
+        let mut probe = if self.local.is_none() && seek == 0. && fast_probe(&stream.url) {
+            Probe::Fast
+        } else {
+            Probe::Normal
+        };
         loop {
-            let mut child = self.decoder(stream, seek, fast)?;
-            let errors = tokio::spawn(diagnostics(child.stderr.take().unwrap()));
+            let mut child = self.decoder(stream, seek, probe)?;
+            let errors = tokio::spawn(diagnostics(
+                child.stderr.take().unwrap(),
+                self.local.is_none() && stream.youtube_cdn(),
+            ));
             let mut bytes = Vec::with_capacity(16384);
-            let stdout = child.stdout.as_mut().unwrap();
             while bytes.len() < 4 {
-                if timeout(Duration::from_secs(22), stdout.read_buf(&mut bytes))
-                    .await
-                    .context(crate::i18n::text(
-                        "нет данных от FFmpeg",
-                        "no data from FFmpeg",
-                    ))??
-                    == 0
-                {
-                    break;
+                let stdout = child.stdout.as_mut().unwrap();
+                match timeout(Duration::from_secs(22), stdout.read_buf(&mut bytes)).await {
+                    Ok(Ok(0)) => break,
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => return Err(err.into()),
+                    Err(elapsed) => {
+                        if let Some(failure) = proxy_failure(&child) {
+                            return Err(failure);
+                        }
+                        if let Some(issue) = self.audio_issue(stream, None) {
+                            return Err(issue.into());
+                        }
+                        return Err(elapsed).context(crate::i18n::text(
+                            "нет данных от FFmpeg",
+                            "no data from FFmpeg",
+                        ));
+                    }
                 }
             }
             if bytes.len() >= 4 {
@@ -348,18 +482,34 @@ impl Source {
             }
             timeout(Duration::from_secs(5), child.wait()).await??;
             let error = errors.await??;
+            if let Some(failure) = proxy_failure(&child) {
+                return Err(failure);
+            }
+            if let Some(issue) = self.audio_issue(stream, Some(&error)) {
+                return Err(issue.into());
+            }
+            if self.local.is_none() && !self.track.proxy.is_empty() && proxy_reset(&error) {
+                if probe == Probe::ProxyAuth {
+                    return Err(music::Issue::Proxy.into());
+                }
+                probe = Probe::ProxyAuth;
+                continue;
+            }
+            if error.is_empty() && music::helpers::Tool::Ffmpeg.failed_probe() {
+                return Err(music::Issue::Dependency(music::helpers::Tool::Ffmpeg).into());
+            }
             // An extension can lie. Retry a failed probe once with FFmpeg's
             // normal analysis before committing to an output or reporting EOF.
-            if fast
+            if probe == Probe::Fast
                 && !error.contains("HTTP error")
                 && !error.contains("Server returned")
                 && !error.contains("Connection")
                 && !music::connection_lost(&anyhow::anyhow!("{error}"))
             {
-                fast = false;
+                probe = Probe::Normal;
                 continue;
             }
-            if self.local.is_none() && stream.url.contains("googlevideo.com") {
+            if self.local.is_none() && stream.youtube_cdn() {
                 return Err(anyhow::anyhow!("{error}")).context(
                     crate::i18n::text(
                         "YouTube не отдаёт звук. Проверьте, что googlevideo.com и youtube.com идут через один маршрут или VPN",
@@ -675,6 +825,9 @@ impl Prepared {
             };
             self = copy;
         };
+        // The last partial device block is ordinary padding even if the
+        // engine still needs to confirm duration or plan the handoff.
+        out.end_input();
         if let Err(error) = stream {
             out.finish().await?;
             return Err(error);
@@ -778,7 +931,7 @@ impl Drop for Standby {
 
 impl Standby {
     fn spawn(source: Source, seek: f64, openings: Arc<Semaphore>, delay: Option<Duration>) -> Self {
-        let (promote, start) = tokio::sync::oneshot::channel();
+        let (promote, mut start) = tokio::sync::oneshot::channel();
         Self {
             source: source.clone(),
             created: std::time::Instant::now(),
@@ -787,10 +940,13 @@ impl Standby {
             task: tokio::spawn(async move {
                 // A manual selection bypasses both the grace period for a
                 // finishing download and the limit on speculative opens.
-                let _opening = if let Some(delay) = delay {
+                let opening = if let Some(delay) = delay {
                     tokio::select! {
                         biased;
-                        _ = start => None,
+                        claimed = &mut start => {
+                            claimed?;
+                            None
+                        },
                         slot = async {
                             tokio::time::sleep(delay).await;
                             openings.acquire().await
@@ -799,8 +955,21 @@ impl Standby {
                 } else {
                     None
                 };
-                source.prepare(seek).await
+                if opening.is_some() && source.track.audio.youtube_cdn() {
+                    source
+                        .track
+                        .fastest(Some(start), |stream| source.open_stream(stream, seek))
+                        .await
+                } else {
+                    source.prepare(seek).await
+                }
             }),
+        }
+    }
+
+    fn promote(&mut self) {
+        if let Some(send) = self.promote.take() {
+            let _ = send.send(());
         }
     }
 
@@ -878,7 +1047,7 @@ impl Data {
             let draining = index == 0 && next.draining;
             if let Some(mut pending) = old.remove(&next.key).filter(|p| p.matches(&source, seek)) {
                 if draining {
-                    drop(pending.promote.take());
+                    pending.promote();
                 }
                 self.decoders.insert(next.key.clone(), pending);
                 continue;
@@ -1058,7 +1227,7 @@ impl Cache {
                 .filter(|p| p.matches(source, seek) && (p.task.is_finished() || !p.check_stream()))
         };
         if let Some(mut pending) = pending {
-            drop(pending.promote.take());
+            pending.promote();
             if let Ok(Ok(mut ready)) = (&mut pending.task).await
                 && (!pending.check_stream() || ready.still_readable().await)
             {
@@ -1259,7 +1428,9 @@ async fn download(cache: &Cache, t: &Track, expected: f64) -> Result<(CacheFile,
     // which actually supplied PCM if the song has already started.
     let (first, other) = t.streams();
     let result = download_stream(cache, t, first, expected).await;
-    if result.is_err()
+    if result
+        .as_ref()
+        .is_err_and(|e| !music::youtube_budget::is_limited(e))
         && let Some(stream) = other
     {
         return download_stream(cache, t, stream, expected).await;
@@ -1301,50 +1472,85 @@ async fn download_stream(
         cue_index: Default::default(),
     };
     let mut file = tokio::fs::File::from_std(file);
-    let mut cmd = ffmpeg();
-    cmd.args(["-progress", "pipe:2", "-stats_period", "5"]);
-    reconnect(&mut cmd);
-    music::direct::restrict(&mut cmd, t);
-    remote(&mut cmd, stream, &t.proxy, 0.);
-    // FFmpeg's -fs can overshoot and still return success on a partial file.
-    // Reserve bytes before every write, keeping stderr drained concurrently.
-    let mut child = cmd
-        .args(["-vn", "-c:a", "copy", "-f", "matroska", "pipe:1"])
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()?;
-    let mut audio = child.stdout.take().unwrap();
-    let stderr = child.stderr.take().unwrap();
-    let save = async {
-        let mut chunk = vec![0u8; 64 * 1024];
-        loop {
-            let limit = chunk.len().min(FILE_BYTES - entry.bytes.num_permits() + 1);
-            let n = read_cache_block(&mut audio, &mut chunk[..limit]).await?;
-            if n == 0 {
-                break;
+    let mut probe = Probe::Normal;
+    loop {
+        let mut cmd = ffmpeg();
+        cmd.args(["-progress", "pipe:2", "-stats_period", "5"]);
+        reconnect(&mut cmd);
+        music::direct::restrict(&mut cmd, t);
+        let lease = remote_input(&mut cmd, stream, &t.proxy, 0., probe)?;
+        // FFmpeg's -fs can overshoot and still return success on a partial file.
+        // Reserve bytes before every write, keeping stderr drained concurrently.
+        let child = cmd
+            .args(["-vn", "-c:a", "copy", "-f", "matroska", "pipe:1"])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()?;
+        let mut child = Child::new(child, lease);
+        let mut audio = child.stdout.take().unwrap();
+        let stderr = child.stderr.take().unwrap();
+        let save = async {
+            let mut chunk = vec![0u8; 64 * 1024];
+            loop {
+                let limit = chunk.len().min(FILE_BYTES - entry.bytes.num_permits() + 1);
+                let n = read_cache_block(&mut audio, &mut chunk[..limit]).await?;
+                if n == 0 {
+                    break;
+                }
+                ensure!(
+                    entry.bytes.num_permits() + n <= FILE_BYTES,
+                    crate::i18n::text(
+                        "файл превышает лимит кэша",
+                        "file exceeds the cache size limit"
+                    )
+                );
+                entry.bytes.merge(cache.reserve(n)?);
+                file.write_all(&chunk[..n]).await?;
+                if n < limit {
+                    break;
+                }
             }
-            ensure!(
-                entry.bytes.num_permits() + n <= FILE_BYTES,
-                crate::i18n::text(
-                    "файл превышает лимит кэша",
-                    "file exceeds the cache size limit"
-                )
-            );
-            entry.bytes.merge(cache.reserve(n)?);
-            file.write_all(&chunk[..n]).await?;
-            if n < limit {
-                break;
-            }
-        }
-        file.flush().await?;
-        Ok::<_, anyhow::Error>(child.wait().await?)
-    };
-    let (status, (seconds, warning)) = tokio::try_join!(save, download_duration(stderr))?;
-    validate(status.success(), &warning, 0., seconds, expected)?;
-    Ok((entry, seconds))
+            file.flush().await?;
+            Ok::<_, anyhow::Error>(child.wait().await?)
+        };
+        let (status, (seconds, warning)) =
+            match tokio::try_join!(save, cache_progress(stderr, stream.youtube_cdn())) {
+                Ok(done) => done,
+                Err(error) => {
+                    if let Some(failure) = proxy_failure(&child) {
+                        return Err(failure);
+                    }
+                    // Never append a second response to a partially written cache file.
+                    if probe == Probe::Normal
+                        && !t.proxy.is_empty()
+                        && entry.bytes.num_permits() == 0
+                        && proxy_reset(&error.to_string())
+                    {
+                        probe = Probe::ProxyAuth;
+                        continue;
+                    }
+                    return Err(error);
+                }
+            };
+        validate(status.success(), &warning, 0., seconds, expected)?;
+        return Ok((entry, seconds));
+    }
 }
 
-async fn download_duration(stderr: impl AsyncRead + Unpin) -> Result<(f64, String)> {
+// Cancelling the writer drops the child, but a split Retry-After can
+// already be in the stderr pipe. Drain that pipe without keeping a file,
+// decoder or proxy lease alive, just as on the playback path.
+fn cache_progress(
+    stderr: impl AsyncRead + Unpin + Send + 'static,
+    youtube: bool,
+) -> impl Future<Output = Result<(f64, String)>> {
+    let reader = tokio::spawn(download_duration(stderr, youtube));
+    async move { reader.await? }
+}
+
+async fn download_duration(stderr: impl AsyncRead + Unpin, youtube: bool) -> Result<(f64, String)> {
+    let mut response = music::youtube_budget::ResponseLog::default();
+    let mut failure = None;
     let mut warning = String::new();
     let mut lines = BufReader::new(stderr).lines();
     let mut seconds = 0.;
@@ -1359,16 +1565,32 @@ async fn download_duration(stderr: impl AsyncRead + Unpin) -> Result<(f64, Strin
                 _,
             )) => (),
             _ if line.trim().is_empty() => (),
-            _ if transfer_warning(&line) => warning = music::sanitize(&line),
             _ => {
-                let fatal = music::sanitize(&line);
-                bail!(crate::tr!(
-                    "ошибка FFmpeg: {}",
-                    "FFmpeg error: {}",
-                    format!("{warning}\n{fatal}").trim()
-                ))
+                // A separate Retry-After can follow the first fatal line.
+                if youtube {
+                    response.inspect(&line);
+                }
+                if transfer_warning(&line) {
+                    warning = music::sanitize(&line);
+                } else if failure.is_none() {
+                    let fatal = music::sanitize(&line);
+                    failure = Some(crate::tr!(
+                        "ошибка FFmpeg: {}",
+                        "FFmpeg error: {}",
+                        format!("{warning}\n{fatal}").trim()
+                    ));
+                    if !youtube {
+                        break;
+                    }
+                }
             }
         }
+    }
+    if response.throttled() {
+        return Err(music::Issue::RateLimit.into());
+    }
+    if let Some(message) = failure {
+        bail!(message);
     }
     Ok((seconds, warning))
 }
@@ -1436,6 +1658,247 @@ mod tests {
             video: None,
             proxy: String::new(),
         })
+    }
+
+    #[tokio::test]
+    #[ignore = "Isolated mock of a late CDN response during a prepared decode"]
+    async fn delayed_provider_limit_stops_new_opens_after_the_first_pcm_block() {
+        use music::youtube_budget::{blocked_until, is_limited};
+        let lines = b"decoder diagnostic\n[https @ 0022] HTTP error 429 Too Many Requests\nRetry-After: 150\n[https @ 0022] Server returned 429\n";
+        diagnostics(&lines[..], false).await.unwrap();
+        assert!(blocked_until().is_none());
+        let before = std::time::Instant::now();
+        let err = diagnostics(&lines[..], true).await.unwrap_err();
+        assert!(is_limited(&err) && !music::can_retry(&err));
+        assert!(blocked_until().unwrap() >= before + Duration::from_secs(150));
+        let stream = Stream {
+            url: "https://fixture.googlevideo.com/video".into(),
+            headers: String::new(),
+        };
+        assert!(remote(&mut ffmpeg(), &stream, "", 0.).is_err_and(|e| is_limited(&e)));
+        music::youtube_budget::reset_for_fixture();
+        for code in [429, 503] {
+            use tokio::io::AsyncWriteExt;
+            // Keep the pipe open and cancel the consumer before EOF.
+            let (mut writer, reader) = tokio::io::duplex(128);
+            let start = std::time::Instant::now();
+            let refusal = format!("HTTP Error {code}\nRetry-After: 150\n");
+            writer.write_all(refusal.as_bytes()).await.unwrap();
+            let mut download = Box::pin(download_duration(reader, true));
+            assert!(futures_util::poll!(&mut download).is_pending());
+            assert!(blocked_until().unwrap() >= start + Duration::from_secs(150));
+            drop(download);
+            assert!(blocked_until().unwrap() >= start + Duration::from_secs(150));
+            music::youtube_budget::reset_for_fixture();
+            // The writer is cancelled before the diagnostic task has had
+            // another turn to read the header. EOF drains only the pipe.
+            let (mut writer, reader) = tokio::io::duplex(128);
+            let start = std::time::Instant::now();
+            let progress = cache_progress(reader, true);
+            writer
+                .write_all(format!("HTTP Error {code}\n").as_bytes())
+                .await
+                .unwrap();
+            tokio::task::yield_now().await;
+            writer.write_all(b"Retry-After: 180\n").await.unwrap();
+            drop(progress);
+            writer.shutdown().await.unwrap();
+            let mut end = [0];
+            assert_eq!(
+                timeout(Duration::from_secs(1), writer.read(&mut end))
+                    .await
+                    .unwrap()
+                    .unwrap(),
+                0
+            );
+            assert!(blocked_until().unwrap() >= start + Duration::from_secs(180));
+            music::youtube_budget::reset_for_fixture();
+
+            let progress =
+                format!("out_time_us=1000000\nHTTP Error {code}\nRetry-After: 150\nprogress=end\n");
+            let err = download_duration(progress.as_bytes(), false)
+                .await
+                .unwrap_err();
+            assert!(!is_limited(&err) && blocked_until().is_none());
+            let start = std::time::Instant::now();
+            let err = download_duration(progress.as_bytes(), true)
+                .await
+                .unwrap_err();
+            assert!(is_limited(&err));
+            assert!(blocked_until().unwrap() >= start + Duration::from_secs(150));
+            music::youtube_budget::reset_for_fixture();
+        }
+    }
+
+    #[tokio::test]
+    async fn youtube_audio_errors_require_a_matching_source_and_route() {
+        use music::Issue::*;
+        let mut t = track(
+            "https://a.googlevideo.com/videoplayback?sig=private-test".into(),
+            60,
+        );
+        let track = Arc::get_mut(&mut t).unwrap();
+        track.meta["url"] = json!("https://youtu.be/abcdef12345");
+        track.proxy = "http://example:dummy@127.0.0.1:8080".into();
+        let mut source = Source {
+            track: t,
+            local: None,
+            gain: 0.,
+            expected: 60.,
+        };
+        let tls = "[tls @ 0011] Error in the pull function.";
+        let lines = format!(
+            "{tls}\n[tls @ 0011] IO error: Error number -138 occurred\n[in#0 @ 0022] Error opening input: https://a.googlevideo.com/?sig=private-test\n"
+        );
+        let message = diagnostics(lines.as_bytes(), false).await.unwrap();
+        assert!(!message.contains("private-test"));
+        let closed = format!(
+            "[httpproxy @ 0011] Stream ends prematurely at 1905, should be 18446744073709551615\n{tls}\n[tls @ 0011] IO error: I/O error\n"
+        );
+        let closed = diagnostics(closed.as_bytes(), false).await.unwrap();
+        let refused = format!("{tls}\n[https @ 0022] HTTP error 403 Forbidden");
+        let stream = source.track.audio.clone();
+        for (detail, issue) in [
+            (Some(message.as_str()), Some(YoutubeAudioTimeout)),
+            (None, Some(YoutubeAudioWaiting)),
+            (Some(tls), Some(YoutubeAudioTls)),
+            (Some(closed.as_str()), Some(YoutubeAudioTls)),
+            (
+                Some("[tls @ 0011] Certificate verification failed"),
+                Some(Certificate),
+            ),
+            (
+                Some("[httpproxy @ 0011] HTTP error 407 Proxy Authentication Required"),
+                Some(ProxyAuth),
+            ),
+            (
+                Some(
+                    "[httpproxy @ 0011] Error reading HTTP response: Error number -10054 occurred",
+                ),
+                None,
+            ),
+            (Some("[https @ 0022] HTTP error 403 Forbidden"), None),
+            (Some(refused.as_str()), None),
+            (
+                Some("[https @ 0022] HTTP error 429 Too Many Requests"),
+                Some(RateLimit),
+            ),
+            (
+                Some("[in#0 @ 0022] Server returned 4XX Client Error"),
+                Some(YoutubeAudioRejected),
+            ),
+            (
+                Some("[opus @ 0022] Invalid data found when processing input"),
+                None,
+            ),
+        ] {
+            assert_eq!(source.audio_issue(&stream, detail), issue);
+            if let Some(issue) = issue {
+                assert!(
+                    !issue.message().contains("dummy") && !issue.message().contains("private-test")
+                );
+            }
+        }
+        for host in [
+            "googlevideo.com.example.org",
+            "notgooglevideo.com",
+            "example.org/googlevideo.com",
+            "example.org/?url=googlevideo.com",
+        ] {
+            let other = Stream {
+                url: format!("https://{host}"),
+                headers: String::new(),
+            };
+            assert_eq!(source.audio_issue(&other, Some(tls)), None);
+        }
+        let track = Arc::get_mut(&mut source.track).unwrap();
+        track.meta["url"] = json!("https://example.test/other");
+        assert_eq!(source.audio_issue(&stream, Some(tls)), None);
+        let track = Arc::get_mut(&mut source.track).unwrap();
+        track.meta["url"] = json!("https://youtu.be/abcdef12345");
+        track.proxy.clear();
+        assert_eq!(source.audio_issue(&stream, Some(tls)), None);
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "Runs the bundled FFmpeg against a loopback proxy which resets CONNECT"]
+    async fn proxy_reset_before_pcm_makes_one_authenticated_attempt_and_holds_on_failure() {
+        use tokio::net::TcpListener;
+        let proxy = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let bait = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let target = bait.local_addr().unwrap();
+        let mut track = track(format!("https://{target}/test.wav"), 1);
+        Arc::get_mut(&mut track).unwrap().proxy =
+            format!("http://demo:test@{}", proxy.local_addr().unwrap());
+        let source = Source {
+            track,
+            local: None,
+            gain: 0.,
+            expected: 1.,
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let cache = Cache::new(dir.path());
+        for (background, rejected) in [(false, false), (false, true), (true, false), (true, true)] {
+            let serve = async {
+                for auth in [false, true] {
+                    let (mut client, _) = proxy.accept().await.unwrap();
+                    let mut request = Vec::new();
+                    while !request.ends_with(b"\r\n\r\n") {
+                        assert!(
+                            request.len() < 8192
+                                && client.read_buf(&mut request).await.unwrap() > 0
+                        );
+                    }
+                    let data = String::from_utf8(request).unwrap();
+                    assert!(data.starts_with(&format!("CONNECT {target} HTTP/")));
+                    assert_eq!(
+                        data.contains("Proxy-Authorization: Basic ZGVtbzp0ZXN0"),
+                        auth
+                    );
+                    if auth && rejected {
+                        client.write_all(b"HTTP/1.1 407 Proxy Authentication Required\r\nX-Private: dummy-secret\r\nConnection: close\r\nContent-Length: 0\r\n\r\n").await.unwrap();
+                    } else {
+                        client.set_zero_linger().unwrap();
+                    }
+                }
+            };
+            let open = async {
+                if background {
+                    download(&cache, &source.track, 1.).await.map(|_| ())
+                } else {
+                    source.prepare(0.).await.map(|_| ())
+                }
+            };
+            let (result, ()) = timeout(Duration::from_secs(8), async { tokio::join!(open, serve) })
+                .await
+                .unwrap();
+            let err = result.unwrap_err();
+            assert_eq!(
+                err.downcast_ref::<music::Issue>(),
+                Some(&if rejected {
+                    music::Issue::ProxyAuth
+                } else {
+                    music::Issue::Proxy
+                })
+            );
+            assert!(
+                !music::can_retry(&err)
+                    && !music::connection_lost(&err)
+                    && music::setup_failure(&err)
+            );
+            assert!(!format!("{err:#}").contains("dummy-secret"));
+            assert!(
+                timeout(Duration::from_millis(60), proxy.accept())
+                    .await
+                    .is_err()
+            );
+            assert!(
+                timeout(Duration::from_millis(60), bait.accept())
+                    .await
+                    .is_err()
+            );
+        }
     }
 
     #[tokio::test]
@@ -1685,9 +2148,9 @@ mod tests {
     #[tokio::test]
     async fn progress_does_not_hide_decoder_failures() {
         let report = b"out_time_us=2000000\nprogress=end\n";
-        assert_eq!(download_duration(&report[..]).await.unwrap().0, 2.);
+        assert_eq!(download_duration(&report[..], false).await.unwrap().0, 2.);
         let error = b"decoder error\nout_time_us=2000000\nprogress=end\n";
-        assert!(download_duration(&error[..]).await.is_err());
+        assert!(download_duration(&error[..], false).await.is_err());
     }
 
     #[tokio::test]
@@ -1883,8 +2346,8 @@ mod tests {
             .spawn()
             .unwrap();
         let pcm = Prepared {
-            errors: tokio::spawn(diagnostics(child.stderr.take().unwrap())),
-            child,
+            errors: tokio::spawn(diagnostics(child.stderr.take().unwrap(), false)),
+            child: Child::new(child, None),
             bytes: vec![0; 16384],
             seek: 0.,
             expected: 1.,
@@ -2021,11 +2484,13 @@ mod tests {
             "{}[in#0/matroska,webm @ 456] Read error\n",
             format!("{line}\n").repeat(250)
         );
-        let message = diagnostics(fatal.as_bytes()).await.unwrap();
+        let message = diagnostics(fatal.as_bytes(), false).await.unwrap();
         assert!(message.contains("Read error"));
         let err = validate(true, &message, 0., 135., 135.).unwrap_err();
         assert!(music::connection_lost(&err));
-        let err = download_duration(fatal.as_bytes()).await.unwrap_err();
+        let err = download_duration(fatal.as_bytes(), false)
+            .await
+            .unwrap_err();
         assert!(music::connection_lost(&err));
         let probe = "[info] Duration\n[https @ 123] [error] Stream ends prematurely at 1\n[error] Read error\n";
         let tagged = decoder_errors(BufReader::new(probe.as_bytes()).lines(), |l| {

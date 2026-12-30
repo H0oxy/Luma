@@ -225,7 +225,7 @@ fn a_fading_four_bar_exit_prefers_a_steady_entrance_with_similar_tone() {
         ..Profile::default()
     };
     let score = |head| {
-        from.penalty(Profile {
+        from.penalty(&Profile {
             bpm: entry.bpm,
             head: Some(head),
             ..Profile::default()
@@ -263,8 +263,8 @@ fn old_profiles_remain_usable_and_can_be_enriched_on_playback() {
     let old: Profile = serde_json::from_value(saved).unwrap();
     assert!(old.valid_values());
     assert!(!old.detailed());
-    assert_eq!(old.penalty(fresh), old.penalty(old));
-    assert_eq!(fresh.penalty(old), old.penalty(old));
+    assert_eq!(old.penalty(&fresh), old.penalty(&old));
+    assert_eq!(fresh.penalty(&old), old.penalty(&old));
     assert!(fresh.annotate(json!({})).get("spectrum").is_none());
 }
 
@@ -290,7 +290,7 @@ fn track_tempo_only_breaks_ties_when_a_local_pulse_is_uncertain() {
         bpm: Some(150),
         ..a
     };
-    assert_eq!(a.penalty(a), a.penalty(b));
+    assert_eq!(a.penalty(&a), a.penalty(&b));
     let mut tentative = a;
     tentative
         .tail
@@ -300,7 +300,7 @@ fn track_tempo_only_breaks_ties_when_a_local_pulse_is_uncertain() {
         .as_mut()
         .unwrap()
         .steady = false;
-    assert!(tentative.penalty(a) < tentative.penalty(b));
+    assert!(tentative.penalty(&a) < tentative.penalty(&b));
 }
 
 #[test]
@@ -335,7 +335,7 @@ fn matching_subdivision_wins_over_the_same_tempo_and_average_spectrum() {
         ..Default::default()
     };
     let profiles = [row(10), row(35), row(10)];
-    assert!(profiles[0].penalty(profiles[2]) < profiles[0].penalty(profiles[1]));
+    assert!(profiles[0].penalty(&profiles[2]) < profiles[0].penalty(&profiles[1]));
     // The full order should also improve. Give both successors their own
     // outgoing pattern so the mismatched incoming part can go last.
     let mut profiles = profiles;
@@ -353,7 +353,7 @@ fn matching_subdivision_wins_over_the_same_tempo_and_average_spectrum() {
     }
     let old: [Profile; 3] = serde_json::from_value(previous).unwrap();
     assert!(old.iter().all(|p| p.valid_values() && !p.detailed()));
-    assert_eq!(old[0].penalty(old[1]), old[0].penalty(old[2]));
+    assert_eq!(old[0].penalty(&old[1]), old[0].penalty(&old[2]));
     assert_eq!(arrange(&tracks, &old).unwrap().1, [0, 1, 2]);
 }
 
@@ -392,5 +392,5 @@ fn invalid_camelot_key_is_treated_as_unknown_in_pair_scoring() {
         key: Some((1, 'A')),
         ..Profile::default()
     };
-    assert_eq!(invalid.penalty(next), Profile::default().penalty(next));
+    assert_eq!(invalid.penalty(&next), Profile::default().penalty(&next));
 }

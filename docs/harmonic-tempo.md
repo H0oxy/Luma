@@ -143,3 +143,30 @@ tests keep unrelated pulses on opposite ends separate. The persistence
 test `cached_tempo_is_usable_until_one_complete_playback_upgrades_it`
 loads an earlier row, completes a playback and verifies the updated
 measurement after a second restart.
+
+## Uncertain half-time exchanges
+
+An eight-beat window lasts six seconds at 80 BPM and three seconds at
+160 BPM. Two steady grids let the orderer compare eight beats of the
+slower side with sixteen of the faster one. A replacement tempo can be
+supported by attacks without establishing which window to trust.
+
+Previously, the ordinary short-window preference still applied in the
+uncertain case. With a quiet slow edge at 20% of its sustained level,
+a fast edge with 20% and 100% in its two windows cost 3.301. Swapping
+the fast observations cost only 0.695. The apparent advantage came
+from the three-second window even when the six-second window predicted
+a simultaneous dip.
+
+When the faster window choice reverses the sign of the handoff score
+and either predicts an energy dip, use just the dip seen in both.
+An estimate shared by both windows still counts against a transition.
+Other rows retain their existing timing and energy evidence. This
+uses the same half-power midpoint estimate and score weights. It
+does not change playback, seek positions or the saved profile version.
+
+The regression covers both directions, one or both uncertain grids,
+agreement between windows and a second example with a 40% slow edge.
+At 50% and 87% on the faster side, both windows predict a dip. Their
+order must not turn it into a bonus. See the [complete sequence
+checks](album-transitions.md#weak-pulse-comparison).

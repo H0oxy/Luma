@@ -48,10 +48,10 @@ pub async fn related(page: &str, proxy: &str) -> Result<Vec<Value>> {
     ];
     // Leave time for the server to return the first batch before its timeout.
     let deadline = Instant::now() + Duration::from_secs(30);
-    collect(page, deadline, |url| async move {
+    let fetch = collect(page, deadline, |url| async move {
         extract(&url, proxy, &options).await
-    })
-    .await
+    });
+    super::youtube_budget::related(page, proxy, std::pin::pin!(fetch)).await
 }
 
 async fn collect<F: Future<Output = Result<Value>> + Send>(

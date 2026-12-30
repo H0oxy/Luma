@@ -21,6 +21,7 @@ impl Playback {
                 callback: StreamInstant::from_millis(0),
                 playback: StreamInstant::from_millis(10),
             },
+            &mut None,
         );
         out
     }

@@ -29,7 +29,7 @@ struct Pair {
 }
 
 impl Pair {
-    fn select(e: &Engine, d: &Value) -> Option<Self> {
+    fn rows<'a>(e: &'a Engine, d: &Value) -> Option<[&'a Value; 2]> {
         let playlist = e.lib.get(d["pid"].as_str()?)?;
         if !playlist.smart_mix() || playlist.tracks.len() < 2 {
             return None;
@@ -44,6 +44,21 @@ impl Pair {
         {
             return None;
         }
+        Some([from, to])
+    }
+
+    fn current(&self, e: &Engine, d: &Value) -> bool {
+        // The player wakes on unrelated events too. Avoid cloning rows,
+        // reloading edge hints and copying a large blacklist on every wake.
+        Self::rows(e, d) == Some([&self.rows[0], &self.rows[1]])
+            && Server::current_route(e, &self.settings)
+            && ["normalize", "crossfade_gapless", "blacklist"]
+                .iter()
+                .all(|key| self.settings[*key] == e.s[*key])
+    }
+
+    fn select(e: &Engine, d: &Value) -> Option<Self> {
+        let [from, to] = Self::rows(e, d)?;
         let mut settings = Server::route(e);
         settings["normalize"] = e.s["normalize"].clone();
         settings["crossfade_gapless"] = e.s["crossfade_gapless"].clone();
@@ -144,6 +159,10 @@ impl Default for Previews {
 }
 
 impl Previews {
+    pub(super) fn cancel_pending(&self) {
+        self.clicks.send_replace(());
+    }
+
     fn warm(&self, pair: Pair, ready: Ready) {
         let when = std::time::Instant::now();
         let ttl = if ready.sources[1].source.local.is_some() {
@@ -245,11 +264,19 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
             ));
         }
     }
+    // The renderer never blends two occurrences of the same recording.
+    // Reject the audition before pausing or opening either decoder.
+    if store::url_key(text(&a["url"])) == store::url_key(text(&b["url"])) {
+        return error(i18n::text(
+            "Повтор трека без сведения",
+            "Repeat without overlap",
+        ));
+    }
     let play = d["cmd"] == "play_transition";
     let previews = &server.previews;
     let hints = pair.hints();
     let lookup = |e: &Engine| e.prepared_mix(a, b, hints);
-    let (generation, mut newer, prepared) = {
+    let (generation, newer, prepared) = {
         let mut e = server.app.inner.lock();
         if Pair::select(&e, d).as_ref() != Some(&pair) {
             return stale();
@@ -258,7 +285,7 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         // Capture the immutable plan before that cancellation.
         let prepared = lookup(&e);
         let generation = play.then(|| {
-            previews.clicks.send_replace(());
+            previews.cancel_pending();
             e.pause_for_auto()
         });
         (generation, previews.clicks.subscribe(), prepared)
@@ -270,8 +297,12 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         .filter(|p| p.plan.info["interval_verified"] == true);
     let interval_revision = interval.map(|p| p.revision);
     let inputs = interval.and_then(|p| p.inputs.clone());
+    let cancelled = || Json(json!({"ok":false, "cancelled":true}));
     let commit = |ready: Ready| {
         let mut e = server.app.inner.lock();
+        if newer.has_changed().unwrap_or(true) {
+            return cancelled();
+        }
         // A click is already decoding its chosen profile. A background
         // measurement may supersede a passive graph, but must not leave
         // the unchanged playlist paused midway through this click.
@@ -352,15 +383,22 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         return Json(json!({"ok":false, "pending":true}));
     }
     let slot = if play {
-        previews.manual.clone().acquire_owned().await.unwrap()
+        None
     } else if let Ok(slot) = server.preview_slot.clone().try_acquire_owned() {
-        slot
+        Some(slot)
     } else {
         return response(json!({"busy":true, "error":i18n::text(
             "Готовится другой переход", "Another preview is in progress"
         )}));
     };
+    let valid =
+        |e: &Engine| generation.is_none_or(|choice| e.auto_pending(choice)) && pair.current(e, d);
     let read = async {
+        // Waiting for the manual lane is part of the cancellable operation.
+        let slot = match slot {
+            Some(slot) => slot,
+            None => previews.manual.clone().acquire_owned().await.ok()?,
+        };
         let (left, right) = tokio::try_join!(
             async {
                 decode(a, &pair.settings, &cache, left, true)
@@ -439,11 +477,14 @@ pub(super) async fn show(server: &Server, d: &Value) -> Json<Value> {
         .await
         .ok()?
     };
+    let mut interrupted = newer.clone();
+    let read = Engine::while_current(&server.app.inner, valid, read);
     tokio::select! {
         biased;
-        _ = newer.changed() => Json(json!({"ok":false, "cancelled":true})),
+        _ = interrupted.changed() => cancelled(),
         result = tokio::time::timeout(Duration::from_secs(30), read) => match result {
-            Ok(Some(ready)) => commit(ready),
+            Ok(Some(Some(ready))) => commit(ready),
+            Ok(None) => cancelled(),
             _ => error(i18n::text(
                 "Не удалось подготовить переход. Повторите позже",
                 "Could not prepare this transition. Try again later",

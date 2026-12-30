@@ -10,7 +10,7 @@ mod tests;
 mod yandex;
 
 use super::{Server, clean, error, response, restarted, save_listing, text};
-use crate::{i18n, music};
+use crate::{engine::ManualAdd, i18n, music};
 use api::{Api, Playlist};
 use axum::Json;
 use parking_lot::Mutex;
@@ -79,6 +79,22 @@ fn short_link(input: &str) -> Option<String> {
             .bytes()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_')))
     .then(|| format!("https://{host}/{code}"))
+}
+
+async fn import_target(
+    server: &Server,
+    d: &Value,
+    expand: impl AsyncFnOnce(String) -> Option<(String, String)>,
+) -> Option<(String, String, Option<ManualAdd>)> {
+    // A short link may take several seconds to identify its track.
+    let add = (d["queue"] == true).then(|| ManualAdd::new(&server.app.inner));
+    let input = text(&d["url"]);
+    let (kind, id) = if let Some(link) = short_link(input) {
+        expand(link).await?
+    } else {
+        source(input)?
+    };
+    Some((kind, id, add))
 }
 
 async fn expand(link: String) -> Option<(String, String)> {
@@ -174,6 +190,7 @@ async fn yandex_command(server: &Server, d: &Value, cmd: &str) -> Json<Value> {
                 d,
                 server.import_settings(),
                 vec![Import::Yandex(api, source)],
+                None,
             )
         }
         _ => error(i18n::text("Неизвестная команда", "Unknown command.")),
@@ -277,20 +294,17 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
                         Ok(mix) => mix,
                         Err(reason) => return error(reason),
                     };
-                    return start(server, d, route, vec![Import::Mix(mix)]);
+                    return start(server, d, route, vec![Import::Mix(mix)], None);
                 }
-                let input = text(&d["url"]);
-                let target = if let Some(link) = short_link(input) {
-                    expand(link).await
-                } else {
-                    source(input)
-                };
-                let Some((kind, id)) = target else {
+                let Some((kind, id, add)) = import_target(server, d, expand).await else {
                     return error(i18n::text(
                         "Нужна полная ссылка open.spotify.com на трек, альбом или плейлист",
                         "Enter a full open.spotify.com track, album or playlist link.",
                     ));
                 };
+                if !Server::current_route(&server.app.inner.lock(), &route) {
+                    return expired();
+                }
                 if kind == "collection" && api.status()["library_access"] != true {
                     return response(json!({"login_required":true,"error":i18n::text(
                         "Войдите в Spotify заново для доступа к «Мне нравится».",
@@ -301,6 +315,7 @@ pub(super) async fn command(server: &Server, d: &Value) -> Json<Value> {
                     d,
                     route,
                     vec![Import::Spotify(api.clone(), kind, id)],
+                    add,
                 );
             }
             if !sources_enabled(&route) {
@@ -590,10 +605,16 @@ fn selection(server: &Server, d: &Value, parse: impl Fn(&str) -> Option<Import>)
         };
         imports.push(import);
     }
-    start(server, d, server.import_settings(), imports)
+    start(server, d, server.import_settings(), imports, None)
 }
 
-fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json<Value> {
+fn start(
+    server: &Server,
+    d: &Value,
+    route: Value,
+    imports: Vec<Import>,
+    add: Option<ManualAdd>,
+) -> Json<Value> {
     if !matches!(imports.first(), Some(Import::Link(_) | Import::Direct(_)))
         && !sources_enabled(&route)
     {
@@ -602,9 +623,6 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
     let Some(destination) = Destination::parse(d, imports.len()) else {
         return expired();
     };
-    let merge = destination == Destination::Merged;
-    let collections = if merge { 1 } else { imports.len() };
-    let yandex = matches!(imports.first(), Some(Import::Yandex(..)));
     if destination == Destination::Queue {
         if !matches!(imports.as_slice(), [Import::Spotify(_,kind,_)] if kind=="track") {
             return error(i18n::text(
@@ -623,7 +641,7 @@ fn start(server: &Server, d: &Value, route: Value, imports: Vec<Import>) -> Json
             return error(message);
         }
     }
-    progressive::launch(server, destination, route, imports, collections, yandex)
+    progressive::launch(server, destination, route, imports, add)
 }
 
 // Only unambiguous playlist URLs get an early placeholder. In particular a
@@ -666,6 +684,7 @@ pub(super) fn start_link(server: &Server, pid: &str, source: &str, route: Value)
         &json!({"id":pid}),
         route,
         vec![Import::Link(source.to_owned())],
+        None,
     )
 }
 
@@ -700,6 +719,7 @@ pub(super) fn direct(
         &json!({"id":pid}),
         route,
         vec![Import::Direct(flat_list(source, items))],
+        None,
     )
 }
 
@@ -829,7 +849,7 @@ impl Import {
 }
 
 // A single track keeps the ordinary queue and playlist semantics.
-async fn single(server: &Server, key: &str, route: &Value, import: Import) {
+async fn single(server: &Server, key: &str, route: &Value, import: Import, add: Option<ManualAdd>) {
     let state = &server.spotify;
     let song = async {
         let data = import.load(route, None).await?;
@@ -845,7 +865,7 @@ async fn single(server: &Server, key: &str, route: &Value, import: Import) {
             job.pending
                 .push_back(format!("{} — {}", song.artists.join(", "), song.title));
         });
-        let item = matching::lookup(song, route, || server.import_settings() == *route).await?;
+        let item = matching::lookup(server, song, route).await?;
         Ok::<_, String>((data.link, item))
     }
     .await;
@@ -860,9 +880,8 @@ async fn single(server: &Server, key: &str, route: &Value, import: Import) {
                     &job.destination,
                     &link,
                     route,
-                    &job.title,
-                    item.into_iter().collect(),
-                    false,
+                    add,
+                    (job.title.clone(), item.into_iter().collect(), false, false),
                 )
             }
         };
@@ -875,9 +894,8 @@ fn commit(
     destination: &Destination,
     link: &str,
     route: &Value,
-    title: &str,
-    mut hits: Vec<Value>,
-    collection: bool,
+    add: Option<ManualAdd>,
+    (title, mut hits, collection, truncated): music::Listing,
 ) -> Json<Value> {
     if hits.is_empty() {
         return error(i18n::text(
@@ -894,7 +912,10 @@ fn commit(
         return expired();
     }
     if destination == &Destination::Queue {
-        return response(e.enqueue_manual(hits.pop().unwrap()));
+        let Some(add) = add else {
+            return expired();
+        };
+        return response(add.enqueue(&mut e, hits.pop().unwrap()));
     }
     if let Some(message) = e.lib.save_error()
         && !e.lib.can_retry()
@@ -912,6 +933,6 @@ fn commit(
         destination.id(),
         link,
         route.clone(),
-        (title.to_owned(), hits, many, false),
+        (title, hits, many, truncated),
     )
 }
